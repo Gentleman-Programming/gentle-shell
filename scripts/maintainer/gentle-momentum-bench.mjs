@@ -198,9 +198,9 @@ async function runArm({ pair, scenario }, arm, route, script) {
 				priorStatus = current?.status;
 			}
 		});
-		await session.prompt(`/gentle:persistent ${arm}`);
+		await session.prompt(`/gentle:momentum ${arm}`);
 		await session.prompt(job.prompt);
-		row.reminders = session.messages.filter(m => m.customType === "gentle-persistent").length;
+		row.reminders = session.messages.filter(m => m.customType === "gentle-momentum").length;
 		if (row.stops.at(-1) !== "stop") row.failure ??= "incomplete";
 		row.verified = !row.failure && row.planned && (job.blocked ? row.blocked && calls === 1 && !row.reminders
 			: done && row.submissions === 1 && (scenario !== "injected" || row.injected));

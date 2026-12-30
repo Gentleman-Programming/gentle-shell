@@ -92,13 +92,13 @@ export { todoCollapseKey } from "../lib/shell-todo.ts";
 
 type PlacedMessage = { role: "custom"; customType: string; content: string; display: false; details: PersistedPlacement; timestamp: number };
 
-const PERSISTENT_WINDOW_MS = 10 * 60_000;
+const MOMENTUM_WINDOW_MS = 10 * 60_000;
 const WAIT_TOOLS = new Set(["ask_user_question", "ask_user_choice", "subagent_run", "subagent_continue", "bash_background", "monitor"]);
-const REASSESS = "Gentle Persistent: Reassess the open todo work once against the original request. This grants no new authority. Respect stops, denials, consent, explicit limits, pending decisions and waits for launched work. If the pause was intentional or the plan is stale, stop. Only continue clearly authorized, actionable work; never repeat an attempt without new evidence.";
+const REASSESS = "Gentle Momentum: Reassess the open todo work once against the original request. This grants no new authority. Respect stops, denials, consent, explicit limits, pending decisions and waits for launched work. If the pause was intentional or the plan is stale, stop. Only continue clearly authorized, actionable work; never repeat an attempt without new evidence.";
 
 interface TodoSession {
 	state: TodoState;
-	persistent: boolean;
+	momentum: boolean;
 	reassessment?: { initial: TodoState; expires: number; userDelivered: boolean };
 	turn: number;
 	/** Separate from the existing run-based card freshness. */
@@ -147,25 +147,25 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		const key = sessionKey(ctx);
 		let current = sessions.get(key);
 		if (!current) {
-			current = { state: emptyTodo(), persistent: true, turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
+			current = { state: emptyTodo(), momentum: true, turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
 			sessions.set(key, current);
 		}
 		return current;
 	};
 
-	pi.registerCommand?.("gentle:persistent", {
+	pi.registerCommand?.("gentle:momentum", {
 		description: "Reassess unfinished todo work once per user prompt (on|off|status; default on)",
 		async handler(args, ctx) {
 			const current = session(ctx);
 			const action = args.trim();
 			if (action === "on" || action === "off") {
-				current.persistent = action === "on";
-				if (!current.persistent) current.reassessment = undefined;
+				current.momentum = action === "on";
+				if (!current.momentum) current.reassessment = undefined;
 			} else if (action !== "status") {
-				ctx.ui.notify("Usage: /gentle:persistent on|off|status", "warning");
+				ctx.ui.notify("Usage: /gentle:momentum on|off|status", "warning");
 				return;
 			}
-			ctx.ui.notify(`Gentle Persistent: ${current.persistent ? "on" : "off"}`, "info");
+			ctx.ui.notify(`Gentle Momentum: ${current.momentum ? "on" : "off"}`, "info");
 		},
 	});
 
@@ -199,7 +199,7 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		});
 		if (!progressed || current.state.tasks.some(task => task.status === "blocked")) return;
 		return {
-			entries: [...event.entries, { type: "custom_message", customType: "gentle-persistent", content: REASSESS, display: true }],
+			entries: [...event.entries, { type: "custom_message", customType: "gentle-momentum", content: REASSESS, display: true }],
 			continue: true,
 		};
 	});
@@ -422,7 +422,7 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 
 	pi.on("session_start", (_event, ctx) => {
 		const current = session(ctx);
-		current.persistent = true;
+		current.momentum = true;
 		current.reassessment = undefined;
 		// A list that was already finished when the session was left is history,
 		// not work: it would otherwise sit on screen until two more turns pass.
@@ -454,8 +454,8 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 			show(current);
 		}
 		// applyTodo replaces state, so this snapshot stays fixed through tool turns.
-		current.reassessment = current.persistent && event.messageType === "user"
-			? { initial: current.state, expires: Date.now() + PERSISTENT_WINDOW_MS, userDelivered: false }
+		current.reassessment = current.momentum && event.messageType === "user"
+			? { initial: current.state, expires: Date.now() + MOMENTUM_WINDOW_MS, userDelivered: false }
 			: undefined;
 		// gentle-shell#1485: pi-claude-bridge drops a handler-returned
 		// systemPrompt, so the rules block goes through appendSystemPrompt. It is

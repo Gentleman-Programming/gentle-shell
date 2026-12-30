@@ -30,7 +30,7 @@ function install(env: NodeJS.ProcessEnv = {}) {
 	};
 	const fire = (name: string, event = {}) => hooks.get(name)?.(event, ctx);
 	const command = async (args: string) => {
-		await commands.get("gentle:persistent")?.(args, ctx);
+		await commands.get("gentle:momentum")?.(args, ctx);
 		return notices.at(-1);
 	};
 	const start = (messageType = "user") => {
@@ -47,7 +47,7 @@ function install(env: NodeJS.ProcessEnv = {}) {
 
 async function active() {
 	const run = install();
-	assert.equal(await run.command("on"), "Gentle Persistent: on");
+	assert.equal(await run.command("on"), "Gentle Momentum: on");
 	run.start();
 	await run.todo();
 	return run;
@@ -55,16 +55,17 @@ async function active() {
 
 test("new sessions default on; controls stay local to primary sessions with Todo enabled", async () => {
 	const run = install();
-	assert.equal(await run.command("status"), "Gentle Persistent: on");
-	assert.equal(await run.command("bad"), "Usage: /gentle:persistent on|off|status");
-	assert.equal(await run.command("status"), "Gentle Persistent: on");
+	assert.deepEqual([...run.commands.keys()], ["gentle:momentum"]);
+	assert.equal(await run.command("status"), "Gentle Momentum: on");
+	assert.equal(await run.command("bad"), "Usage: /gentle:momentum on|off|status");
+	assert.equal(await run.command("status"), "Gentle Momentum: on");
 	await run.command("off");
 	run.switchTo("two");
-	assert.equal(await run.command("status"), "Gentle Persistent: on");
+	assert.equal(await run.command("status"), "Gentle Momentum: on");
 	run.switchTo("one");
-	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	assert.equal(await run.command("status"), "Gentle Momentum: off");
 	run.fire("session_shutdown");
-	assert.equal(await run.command("status"), "Gentle Persistent: on");
+	assert.equal(await run.command("status"), "Gentle Momentum: on");
 	for (const env of [{ GENTLE_PI_AGENTS_CHILD: "1" }, { GENTLE_PI_TODO: "off" }]) {
 		assert.equal(install(env).commands.size, 0);
 	}
@@ -75,7 +76,7 @@ test("session start, resume and reload reset a session opt-out", async () => {
 	for (const reason of ["startup", "resume", "reload"]) {
 		await run.command("off");
 		run.fire("session_start", { reason });
-		assert.equal(await run.command("status"), "Gentle Persistent: on", reason);
+		assert.equal(await run.command("status"), "Gentle Momentum: on", reason);
 	}
 });
 
@@ -91,9 +92,9 @@ test("one visible reassessment by default preserves earlier entries and does not
 	assert.equal(result.entries[0], prior);
 	const reminder = result.entries[1];
 	assert.equal(reminder.type, "custom_message");
-	assert.equal(reminder.customType, "gentle-persistent");
+	assert.equal(reminder.customType, "gentle-momentum");
 	assert.equal(reminder.display, true);
-	assert.match(reminder.content, /Reassess/);
+	assert.match(reminder.content, /^Gentle Momentum: Reassess/);
 	assert.match(reminder.content, /no new authority/);
 	await run.todo();
 	assert.equal(run.settle(), undefined);
@@ -156,12 +157,12 @@ test("rejected blocked update preserves the pending task but disarms reassessmen
 
 test("off, decisions, tool failures, waits and delivered steering disarm the run", async () => {
 	const run = await active();
-	assert.equal(await run.command("off"), "Gentle Persistent: off");
+	assert.equal(await run.command("off"), "Gentle Momentum: off");
 	assert.equal(run.settle(), undefined);
 	run.start();
 	await run.todo({ action: "update", id: 1, status: "in_progress" });
 	assert.equal(run.settle(), undefined);
-	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	assert.equal(await run.command("status"), "Gentle Momentum: off");
 	for (const [name, event] of [
 		["ui_prompt_start", {}], ["message_start", { message: { role: "user" } }],
 		["agent_settled", {}], ["session_tree", {}],

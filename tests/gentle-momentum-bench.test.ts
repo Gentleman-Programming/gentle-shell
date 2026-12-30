@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolve } from "node:path";
-import { offlinePair, pairPlan, requireLiveHome, requireRoute } from "../scripts/maintainer/gentle-persistent-bench.mjs";
+import { offlinePair, pairPlan, requireLiveHome, requireRoute } from "../scripts/maintainer/gentle-momentum-bench.mjs";
 
 const shell = resolve("/synthetic/.gentle-shell/agent");
 const config = resolve("/synthetic/.gentle-shell/gentle-ai");

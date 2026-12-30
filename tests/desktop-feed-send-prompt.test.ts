@@ -17,7 +17,7 @@ import {
 } from "../lib/desktop-feed-answers.ts";
 import type { DesktopRpcOutcome } from "../lib/desktop-rpc.ts";
 
-// T11 (odd/tasks/herdr-desktop.md, S10): a session that runs outside Herdr app
+// T11: a session whose terminal the desktop does not own
 // takes the desktop's prompts and answers through its own inbox, with the same
 // authority as its terminal: text goes in as if typed in its editor; slash
 // commands that are TUI code (pi built-ins, extension commands) and `!` shell
@@ -170,7 +170,7 @@ test("S10: ask_user_choice registers a handle that picks an option or a typed an
 
 test("S10: the choice handle takes text only where the list offers Other…", () => {
 	const finished: unknown[] = [];
-	const closed = { question: "Which?", options: [{ label: "A", description: "", value: "a" }, { label: "B", description: "", value: "b" }] };
+	const closed = { question: "Which?", options: [{ label: "A", description: "", value: "a" }, { label: "B", description: "", value: "b" }], allowCustomResponse: false };
 	publishChoiceAnswerHandle("lib-call-2", closed, (result) => finished.push(result), () => false);
 	assert.equal(askAnswerHandle("lib-call-2")!.answer({ text: "mine" }), false);
 	publishChoiceAnswerHandle("lib-call-3", { ...closed, allowCustomResponse: true }, (result) => finished.push(result), () => false);

@@ -138,7 +138,7 @@ for (const mode of ["yolo", "super-yolo"] as const) {
 	});
 }
 
-// T7 (odd/tasks/herdr-desktop.md, B1): the desktop inbox, outbox and snapshots
+// T7: the desktop inbox, outbox and snapshots
 // under `<agentDir>/desktop/` are the human's channel into a live session, so
 // the agent's own file tools and shell commands cannot write an action there.
 // Only the real folders are guarded: `<agent home>/desktop` for the resolved

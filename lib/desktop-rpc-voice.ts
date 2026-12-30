@@ -7,18 +7,21 @@
 // crosses only as the `voice_stop` answer and is never inserted or submitted
 // here. Error strings on the wire are fixed codes/messages: raw install or
 // worker failures can carry paths and device names, so none of them cross.
+// Microphone names cross only as the list the app offers to choose from.
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInstallProgress } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
 import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
-import { readVoiceMaxRecordingMinutes, type VoiceSettingsOptions } from "./voice-settings.ts";
+import { listVoiceMicrophones, testVoiceMicrophone, type VoiceMicrophone, type VoiceMicrophoneTest } from "./voice-microphone.ts";
+import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoiceVocabulary, updateVoiceSettings, usableMicrophone, usableVocabulary, VOICE_VOCABULARY_LIMIT, type VoiceMicrophoneChoice, type VoiceSettingsOptions } from "./voice-settings.ts";
 import type { VoiceTarget } from "./voice-artifacts.ts";
 
-export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel"] as const;
+export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel", "voice_settings", "voice_set_settings", "voice_test_start", "voice_test_stop"] as const;
 export const DESKTOP_VOICE_EVENT = "voice_update";
-export const DESKTOP_VOICE_EVENTS = [DESKTOP_VOICE_EVENT] as const;
+export const DESKTOP_VOICE_MICROPHONE_EVENT = "voice_microphone";
+export const DESKTOP_VOICE_EVENTS = [DESKTOP_VOICE_EVENT, DESKTOP_VOICE_MICROPHONE_EVENT] as const;
 
 /** Install progress as the app reads it: overall bytes across runtime + model. */
 export interface DesktopVoiceDownload {
@@ -48,6 +51,27 @@ export interface DesktopVoiceUpdate extends DesktopVoiceStatus {
 	transcript?: DesktopVoiceTranscript;
 	/** Live text so far while recording (S3); one-shot per event, like transcript. */
 	partial?: string;
+	/** How loud the speech is while recording, 0 (none) to 10; one-shot per event. */
+	level?: number;
+}
+
+/** The `voice_settings` answer, and that of `voice_set_settings`. */
+export interface DesktopVoiceSettings {
+	installed: boolean;
+	/** The chosen microphone, connected or not; null for the system default. */
+	microphone: VoiceMicrophoneChoice | null;
+	/** Null until a first listing finished; it arrives in `voice_microphone`. */
+	microphones: VoiceMicrophone[] | null;
+	vocabulary: string[];
+	vocabulary_limit: number;
+}
+
+/** The `voice_microphone` event: the microphones and the running test. */
+export interface DesktopVoiceMicrophones {
+	microphones: VoiceMicrophone[] | null;
+	testing: boolean;
+	level: number;
+	error: string | null;
 }
 
 export const INVALID_VOICE_PARAMS = { code: "invalid_request", message: "Invalid voice parameters" } as const;
@@ -59,6 +83,8 @@ const VOICE_ERRORS = {
 	already_installing: { code: "already_installing", message: "A voice install is already running" },
 	already_recording: { code: "already_recording", message: "A dictation is already recording" },
 	not_recording: { code: "not_recording", message: "No dictation is recording" },
+	microphone_missing: { code: "microphone_missing", message: "The chosen microphone is not connected" },
+	settings_failed: { code: "settings_failed", message: "The voice settings could not be saved" },
 	capture_failed: { code: "capture_failed", message: "Voice dictation could not start" },
 	no_speech: { code: "no_speech", message: "No speech was recognized" },
 	decode_failed: { code: "decode_failed", message: "Transcription failed" },
@@ -75,6 +101,8 @@ export interface DesktopVoiceBridgeOptions {
 	installRuntime?: typeof installVoiceRuntime;
 	installModel?: typeof installVoiceModel;
 	readStatus?: typeof readVoiceStatus;
+	listMicrophones?: typeof listVoiceMicrophones;
+	testMicrophone?: typeof testVoiceMicrophone;
 	maxRecordingMinutes?: (options?: VoiceSettingsOptions) => number | undefined;
 }
 
@@ -88,6 +116,7 @@ function startErrorCode(error: unknown): VoiceErrorCode | "voice_unavailable" {
 	if (error instanceof VoiceSessionError) {
 		switch (error.code) {
 			case "not-installed": return "not_installed";
+			case "microphone-missing": return "microphone_missing";
 			case "no-input-device":
 			case "unsupported-input":
 			case "capture": return "capture_failed";
@@ -127,14 +156,19 @@ export class DesktopVoiceBridge {
 	private generation = 0;
 	private takeSequence = 0;
 	private session: VoiceSession | undefined;
+	private warm: VoiceSession | undefined;
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
 	private pendingPartial: string | undefined;
+	private pendingLevel: number | undefined;
 	private installTask: Promise<void> | undefined;
 	private installProgress: DesktopVoiceDownload | null = null;
 	private lastError: string | null = null;
 	private lastEmitted: string | undefined;
 	private lastProgressEmit = 0;
+	private microphones: VoiceMicrophone[] | null = null;
+	private listing: Promise<void> | undefined;
+	private test: VoiceMicrophoneTest | undefined;
 	private emitChain: Promise<void> = Promise.resolve();
 
 	constructor(options: DesktopVoiceBridgeOptions = {}) {
@@ -154,8 +188,10 @@ export class DesktopVoiceBridge {
 	/** Session start/shutdown: cancel any recording; a previous host is invalid. */
 	reset(): void {
 		this.generation += 1;
-		const session = this.session;
+		this.endTest();
+		const session = this.session ?? this.warm;
 		this.session = undefined;
+		this.warm = undefined;
 		if (session) void session.cancel().catch(() => {});
 		this.host = undefined;
 		this.emit = undefined;
@@ -169,7 +205,8 @@ export class DesktopVoiceBridge {
 	async handle(method: string, params: Record<string, unknown>): Promise<DesktopRpcOutcome | undefined> {
 		if (!(DESKTOP_VOICE_METHODS as readonly string[]).includes(method)) return undefined;
 		if (!this.host) return { ok: false, error: VOICE_UNAVAILABLE };
-		// Every voice method takes an empty object; parse before any owner work.
+		if (method === "voice_set_settings") return this.setSettings(params);
+		// Every other voice method takes an empty object; parse before any owner work.
 		if (Object.keys(params).length !== 0) return { ok: false, error: INVALID_VOICE_PARAMS };
 		switch (method) {
 			case "voice_status": return { ok: true, data: (await this.status()) as unknown as Record<string, unknown> };
@@ -177,6 +214,11 @@ export class DesktopVoiceBridge {
 			case "voice_start": return this.start();
 			case "voice_stop": return this.stop();
 			case "voice_cancel": return this.cancel();
+			case "voice_settings": return this.settings();
+			case "voice_test_start": return this.startTest();
+			case "voice_test_stop":
+				this.endTest();
+				return { ok: true, data: { ok: true } };
 			default: return undefined;
 		}
 	}
@@ -187,8 +229,10 @@ export class DesktopVoiceBridge {
 
 	private async status(): Promise<DesktopVoiceStatus> {
 		const target = this.target();
-		let installed = false;
-		if (target) {
+		// A dictation only starts on a verified install, so its events, several a
+		// second, do not read it again.
+		let installed = this.session !== undefined;
+		if (target && !installed) {
 			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
 			installed = read.model.state === "installed" && read.runtime?.state === "installed";
 		}
@@ -197,7 +241,7 @@ export class DesktopVoiceBridge {
 			installed,
 			installing: this.installTask !== undefined,
 			download: this.installProgress,
-			recording: state === "starting" || state === "recording",
+			recording: state === "recording",
 			transcribing: state === "transcribing",
 			error: this.lastError,
 		};
@@ -209,18 +253,22 @@ export class DesktopVoiceBridge {
 			.then(async () => {
 				const emit = this.emit;
 				if (!emit) return;
+				const generation = this.generation;
 				const status = await this.status();
+				if (generation !== this.generation) return;
 				const transcript = this.pendingTranscript;
 				const partial = this.pendingPartial;
 				const payload: DesktopVoiceUpdate = { ...status };
 				if (transcript) payload.transcript = transcript;
 				if (partial !== undefined) payload.partial = partial;
+				if (this.pendingLevel !== undefined && status.recording) payload.level = this.pendingLevel;
 				const key = JSON.stringify(payload);
 				if (key === this.lastEmitted) return;
 				this.lastEmitted = key;
 				// The transcript and the live partial cross exactly once, with this event.
 				this.pendingTranscript = undefined;
 				this.pendingPartial = undefined;
+				this.pendingLevel = undefined;
 				emit(DESKTOP_VOICE_EVENT, payload as unknown as Record<string, unknown>);
 			})
 			.catch(() => {});
@@ -276,26 +324,44 @@ export class DesktopVoiceBridge {
 		if (this.session) return { ok: false, error: VOICE_ERRORS.already_recording };
 		const generation = this.generation;
 		const take = this.takeSequence;
+		if (this.pendingTranscript) await this.emitChain;
 		const { installed } = await this.status();
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
 		// Another start may have claimed the microphone during the install check.
 		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
+		if (this.warm && (!installed || !this.warm.canResume(target))) {
+			void this.warm.cancel().catch(() => {});
+			this.warm = undefined;
+		}
 		if (!installed) return { ok: false, error: VOICE_ERRORS.not_installed };
+		this.endTest();
 		const minutes = (this.options.maxRecordingMinutes ?? readVoiceMaxRecordingMinutes)({ env: this.options.env }) ?? DEFAULT_MAX_RECORDING_MINUTES;
 		let reachedRecording = false;
-		const session = (this.options.createSession ?? createVoiceSession)({
+		const session: VoiceSession = this.warm ?? (this.options.createSession ?? createVoiceSession)({
 			target,
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
 			stopOnSilence: true,
+			vocabulary: () => readVoiceVocabulary({ env: this.options.env }),
+			microphone: () => readVoiceMicrophone({ env: this.options.env })?.id,
 			onPartial: (text) => {
-				if (this.session !== session) return;
+				if (this.session !== session || this.stopping) return;
 				this.pendingPartial = text;
+				this.queueStatus();
+			},
+			onLevel: (level) => {
+				if (this.session !== session || this.stopping) return;
+				this.pendingLevel = level;
 				this.queueStatus();
 			},
 			onStateChange: (state) => {
 				if (this.session !== session) return;
+				// Warm takes reuse this callback, including its capture flag.
+				if (state === "starting") {
+					reachedRecording = false;
+					this.pendingLevel = undefined;
+				}
 				if (state === "recording") reachedRecording = true;
 				this.queueStatus();
 				// A failed startup also emits "finished". Let start() map its error.
@@ -303,24 +369,28 @@ export class DesktopVoiceBridge {
 			},
 		});
 		this.session = session;
+		this.warm = undefined;
 		this.takeSequence += 1;
 		this.stopping = false;
 		// start() can publish "starting" before the microphone opens.
 		this.lastError = null;
+		this.lastEmitted = undefined;
 		// The serial Desktop RPC channel must not wait for the microphone: the
 		// start settles in the background and its state travels in events.
-		void session.start().then(
+		void session.startDesktop(minutes * 60_000).then(
 			() => {
 				if (generation !== this.generation) {
 					if (this.session === session) this.session = undefined;
 					void session.cancel().catch(() => {});
 					return;
 				}
+				if (this.session !== session) return;
 				this.queueStatus();
 			},
 			(error) => {
 				if (this.session !== session) return;
 				this.session = undefined;
+				this.stopping = false;
 				this.lastError = startErrorCode(error);
 				this.queueStatus();
 			},
@@ -347,6 +417,7 @@ export class DesktopVoiceBridge {
 				this.stopping = false;
 				this.lastError = null;
 				this.pendingPartial = undefined;
+				this.warm = session;
 				this.pendingTranscript = { text: transcript.text, truncated: transcript.truncated };
 				this.queueStatus();
 			},
@@ -362,14 +433,121 @@ export class DesktopVoiceBridge {
 	}
 
 	private async cancel(): Promise<DesktopRpcOutcome> {
-		const session = this.session;
-		this.session = undefined;
+		this.generation += 1;
 		this.stopping = false;
+		const session = this.session ?? this.warm;
+		this.session = undefined;
+		this.warm = undefined;
 		this.pendingTranscript = undefined;
 		this.pendingPartial = undefined;
 		this.lastError = null;
 		if (session) await session.cancel().catch(() => {});
 		this.queueStatus();
 		return { ok: true, data: { ok: true } };
+	}
+
+	/** The saved settings at once; a fresh microphone list follows in `voice_microphone`. */
+	private async settings(): Promise<DesktopRpcOutcome> {
+		const settings = await this.readSettings();
+		if (settings.installed) this.listMicrophones();
+		return { ok: true, data: settings as unknown as Record<string, unknown> };
+	}
+
+	private async readSettings(): Promise<DesktopVoiceSettings> {
+		const { env, voiceHome } = this.options;
+		const target = this.target();
+		const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome, env, target });
+		return {
+			installed: target !== undefined && read.model.state === "installed" && read.runtime?.state === "installed",
+			microphone: readVoiceMicrophone({ env }) ?? null,
+			microphones: this.microphones,
+			vocabulary: readVoiceVocabulary({ env }),
+			vocabulary_limit: VOICE_VOCABULARY_LIMIT,
+		};
+	}
+
+	/** Saves exactly one setting, or refuses it whole. */
+	private async setSettings(params: Record<string, unknown>): Promise<DesktopRpcOutcome> {
+		const invalid: DesktopRpcOutcome = { ok: false, error: INVALID_VOICE_PARAMS };
+		if (Object.keys(params).length !== 1) return invalid;
+		const { vocabulary, microphone } = params;
+		if (Array.isArray(vocabulary)) {
+			if (JSON.stringify(usableVocabulary(vocabulary) ?? []) !== JSON.stringify(vocabulary)) return invalid;
+		} else if (microphone === undefined || (microphone !== null && !usableMicrophone(microphone))) return invalid;
+		const { env } = this.options;
+		try {
+			updateVoiceSettings(Array.isArray(vocabulary) ? { vocabulary: vocabulary as string[] } : { microphone: usableMicrophone(microphone) }, { env });
+		} catch {
+			return { ok: false, error: VOICE_ERRORS.settings_failed };
+		}
+		return { ok: true, data: (await this.readSettings()) as unknown as Record<string, unknown> };
+	}
+
+	private emitMicrophones(update: { testing: boolean; level?: number; error?: string }): void {
+		const payload: DesktopVoiceMicrophones = { microphones: this.microphones, testing: update.testing, level: update.level ?? 0, error: update.error ?? null };
+		this.emit?.(DESKTOP_VOICE_MICROPHONE_EVENT, payload as unknown as Record<string, unknown>);
+	}
+
+	private listMicrophones(): void {
+		const target = this.target();
+		if (this.listing || !target) return;
+		const { voiceHome, env } = this.options;
+		this.listing = (this.options.listMicrophones ?? listVoiceMicrophones)({ target, voiceHome, env })
+			.then(
+				(microphones) => {
+					this.microphones = microphones;
+					if (!this.test) this.emitMicrophones({ testing: false });
+				},
+				() => {
+					if (!this.test) this.emitMicrophones({ testing: false, error: "microphones_failed" });
+				},
+			)
+			.finally(() => {
+				this.listing = undefined;
+			});
+	}
+
+	private async startTest(): Promise<DesktopRpcOutcome> {
+		const target = this.target();
+		if (!target) return { ok: false, error: VOICE_UNAVAILABLE };
+		const { generation } = this;
+		const { installed } = await this.readSettings();
+		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
+		if (!installed) return { ok: false, error: VOICE_ERRORS.not_installed };
+		if (this.session) return { ok: false, error: VOICE_ERRORS.already_recording };
+		if (this.test) return { ok: true, data: { ok: true } };
+		const { voiceHome, env } = this.options;
+		const report = (update: Parameters<typeof this.emitMicrophones>[0]) => {
+			if (this.test === test) this.emitMicrophones(update);
+		};
+		const test: VoiceMicrophoneTest = (this.options.testMicrophone ?? testVoiceMicrophone)({
+			target,
+			voiceHome,
+			env,
+			microphone: readVoiceMicrophone({ env })?.id,
+			onOpen: () => report({ testing: true }),
+			onLevel: (level) => report({ testing: true, level }),
+		});
+		this.test = test;
+		const finish = (error?: string) => {
+			report({ testing: false, error });
+			if (this.test === test) this.test = undefined;
+		};
+		test.done.then(
+			() => finish(),
+			(error) => {
+				const code = error instanceof VoiceSessionError ? error.code : undefined;
+				finish(code === "no-input-device" ? "no_microphone" : startErrorCode(error));
+			},
+		);
+		return { ok: true, data: { ok: true } };
+	}
+
+	private endTest(): void {
+		const { test } = this;
+		if (!test) return;
+		this.test = undefined;
+		this.emitMicrophones({ testing: false });
+		test.stop();
 	}
 }

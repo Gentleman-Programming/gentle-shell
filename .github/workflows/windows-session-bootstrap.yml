@@ -95,18 +95,14 @@ jobs:
         if: matrix.platform != 'windows'
         shell: bash
         run: node --experimental-strip-types --test tests/gentle-agents.test.ts tests/windows-session-compile.test.ts tests/windows-session-transport.test.ts
-      - name: Run AgentRunner permission FD3 platform matrix (Windows)
+      - name: Run AgentRunner messaging FD3 platform matrix (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
-        run: node --experimental-strip-types --test --test-name-pattern="^AgentRunner (platform matrix scopes permission fd3 transport|primary IPC cleanup respects native connection state)$" tests/agents-runner.test.ts
-      - name: Run AgentRunner permission FD3 platform matrix (Unix)
+        run: node --experimental-strip-types --test --test-name-pattern="^AgentRunner (platform matrix launches every child with messaging IPC at fd3|primary IPC cleanup respects native connection state)$" tests/agents-runner.test.ts
+      - name: Run AgentRunner messaging FD3 platform matrix (Unix)
         if: matrix.platform != 'windows'
         shell: bash
-        run: node --experimental-strip-types --test --test-name-pattern="^AgentRunner (platform matrix scopes permission fd3 transport|primary IPC cleanup respects native connection state)$" tests/agents-runner.test.ts
-      - name: Run standing permission IPC boundary test (Windows)
-        if: "!cancelled() && matrix.platform == 'windows' && steps.install_windows_dependencies.outcome == 'success'"
-        shell: pwsh
-        run: node --experimental-strip-types --test tests/review-session-standing-permission-ipc.test.ts
+        run: node --experimental-strip-types --test --test-name-pattern="^AgentRunner (platform matrix launches every child with messaging IPC at fd3|primary IPC cleanup respects native connection state)$" tests/agents-runner.test.ts
       - name: Run POSIX session transport tests
         if: matrix.platform != 'windows'
         shell: bash

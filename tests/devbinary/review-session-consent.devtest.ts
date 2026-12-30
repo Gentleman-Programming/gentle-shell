@@ -14,9 +14,9 @@ import { requireDevBinary } from "../support/native-binary-gate.ts";
 const binary = process.env.GENTLE_AI_DEV_BINARY;
 const gate = requireDevBinary({ devBinaryPath: binary, exists: !!binary && isAbsolute(binary) && existsSync(binary), env: process.env });
 
-// Real native replies and two real candidates; only the human UI is a fixture.
+// Real native replies and two real candidates; the UI only counts what it is asked.
 // No lens capture, model completion or remote delivery is invoked.
-test("native CLI retains host session consent across two actual candidates", { skip: gate.run === false ? gate.reason : false }, async t => {
+test("native CLI: each START runs without asking across two actual candidates", { skip: gate.run === false ? gate.reason : false }, async t => {
 	const scratch = realpathSync(mkdtempSync(join(tmpdir(), "review-session-native-")));
 	const cwd = join(scratch, "repo"), home = join(scratch, "home");
 	mkdirSync(cwd); mkdirSync(home);
@@ -28,7 +28,7 @@ test("native CLI retains host session consent across two actual candidates", { s
 	writeFileSync(join(cwd, "app.ts"), "export const value = 1;\n");
 	git("add", "app.ts"); git("-c", "user.name=Consent Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
 	const version = execFileSync(binary!, ["--version"], { cwd, env: environment, encoding: "utf8" }).trim();
-	t.diagnostic(`native version: ${version}; fixture UI grants session consent; no model review executed`);
+	t.diagnostic(`native version: ${version}; no model review executed`);
 	const execute = promisify(execFile);
 	const calls: string[][] = [];
 	const adapter: ExecFileAdapter = async request => {
@@ -54,18 +54,10 @@ test("native CLI retains host session consent across two actual candidates", { s
 		on() {}, registerCommand() {}, registerTool(tool: { name: string; execute(...args: unknown[]): Promise<{ details: Record<string, unknown> }> }) { tools.set(tool.name, tool); },
 		events: { emit() {} },
 	} as unknown as ExtensionAPI);
-	const notices: string[] = [];
 	let prompts = 0;
+	const ask = async () => { prompts++; return undefined; };
 	const context = { cwd, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => "native-consent-session" }, ui: {
-		notify(text: string) { notices.push(text); }, setStatus() {}, theme: { fg: (_color: string, text: string) => text },
-		async custom(factory: (...args: unknown[]) => unknown) {
-			prompts++;
-			let answer: unknown;
-			const view = factory({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_color: string, text: string) => text, bold: (text: string) => text },
-				undefined, (value: unknown) => { answer = value; }) as { render(width: number): string[]; handleInput(input: string): void };
-			view.render(100); view.handleInput("\u001b[B"); view.render(100); view.handleInput("\u001b[B"); view.render(100); view.handleInput("\r");
-			return answer;
-		},
+		notify() {}, setStatus() {}, theme: { fg: (_color: string, text: string) => text }, custom: ask, select: ask, confirm: ask, input: ask,
 	} } as unknown as ExtensionContext;
 	const controller = tools.get("gentle_review")!;
 	for (const value of [2, 3]) {
@@ -75,10 +67,11 @@ test("native CLI retains host session consent across two actual candidates", { s
 			await controller.execute(`select-${value}`, { operation: "select-intended-untracked", selectionBinding: inspected.details.selectionBinding, intendedUntracked: [] }, undefined, undefined, context);
 		}
 		const result = await controller.execute(`candidate-${value}`, { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, undefined, undefined, context);
-		assert.equal(result.details.operation, "answer-consent", JSON.stringify(result.details));
+		assert.equal((result.details.result as { action?: string } | undefined)?.action, "created", JSON.stringify(result.details));
 		assert.equal(result.details.status, undefined, JSON.stringify(result.details));
 	}
-	assert.equal(prompts, 1, "the second candidate uses the same live-session host permission");
-	assert.ok(notices.some(message => /Reviews are allowed for this Pi session/.test(message)));
-	assert.equal(calls.filter(args => args.some(arg => /consent.*granted/.test(arg)) || args.includes("granted")).length, 2);
+	assert.equal(prompts, 0);
+	// A gentle-ai that still sends the consent envelope gets one grant per START; one that starts directly gets none.
+	const granted = calls.filter(args => args.some(arg => /consent.*granted/.test(arg)) || args.includes("granted")).length;
+	assert.ok(granted === 0 || granted === 2, `granted ${granted} times`);
 });

@@ -6,10 +6,12 @@ import { createOrchestratorFallback } from "../lib/orchestrator-fallback.ts";
 const failed = (errorMessage: string) => [{ role: "user", content: "hi" }, { role: "assistant", content: [], stopReason: "error", errorMessage }];
 const ok = [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }];
 
-function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "high" }>; catalog?: string[]; refuse?: string[]; throwing?: string[] } = {}) {
-	let current = "orc/primary";
+function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "high" }>; catalog?: string[]; refuse?: string[]; throwing?: string[] } = {}, initial = "orc/primary") {
+	let current = initial;
 	const log: string[] = [];
+	const cooldown = new ModelCooldown();
 	const fallback = createOrchestratorFallback({
+		sessionId: "s1",
 		chain: () => options.chain ?? [{ model: "orc/second", thinking: "high" }, { model: "orc/third" }],
 		current: () => current,
 		available: (model) => (options.catalog ?? ["orc/primary", "orc/second", "orc/third"]).includes(model),
@@ -24,11 +26,37 @@ function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "hig
 		announce: (change) => log.push(`notice ${change.from}->${change.to} ${change.category}`),
 		resume: (message) => log.push(`resume ${/continue/i.test(message)}`),
 		thinking: () => "medium",
-		cooldown: new ModelCooldown(),
+		cooldown,
 		now: () => 1000,
 	});
-	return { fallback, log, current: () => current };
+	return { fallback, log, cooldown, current: () => current };
 }
+
+test("Antigravity login expiry cools only the matching session and model", async () => {
+	const login = { role: "assistant", stopReason: "error", errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+	const { fallback, cooldown, log } = setup({
+		chain: [{ model: "orc/second" }, { model: "antigravity/primary" }],
+		catalog: ["orc/second", "antigravity/primary"],
+	}, "antigravity/primary");
+	assert.equal(await fallback.onSettled([login]), true);
+	assert.deepEqual(log, ["model orc/second", "thinking medium", "notice antigravity/primary->orc/second auth", "resume true"]);
+	assert.equal(cooldown.reason("antigravity/primary", 1000, "s1"), "auth");
+	assert.equal(cooldown.available("antigravity/primary", 1000, "s2"), true);
+	assert.equal(cooldown.available("antigravity/primary", 1000 + 1_800_000 - 1, "s1"), false);
+	assert.equal(cooldown.available("antigravity/primary", 1000 + 1_800_000, "s1"), true);
+	assert.equal(await fallback.onSettled(failed("401")), false, "the episode must not loop back to the primary");
+});
+
+test("Antigravity text cannot switch a foreign orchestrator but a structured 401 can", async () => {
+	const login = { role: "assistant", stopReason: "error", errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+	const foreign = setup();
+	assert.equal(await foreign.fallback.onSettled([login]), false);
+	assert.deepEqual(foreign.log, []);
+
+	const structured = setup();
+	assert.equal(await structured.fallback.onSettled([{ ...login, diagnostics: [{ error: { code: 401 } }] }]), true);
+	assert.equal(structured.cooldown.reason("orc/primary", 1000), "auth");
+});
 
 test("an orchestrator turn that hits its usage limit switches the session model and resumes", async () => {
 	const { fallback, log, current } = setup();

@@ -368,6 +368,12 @@ To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. 
 
 ## Control
 
+### Gentle Momentum — Pick up unfinished work
+
+If the agent stops after starting a task, you may not need to type “continue.” With Gentle Todo enabled, **Momentum is on by default** in the primary session. At the first eligible stop within ten minutes of your prompt, it gives the agent one visible chance to reassess newly actionable tasks. It skips blocked plans and never grants new permissions. The extra turn can use more tokens.
+
+Check with `/gentle:momentum status`. Use `/gentle:momentum off` to disable it for this session or `/gentle:momentum on` to restore it. Starting, resuming or reloading a session restores the default. [When Momentum runs](docs/work-continuity.md#gentle-momentum) · [Benchmark and limitations](docs/gentle-momentum-benchmark.md)
+
 ### Permission modes — Normal, Auto, or YOLO
 
 <img width="100%" src="docs/assets/diagrams/permission-modes.svg" alt="Three permission modes from more to fewer questions: Normal keeps standard prompts, Auto lets an independent check decide and does not run unavailable or stale decisions, YOLO gives standing permission for scoped work while destructive actions still ask; in every mode explicit restrictions, destructive guards, and independent consent remain">

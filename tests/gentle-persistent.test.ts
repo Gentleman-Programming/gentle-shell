@@ -53,27 +53,37 @@ async function active() {
 	return run;
 }
 
-test("off by default; session-local controls never enable children or disabled todo", async () => {
+test("new sessions default on; controls stay local to primary sessions with Todo enabled", async () => {
 	const run = install();
-	run.start();
-	assert.match((await run.todo()).content[0].text, /Check the result/);
-	assert.equal(run.settle(), undefined);
-	assert.equal(await run.command("status"), "Gentle Persistent: off");
-	await run.command("on");
+	assert.equal(await run.command("status"), "Gentle Persistent: on");
 	assert.equal(await run.command("bad"), "Usage: /gentle:persistent on|off|status");
 	assert.equal(await run.command("status"), "Gentle Persistent: on");
+	await run.command("off");
 	run.switchTo("two");
-	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	assert.equal(await run.command("status"), "Gentle Persistent: on");
 	run.switchTo("one");
-	run.fire("session_shutdown");
 	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	run.fire("session_shutdown");
+	assert.equal(await run.command("status"), "Gentle Persistent: on");
 	for (const env of [{ GENTLE_PI_AGENTS_CHILD: "1" }, { GENTLE_PI_TODO: "off" }]) {
 		assert.equal(install(env).commands.size, 0);
 	}
 });
 
-test("one visible reassessment preserves earlier entries and does not reset on more writes", async () => {
-	const run = await active();
+test("session start, resume and reload reset a session opt-out", async () => {
+	const run = install();
+	for (const reason of ["startup", "resume", "reload"]) {
+		await run.command("off");
+		run.fire("session_start", { reason });
+		assert.equal(await run.command("status"), "Gentle Persistent: on", reason);
+	}
+});
+
+test("one visible reassessment by default preserves earlier entries and does not reset on more writes", async () => {
+	const run = install();
+	run.fire("session_start", { reason: "startup" });
+	run.start();
+	assert.match((await run.todo()).content[0].text, /Check the result/);
 	run.fire("agent_end");
 	const result = run.settle();
 	assert.equal(result.continue, true);
@@ -148,6 +158,10 @@ test("off, decisions, tool failures, waits and delivered steering disarm the run
 	const run = await active();
 	assert.equal(await run.command("off"), "Gentle Persistent: off");
 	assert.equal(run.settle(), undefined);
+	run.start();
+	await run.todo({ action: "update", id: 1, status: "in_progress" });
+	assert.equal(run.settle(), undefined);
+	assert.equal(await run.command("status"), "Gentle Persistent: off");
 	for (const [name, event] of [
 		["ui_prompt_start", {}], ["message_start", { message: { role: "user" } }],
 		["agent_settled", {}], ["session_tree", {}],

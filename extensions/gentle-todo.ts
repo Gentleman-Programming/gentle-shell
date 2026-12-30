@@ -98,7 +98,7 @@ const REASSESS = "Gentle Persistent: Reassess the open todo work once against th
 
 interface TodoSession {
 	state: TodoState;
-	persistent?: boolean;
+	persistent: boolean;
 	reassessment?: { initial: TodoState; expires: number; userDelivered: boolean };
 	turn: number;
 	/** Separate from the existing run-based card freshness. */
@@ -147,14 +147,14 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		const key = sessionKey(ctx);
 		let current = sessions.get(key);
 		if (!current) {
-			current = { state: emptyTodo(), turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
+			current = { state: emptyTodo(), persistent: true, turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
 			sessions.set(key, current);
 		}
 		return current;
 	};
 
 	pi.registerCommand?.("gentle:persistent", {
-		description: "Reassess unfinished todo work once per user prompt (on|off|status; default off)",
+		description: "Reassess unfinished todo work once per user prompt (on|off|status; default on)",
 		async handler(args, ctx) {
 			const current = session(ctx);
 			const action = args.trim();
@@ -422,7 +422,7 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 
 	pi.on("session_start", (_event, ctx) => {
 		const current = session(ctx);
-		current.persistent = false;
+		current.persistent = true;
 		current.reassessment = undefined;
 		// A list that was already finished when the session was left is history,
 		// not work: it would otherwise sit on screen until two more turns pass.

@@ -1126,7 +1126,7 @@ A project can still override the global default with:
 
 ## Gentle Persistent
 
-`/gentle:persistent on` enables one [bounded reassessment](work-continuity.md#gentle-persistent) per eligible user prompt in this session. `/gentle:persistent status` reports the setting. `/gentle:persistent off` cancels eligibility and restores the default. Requires Gentle Todo in the primary session. An extra model request can incur usage.
+Gentle Persistent is **on by default** in primary sessions with Gentle Todo. Each eligible user prompt can trigger one [bounded reassessment](work-continuity.md#gentle-persistent). The extra model request can incur usage. `/gentle:persistent off` cancels any pending check and disables further checks until you run `/gentle:persistent on` or start, resume or reload a session. `/gentle:persistent status` reports the setting.
 
 ## Model and effort assignment
 

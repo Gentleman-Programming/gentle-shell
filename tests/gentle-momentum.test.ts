@@ -155,6 +155,28 @@ test("rejected blocked update preserves the pending task but disarms reassessmen
 	assert.equal(run.settle(), undefined);
 });
 
+test("only hidden Todo snapshots and reminders can trail the assistant stop", async () => {
+	const state = { role: "custom", customType: "gentle-todo-state", display: false };
+	const reminder = { ...state, customType: "gentle-todo-reminder" };
+	const settle = async (...tail: object[]) => (await active()).settle({
+		context: { contextMessages: [assistant, ...tail], pendingMessages: [] },
+	});
+	assert.equal(await settle({ ...state, customType: "other" }, reminder), undefined);
+	assert.equal(await settle({ ...reminder, display: true }), undefined);
+	assert.equal((await settle(state, reminder))?.continue, true);
+});
+
+test("MCP wait tools disarm reassessment without matching unrelated suffixes", async () => {
+	for (const toolName of ["other__subagent_run", "mcp__worker__other__subagent_run"]) {
+		const run = await active();
+		run.fire("tool_execution_end", { toolName });
+		assert.equal(run.settle()?.continue, true, toolName);
+	}
+	const run = await active();
+	run.fire("tool_execution_end", { toolName: "mcp__worker__subagent_run" });
+	assert.equal(run.settle(), undefined);
+});
+
 test("off, decisions, tool failures, waits and delivered steering disarm the run", async () => {
 	const run = await active();
 	assert.equal(await run.command("off"), "Gentle Momentum: off");

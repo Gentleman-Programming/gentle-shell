@@ -189,7 +189,9 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		current.reassessment = undefined;
 		if (!run.userDelivered || Date.now() >= run.expires || event.continue || event.outcome !== "completed" ||
 			ctx.signal?.aborted || ctx.hasPendingMessages() || event.context.pendingMessages.length) return;
-		const last = event.context.contextMessages.at(-1);
+		// Pi can persist our hidden request messages after the reply at turn_end.
+		const last = event.context.contextMessages.findLast(message =>
+			message.role !== "custom" || message.display !== false || !PLACED_TYPES.has(message.customType));
 		if (last?.role !== "assistant" || last.stopReason !== "stop" || last.endTurn === false) return;
 		const initial = new Map(run.initial.tasks.map(task => [task.id, task.status]));
 		const progressed = current.state.tasks.some(task => {
@@ -515,7 +517,8 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
-		if (event.isError || WAIT_TOOLS.has(event.toolName)) disarm(ctx);
+		const bareName = event.toolName.replace(/^mcp__.+?__/, "");
+		if (event.isError || WAIT_TOOLS.has(bareName)) disarm(ctx);
 		if (event.toolName !== TODO_TOOL_NAME) return;
 		show(session(ctx));
 	});

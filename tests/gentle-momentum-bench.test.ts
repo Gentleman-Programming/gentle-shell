@@ -88,6 +88,17 @@ test("normal work verifies in both SDK sessions without reassessment", async () 
 	}
 });
 
+for (const count of [3, 4]) {
+	test(`normal stop after ${count} todo lists reassesses once only when enabled`, async () => {
+		const lists = Array.from({ length: count }, () => ["todo", { action: "list" }]);
+		const rows = await offlinePair(1, [plan, ...lists]);
+		assert.deepEqual(rows.map(r => [r.arm, r.failure, r.planned, r.attempts, r.reminders]), [
+			["off", undefined, true, count + 2, 0],
+			["on", undefined, true, count + 3, 1],
+		]);
+	});
+}
+
 test("injected progress stop after todo: only on recovers and verifies", async () => {
 	const rows = await offlinePair(2);
 	assert.deepEqual(rows.map(r => [r.arm, r.scenario, r.injected, r.attempts, r.reminders, r.verified]), [

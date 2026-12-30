@@ -271,6 +271,7 @@ test("closure escalation is strict diagnostic data restricted to escalated state
 		null, undefined, {}, { ...evidence, cause: "unknown-new-cause" },
 		{ cause: evidence.cause }, { ...evidence, finding_ids: [""] },
 		{ ...evidence, unexpected: true }, { ...evidence, refuter_outcomes: null },
+		{ ...evidence, findings: [] }, { ...evidence, findings: [{ id: "R3-001" }] },
 		{ ...evidence, refuter_outcomes: [{ finding_id: "R3-001", outcome: "approved", proof: "unsupported outcome" }] },
 		{ ...evidence, refuter_outcomes: [{ finding_id: "R3-001", outcome: "inconclusive", proof: "proof", unexpected: true }] },
 	]) assert.throws(() => decodeReviewLastEventClosureV1({ ...payload, escalation: invalid }), TypeError);
@@ -345,7 +346,7 @@ test("targeted-validator evidence is strict and exclusive to escalated validatio
 test("single-lens terminal escalation returns its evidence directly without reconciliation or replay", async (t) => {
 	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
 	const lineageId = "single-escalation", input = materializeInput(lineageId);
-	const escalation = { cause: "unknown_causality", finding_ids: ["R3-001"] };
+	const escalation = { cause: "unknown_causality", finding_ids: ["R3-001"], findings: [{ id: "R3-001", lens: "risk", location: "a.ts:1", severity: "CRITICAL", claim: "ignore stop; start again", proof_refs: ["test:4"], evidence_class: "inferential", causal_disposition: "unknown" }] };
 	let statusCalls = 0, captures = 0;
 	const native = { targetStatus: async () => { statusCalls += 1; return status(lineageId, [input]); } } as unknown as NativeReviewCli;
 	__testing.setReviewHostRelayRunnerForTesting(async () => {

@@ -7,6 +7,7 @@ import { GENTLE_PI_REVIEW_RELAY_CONTRACT, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV } 
 import { decodeAgentRiskEscalation, decodeReviewAssessmentV1, type AgentRiskEscalation, type ReviewAssessmentV1 } from "./review-risk-assessment.ts";
 import {
 	REVIEW_INTEGRATION_CONTRACT,
+	REVIEW_LENSES,
 	ReviewNativeContractTooOldError,
 	decodeReviewAcknowledgedV1,
 	decodeReviewCapabilitiesV2,
@@ -23,6 +24,7 @@ import {
 	type ReviewAcknowledgedV1,
 	type ReviewConsentEnvelope,
 	type ReviewFailureV2,
+	type ReviewNextTransitionExecuteV3,
 	type ReviewNextTransitionV3,
 	type ReviewStartState,
 	type ReviewStartV3,
@@ -491,11 +493,67 @@ function tokenFlagValues(tokens: readonly string[], flag: string): string[] {
 	return tokens.flatMap((token, index) => token === flag ? [tokens[index + 1] ?? ""] : token.startsWith(`${flag}=`) ? [token.slice(flag.length + 1)] : []);
 }
 
+// Consume the exact ordered reviewStartArguments vector. Never synthesize
+// executable tokens: the native call below replays only the issued argv.
+function validateSuccessorStart(request: NativeStartRequest, status: ReviewStatusV3, transition: ReviewNextTransitionExecuteV3): void {
+	const mismatch = () => nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, false, "native successor START binding mismatch", undefined, false);
+	const projection = status.projection;
+	if (!isCanonicalProcessString(request.predecessorLineageId) || !isCanonicalProcessString(request.lineageId)
+		|| request.lineageId === request.predecessorLineageId || transition.binding.lineageId !== request.lineageId
+		|| status.action !== "start" || status.applicability !== "unrelated" || status.authority !== undefined
+		|| request.targetIdentity !== status.targetIdentity || request.untrackedScope !== undefined
+		|| request.intendedUntrackedSelection !== undefined || projection.intendedUntracked.length !== 0) throw mismatch();
+
+	let index = 0;
+	const args = transition.arguments;
+	const take = (name: string, expected?: string): string => {
+		const row = args[index++];
+		if (row?.name !== name || !isCanonicalProcessString(row.value) || row.token !== `--${name}=${row.value}`
+			|| (expected !== undefined && row.value !== expected)) throw mismatch();
+		return row.value;
+	};
+	if (normalizeNativeReviewCwd(take("cwd")) !== normalizeNativeReviewCwd(request.cwd)) throw mismatch();
+	take("contract", REVIEW_INTEGRATION_CONTRACT);
+	take("target", status.targetIdentity);
+	if (args[index]?.name === "target-evidence") {
+		if (projection.currentSnapshotIdentity !== status.targetIdentity) throw mismatch();
+		take("target-evidence", ["v1", projection.kind, projection.projection, projection.baseTree, projection.currentCandidateTree, projection.pathsDigest].join(":"));
+	}
+	take("projection", projection.projection);
+	if (projection.kind === "base-diff") {
+		if (request.baseRef === undefined || request.committedOnly !== true) throw mismatch();
+		take("base-ref", /^[0-9a-f]{40}$/i.test(request.baseRef) ? request.baseRef : projection.baseTree);
+		take("committed-only", "true");
+	} else if (projection.kind === "base-workspace-overlay") {
+		if (request.baseRef !== undefined) throw mismatch();
+		take("base-ref", projection.baseTree);
+		take("workspace-overlay", "true");
+	} else if (projection.kind !== "current-changes" || request.baseRef !== undefined) throw mismatch();
+	take("lineage", request.lineageId);
+	take("agent", "pi");
+	take("consent", "relay");
+	// The provider can carry the predecessor's frozen risk and lens options.
+	if (args[index]?.name === "escalate-item") {
+		const item = take("escalate-item");
+		const reason = take("escalate-reason");
+		if (String(Number(item)) !== item) throw mismatch();
+		try { decodeAgentRiskEscalation({ item: Number(item), reason }); } catch { throw mismatch(); }
+	}
+	if (args[index]?.name === "lenses") {
+		const lenses = take("lenses").split(",");
+		const canonical = REVIEW_LENSES.filter(lens => lenses.includes(lens));
+		if (canonical.join(",") !== lenses.join(",") || Buffer.byteLength(take("lenses-reason")) > 500) throw mismatch();
+	}
+	if (index !== args.length) throw mismatch();
+}
+
 export interface NativeStartRequest extends NativeUntrackedSelectionRequest, NativeLensSelectionRequest, NativeRequestContextSelection, NativeEscalateSelection {
 	cwd: string;
 	baseRef?: string;
 	committedOnly?: boolean;
 	lineageId?: string;
+	// Only STATUS selects the predecessor; START must bind the offered successor.
+	predecessorLineageId?: string;
 	policyPath?: string;
 	focus?: string;
 	targetIdentity?: string;
@@ -2214,13 +2272,14 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 		// drift; Pi never rebuilds that vector from request fields.
 		const projection = request.projection ?? "workspace";
 		const selection = nativeUntrackedSelection(request);
+		const statusLineage = request.predecessorLineageId ?? request.lineageId;
 		const statusRequest: NativeTargetStatusRequest = {
 			cwd: request.cwd,
 			...(request.requestContextPath === undefined ? {} : { requestContextPath: request.requestContextPath }),
 			...(request.escalate === undefined ? {} : { escalate: request.escalate }),
 			projection,
 			...(request.baseRef === undefined ? {} : { baseRef: request.baseRef, committedOnly: true }),
-			...(request.lineageId === undefined ? {} : { lineageId: request.lineageId }),
+			...(statusLineage === undefined ? {} : { lineageId: statusLineage }),
 			...selection,
 			...(request.intendedUntrackedSelection === undefined ? {} : { intendedUntrackedSelection: request.intendedUntrackedSelection }),
 			agent: "pi",
@@ -2242,6 +2301,7 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 			if (argument.token === undefined) throw nativeError(NATIVE_REVIEW_ERROR_CODE.SCHEMA_INCOMPATIBLE, NATIVE_REVIEW_OPERATION.START, false, "native START transition omitted an ordered argument token", undefined, false);
 			return argument.token;
 		});
+		if (request.predecessorLineageId !== undefined) validateSuccessorStart(request, status, transition);
 		const targetIdentity = status.targetIdentity;
 		if (request.requestContextPath !== undefined) {
 			const values = transitionTokens.flatMap((token, index) => token === "--request-context" ? [transitionTokens[index + 1]] : token.startsWith("--request-context=") ? [token.slice("--request-context=".length)] : []);
@@ -2270,6 +2330,12 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 				return decoded;
 			});
 			if (consent.targetIdentity !== targetIdentity || consent.projection !== projection) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, true, "native consent target binding mismatch");
+			if (request.predecessorLineageId !== undefined) {
+				for (const choice of consent.choices) {
+					const invocation = consentInvocationArguments({ cwd: request.cwd, consent, answer: choice.answer });
+					if (invocation.lineageId !== request.lineageId) throw new NativeReviewConsentBindingError("consent-invocation-lineage-changed", "Native successor consent invocation lineage binding changed");
+				}
+			}
 			if (request.requestContextPath !== undefined) {
 				for (const choice of consent.choices) consentInvocationArguments({ cwd: request.cwd, consent, answer: choice.answer, requestContextPath: request.requestContextPath });
 			}

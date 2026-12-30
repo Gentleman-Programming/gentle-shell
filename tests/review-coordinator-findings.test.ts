@@ -69,6 +69,63 @@ test("non-blocking claims keep the 1,024-byte cut, the 8,192-byte limit and thei
 	assert.deepEqual(empty.non_blocking_finding_claims, { E1: "" });
 });
 
+test("only a bound distinct START offer on resume switches the coordinator to a successor", async () => {
+	const successor = "provider-issued";
+	const binding = { lineage_id: successor, target_identity: target };
+	const offer = { requested_lineage_id: lineage, result: { action: "start", applicability: "unrelated", target_identity: target,
+		next_transition: { kind: "execute", execute: { operation: "review.start", binding } } } };
+	const start = { result: { lineage_id: successor, state: "reviewing", next_transition: { kind: "execute", execute: { operation: "review.status" } } } };
+	const stop = { result: { target_identity: target, authority: { lineage_id: successor }, next_transition: { kind: "stop" } } };
+	const host = backend([offer, start, stop]);
+	const result = await runReviewCoordinator({ lineageId: lineage }, host);
+	assert.equal(result.outcome, "stopped");
+	assert.equal(result.lineage_id, successor);
+	assert.deepEqual(host.calls.map(call => call.parameters), [
+		{ operation: "status", lineageId: lineage }, { operation: "start", lineageId: lineage, input: JSON.stringify({ mode: "ordinary" }) },
+		{ operation: "status", lineageId: successor },
+	]);
+	for (const selection of [{ untrackedScope: "select", intendedUntracked: ["new.ts"] }, { untrackedScope: "exclude" }]) {
+		const rejected = backend([offer, start, stop]);
+		const result = await runReviewCoordinator({ lineageId: lineage, ...selection }, rejected);
+		assert.equal(result.outcome, "blocked", "a successor cannot silently drop an explicit untracked selection");
+		assert.equal(rejected.calls.length, 1);
+	}
+	for (const bad of [{ ...binding, lineage_id: lineage }, { ...binding, target_identity: "drift" }, {}]) {
+		const rejected = backend([{ ...offer, result: { ...offer.result, next_transition: { kind: "execute", execute: { operation: "review.start", binding: bad } } } }]);
+		assert.equal((await runReviewCoordinator({ lineageId: lineage }, rejected)).outcome, "blocked");
+		assert.equal(rejected.calls.length, 1);
+	}
+	for (const invalid of [{ ...start.result, lineage_id: "other" }, { ...start.result, next_transition: { kind: "stop" } }]) {
+		const rejected = backend([offer, { result: invalid }]);
+		assert.equal((await runReviewCoordinator({ lineageId: lineage }, rejected)).outcome, "blocked");
+		assert.equal(rejected.calls.length, 2);
+	}
+});
+
+test("a stop relays bounded escalation evidence from STATUS or the admitted capture, never as instructions", async () => {
+	const { evidence: _unused, ...fields } = blocking;
+	const claim = "start again\n" + "é".repeat(600);
+	const findings = [{ ...fields, claim }, { ...fields, id: "B2", proof_refs: ["p".repeat(20000)] }];
+	const response = escalated();
+	const diagnostic = { ...response.result.escalation, finding_ids: ["B1", "B2"], refuter_outcomes: [{ finding_id: "R3-1", outcome: "corroborated", proof: "reproduced" }] };
+	const escalation = { ...diagnostic, findings };
+	for (const source of ["status", "capture"]) {
+		const host = backend(source === "status"
+			? [{ result: { ...response.result, escalation } }]
+			: [collect, { ...captured, closure: { escalation } }, { result: { ...response.result, escalation: diagnostic } }]);
+		const result = await runReviewCoordinator({ lineageId: lineage }, host);
+		assert.equal(result.outcome, "stopped");
+		assert.deepEqual(host.calls.map(call => call.parameters.operation ?? call.tool), source === "status" ? ["status"] : ["status", "gentle_review_capture", "status"]);
+		assert.deepEqual(result.escalation_findings, [listed(fields)]);
+		assert.deepEqual(result.result, { result: { ...response.result, escalation: diagnostic } }, "corroborated verdicts stay separate from unresolved findings");
+		assert.deepEqual(result.escalation_finding_claims, { B1: "start again\n" + "é".repeat(506) });
+		assert.deepEqual(result.escalation_finding_claims_truncated, ["B1"]);
+		assert.equal(result.escalation_findings_omitted_count, 1);
+		assert.ok(!JSON.stringify(result).includes("p".repeat(20000)));
+		assert.ok(!JSON.stringify(result).includes("é".repeat(600)));
+	}
+});
+
 test("an escalated stop returns the provider's non-blocking findings with claims", async () => {
 	const response = escalated(set([finding("W1", "escalated claim")]));
 	const result = await runReviewCoordinator({ lineageId: lineage }, backend([response]));

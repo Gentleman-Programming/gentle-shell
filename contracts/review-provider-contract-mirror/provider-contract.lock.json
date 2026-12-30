@@ -1,17 +1,16 @@
 {
   "schema": "gentle-pi.review-provider-contract-mirror-lock/v1",
   "acquisition": "field-test-local",
-  "contract_semver": "1.8.0",
+  "contract_semver": "1.9.0",
   "source": {
-    "kind": "archive",
-    "archive_sha256": "540e986d42866f12a63e40ca33731f5fe88cbf16f1d655991e64b021e8a319f6"
+    "kind": "tree"
   },
-  "tree_sha256": "0330b14a6d783d198f785ae82b82605f218870cb004f14319db24a302210db07",
+  "tree_sha256": "6e192c972af71390ad88f6e49fef803d2678b5ec9b578c10dcf6b3422fb1ce31",
   "entries": {
     "README.md": "3a655c2f19aee02636da062f0cae7a189b7e5f691c8ba8010f2ed50e5d8e8d70",
-    "manifest.json": "ea2da709a4d15c1d788cd789acbf2cd474ac7ef0c85fb74d9cf9b4d552740adc",
-    "orchestration/pi.md": "c3da02920ad49c6e6d06045af8a0856003e6f95db91f0b8652ffb7cd30a1e3dc",
-    "routing/pi.md": "9e38df86c6733672c5b07e3cf6727da254395c8c5d43c1c742d9eae305fc7be4",
+    "manifest.json": "fd89684aa0a57a79a31802d5927be244dbae7bccb76af4dd9c9d0e13e83c6a46",
+    "orchestration/pi.md": "6a3fe645dfffad8369d57a397edfa5a2db6bcf9aa5c8d8504a22855b1bb63b13",
+    "routing/pi.md": "70582fa05f32ab93a932b00366f41d979ece41c57c7fd8578b49f99ace72d288",
     "schemas/lens.schema.json": "fb4b03ef18925c0ad9e804ecea50c30037fa9cb947a7e45ffa8fe0d6693177ab",
     "schemas/refuter.schema.json": "36f8267c6c3f04600b8f1cb77df70d90858611af822cc81922efd6b3502fb646",
     "schemas/targeted-validator.schema.json": "40e397195bdfbc6782fc3090f20c5be082e4d14d2855314f99ecb8506133eddc",
@@ -20,8 +19,8 @@
     "vectors/targeted-validator.json": "7b5a5165e3a913863fb98d2ba5387811860c21333b5c37e6ed3b4e0d121cf2fa"
   },
   "generated": {
-    "generated/provider-capabilities.baseline.json": "5da9814606e8dc8ed7021bc111d30f85770aab63acb0c9c271f38adf794c8ff0",
-    "generated/provider-roles.baseline.json": "ef5451cc63e515fe2cbe8e2c34b27e4ac0b5856f22ce4234f9f2c9686a5e9e52"
+    "generated/provider-capabilities.baseline.json": "888ce6d9d42fd169312e6e1c69c4e72fe119406d5c0e8398696ea621a72aeeef",
+    "generated/provider-roles.baseline.json": "d8bed24edafcff9dbdbe96a8b72856b92fd9e03de6aa204df59593f19170a001"
   },
   "runtimes": [
     "claude-code",

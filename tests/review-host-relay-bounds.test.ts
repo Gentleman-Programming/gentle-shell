@@ -17,7 +17,7 @@ test("the installed Pi contract explains how to acknowledge a bound reviewer for
 	const pi = readFileSync(join(root, `v${lock.contract_semver}`, "bundle", "orchestration", "pi.md"), "utf8");
 	const guidance = pi.replace(/\s+/g, " ");
 	assert.ok(guidance.includes(
-		"then resubmit the same exact binding with `reviewerRunAcknowledged: true`. " +
+		"then resubmit the same exact binding with `reviewerRunAcknowledged: true` without waiting for an answer. " +
 		"If issued, set `reviewerForecastId` to the current `cost_forecast.forecast_id`; " +
 		"omit `reviewerForecastId` when no ID is issued.",
 	), "Pi must acknowledge the same binding, relay the current forecast ID only if issued, and omit it otherwise");

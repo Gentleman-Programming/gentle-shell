@@ -27,6 +27,7 @@ type PanelResult = {
 	name?: string;
 	config?: AgentModelConfig;
 	orchestratorMode?: "organic" | "full-delegation";
+	editorDraft?: { orchestratorMode?: "organic" | "full-delegation" } | null;
 };
 
 function teamRouting(): AgentModelConfig {
@@ -92,12 +93,13 @@ test("w toggles back: a committed full-delegation profile drafts organic", () =>
 });
 
 test("esc counts a drafted mode as an unsaved change exactly like a routing edit", () => {
-	const warned = renderPanel(["w", "\x1b"], panelFile());
-	assert.match(warned.join("\n"), /Unsaved changes\. Press esc again to close without saving\./);
+	// B2: the footer counts the drafted mode, and one esc closes carrying it as the retained draft.
 	const closed: PanelResult[] = [];
-	renderPanel(["w", "\x1b", "\x1b"], panelFile(), closed);
+	const drafted = renderPanel(["w", "\x1b"], panelFile(), closed);
+	assert.match(drafted.join("\n"), /● 1 unsaved/);
 	assert.deepEqual(closed.map((result) => result.type), ["close"]);
-	// The untouched panel still closes on the first esc: the mode alone arms the warning.
+	assert.equal(closed[0]?.editorDraft?.orchestratorMode, "full-delegation");
+	// The untouched panel also closes on the first esc.
 	const untouched: PanelResult[] = [];
 	renderPanel(["\x1b"], panelFile(), untouched);
 	assert.deepEqual(untouched.map((result) => result.type), ["close"]);
@@ -282,14 +284,17 @@ async function runLoop(
 	fixture: PanelHomeFixture,
 	scripted: Array<unknown | { drive: string[] }>,
 	options: { answers?: string[] } = {},
-): Promise<{ screens: string[]; notifications: string[]; actions: unknown[] }> {
+): Promise<{ screens: string[]; notifications: string[]; actions: unknown[]; confirmTitles: string[] }> {
 	const screens: string[] = [];
 	const notifications: string[] = [];
 	const actions: unknown[] = [];
+	const confirmTitles: string[] = [];
 	const answers = options.answers ?? [];
 	let answerIndex = 0;
 	const manager = actionManager(fixture.root);
 	const ui = {
+		// Saving the default offers the Make default apply (#3484); decline it to check the save alone.
+		confirm: async (title: string) => { confirmTitles.push(title); return false; },
 		notify(message: string) { notifications.push(message); },
 		input: async () => answers[answerIndex++],
 		custom: async (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => { render(width: number): string[]; handleInput(data: string): void }) => {
@@ -318,7 +323,7 @@ async function runLoop(
 		modelRegistry: { getAvailable: async () => [], find: () => ({ provider: "openai", id: "gpt-6.1-sol" }) },
 	} as unknown as ExtensionContext;
 	await __testing.openProfilesPanelLoop(ctx, LIVE, "team");
-	return { screens, notifications, actions };
+	return { screens, notifications, actions, confirmTitles };
 }
 
 test("save lands the mode and the routing in one write", async (t) => {
@@ -383,20 +388,24 @@ test("use-session with an unchanged mode writes nothing (preserved shape)", asyn
 
 // ---- draft-loss paths ------------------------------------------------------
 
-test("switch-save carries the mode draft: arrowing to another tab and saving keeps it", async (t) => {
+test("a tab round trip keeps the mode draft: arrowing away and back, then saving, persists it", async (t) => {
 	const fixture = panelHomeFixture(t);
 	fixture.writeStore(
 		{ team: { orchestrator: { model: "openai/gpt-6.1-sol" } }, other: {} },
 		{ active: "team" },
 	);
-	// w drafts the mode, → opens the switch prompt, s saves the left profile
-	// (mode and routing in one write), esc closes the freshly shown profile.
-	const { actions, screens } = await runLoop(fixture, [{ drive: ["w", "\x1b[C", "s", "\x1b"] }]);
+	// B2: w drafts the mode, → shows the other tab without a prompt, ← returns to the
+	// retained draft, s saves it (mode and routing in one write). After declining the refresh, esc closes.
+	const { actions, screens, confirmTitles } = await runLoop(fixture, [
+		{ drive: ["w", "\x1b[C", "\x1b[D", "s"] },
+		{ drive: ["\x1b"] },
+	]);
+	assert.deepEqual(confirmTitles, ["Apply orchestrator-only profile?"]);
 	const saved = readProfilesFileResult(fixture.storePath);
 	const file = saved.status === "valid" ? saved.file : undefined;
-	assert.deepEqual(file?.workflow?.["team"], { orchestratorMode: "full-delegation" }, "the switch write keeps the drafted mode");
+	assert.deepEqual(file?.workflow?.["team"], { orchestratorMode: "full-delegation" }, "the save after the tab round trip keeps the drafted mode");
 	assert.deepEqual(JSON.parse(JSON.stringify(file?.profiles["team"])), { orchestrator: { model: "openai/gpt-6.1-sol" } });
-	assert.match(screens.at(-1) ?? "", /Showing "other"/, "the switch continues to the next profile");
+	assert.match(screens.at(-1) ?? "", /Saved "team"\. The global routing was not refreshed/, "the save ran on the team tab the draft returned to");
 	assert.equal((actions.at(-1) as PanelResult | undefined)?.type, "close");
 });
 
@@ -404,7 +413,7 @@ test("the custom model prompt round trip keeps the mode draft, and saving after 
 	const fixture = panelHomeFixture(t);
 	fixture.writeStore({ team: { orchestrator: { model: "openai/gpt-6.1-sol" } } }, { active: "team" });
 	const { actions } = await runLoop(fixture, [
-		{ type: "custom", target: "gentle-ai-worker", config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, modeDraft: "full-delegation" },
+		{ type: "custom", target: "gentle-ai-worker", config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, editorDraft: { config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, orchestratorMode: "full-delegation" } },
 		{ drive: ["s"] },
 		{ type: "close" },
 	], { answers: ["openai/beta"] });

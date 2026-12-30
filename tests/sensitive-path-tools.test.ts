@@ -138,7 +138,7 @@ for (const mode of ["yolo", "super-yolo"] as const) {
 	});
 }
 
-// T7 (odd/tasks/herdr-desktop.md, B1): the desktop inbox, outbox and snapshots
+// T7: the desktop inbox, outbox and snapshots
 // under `<agentDir>/desktop/` are the human's channel into a live session, so
 // the agent's own file tools and shell commands cannot write an action there.
 // Only the real folders are guarded: `<agent home>/desktop` for the resolved
@@ -583,6 +583,28 @@ test("auth.json matching is exact for the shared list and the guard's read tool 
 		assert.deepEqual(await call("read", { path }), { block: true, reason: reason(path) }, path);
 	}
 	for (const path of ["oauth.json", "auth.json.example", "src/auth.jsonc", "my-auth.json"]) {
+		assert.equal(isSensitiveRepositoryPath(path), false, path);
+		assert.equal(await call("read", { path }), undefined, path);
+	}
+});
+
+test("the intercom credential files are denied to file tools and shell words (#3664 SF1)", async () => {
+	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts"), call = toolCall();
+	const denied = [
+		"/home/u/.pi/agent/gentle-agents/intercom-peers.json",
+		"gentle-agents/intercom-peers.json",
+		"/home/u/.pi/agent/gentle-agents/intercom-peers.json.3f2a.tmp",
+		"/home/u/.gentle-shell/gentle-ai/intercom/devices.json",
+		"intercom/devices.json.4242.ab12cd34.tmp",
+		"INTERCOM/DEVICES.JSON",
+	];
+	for (const path of denied) {
+		assert.equal(isSensitiveRepositoryPath(path), true, path);
+		for (const tool of ["read", "write", "edit", "grep"]) assert.deepEqual(await call(tool, { path }), { block: true, reason: reason(path) }, `${tool} ${path}`);
+	}
+	assert.deepEqual(await call("bash", { command: "cat ~/.pi/agent/gentle-agents/intercom-peers.json" }), { block: true, reason: reason("~/.pi/agent/gentle-agents/intercom-peers.json") });
+	// The docs, the modules and their tests, and other devices files stay ordinary paths.
+	for (const path of ["docs/intercom-peers.md", "lib/intercom-peers.ts", "tests/intercom-peers.test.ts", "serve/devices.json", "intercom/devices.jsonc", "my-intercom-peers.json"]) {
 		assert.equal(isSensitiveRepositoryPath(path), false, path);
 		assert.equal(await call("read", { path }), undefined, path);
 	}

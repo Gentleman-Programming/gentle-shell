@@ -133,7 +133,7 @@ for (const drift of ["root", "commonDir", "missing"] as const) {
 			{ getSessionId: () => "bound", getEntries: () => [] }, "/session/subdir", (path) => path === "/session/subdir" ? current : original);
 		registry.start();
 		current = drift === "missing" ? undefined : { ...original, [drift]: "/foreign" };
-		assert.throws(() => registry.register(original.root, "explicit"), /identity changed/);
+		assert.throws(() => registry.register(original.root, "explicit"), /identity changed[\s\S]*\/reload/);
 		assert.deepEqual(registry.roots(), []);
 		assert.equal(entries.length, 1);
 		current = original;

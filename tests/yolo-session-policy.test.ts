@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { YoloSessionPolicy, YOLO_DIRECTIVE, YOLO_STATUS_TEXT, SUPER_YOLO_STATUS_TEXT, AUTO_MODE_NOTICE, updateYoloPrompt, registerYoloSessionPolicy, discoverYoloUiAdapter, isSuperYoloSession } from "../lib/yolo-session-policy.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { ReviewSessionIdentity } from "../lib/review-session-standing-permission.ts";
+import type { ReviewSessionIdentity } from "../lib/review-session-identity.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 function identity(): ReviewSessionIdentity {

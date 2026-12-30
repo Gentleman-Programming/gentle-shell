@@ -32,6 +32,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const MINUTE = 60_000;
 const deadlines = Object.freeze({ build: 15 * MINUTE, resolve: 2 * MINUTE, version: 30_000, extract: 2 * MINUTE, pack: 5 * MINUTE });
 const MAX_SOURCE_BYTES = 100 * 1024 * 1024;
+const MAX_REFS_BYTES = 10 * 1024 * 1024;
 
 export class MainChannelError extends Error {
 	constructor(code, message, cause) {
@@ -83,19 +84,44 @@ export async function writeChannel(ctx, state, fs) {
 	await fs.rename(`${path}.tmp`, path);
 }
 
-/** Latest commit of `main` as an exact SHA (GitHub's raw-SHA media type). */
+/** How git smart HTTP opens a ref advertisement: the service line, then a flush. */
+const REFS_HEADER = "001e# service=git-upload-pack\n0000";
+
+/** The commit of refs/heads/main in a git smart HTTP ref advertisement, or null when the body
+ * is not complete or does not name it. After the header come pkt-lines, each led by its length
+ * in hex: one `<sha> <ref>` per ref, and a final flush (0000). */
+function advertisedMain(bytes) {
+	if (bytes.toString("latin1", 0, REFS_HEADER.length) !== REFS_HEADER) return null;
+	let sha = null;
+	let offset = REFS_HEADER.length;
+	while (offset < bytes.length) {
+		const header = bytes.toString("latin1", offset, offset + 4);
+		if (!/^[0-9a-f]{4}$/.test(header)) return null;
+		const length = Number.parseInt(header, 16);
+		if (length === 0) return offset + 4 === bytes.length ? sha : null;
+		if (length < 4 || offset + length > bytes.length) return null;
+		// The first ref carries the server's capabilities after a NUL.
+		const [ref] = bytes.toString("latin1", offset + 4, offset + length).split("\0", 1);
+		sha ??= /^([0-9a-f]{40}) refs\/heads\/main\n?$/.exec(ref)?.[1] ?? null;
+		offset += length;
+	}
+	return null;
+}
+
+/** Latest commit of `main` as an exact SHA, read as `git ls-remote` does: unlike
+ * api.github.com, this does not spend the network's anonymous API quota. */
 export async function resolveMainCommit(repository, { fetch }) {
 	let response;
+	let bytes = null;
 	try {
-		response = await fetch(`https://api.github.com/repos/${repository}/commits/main`, {
-			headers: { Accept: "application/vnd.github.sha", "User-Agent": "gentle-shell" },
-		});
+		response = await fetch(`https://github.com/${repository}.git/info/refs?service=git-upload-pack`, { headers: { "User-Agent": "gentle-shell" } });
+		if (response.ok) bytes = Buffer.from(await response.arrayBuffer());
 	} catch {
-		throw new MainChannelError("main-commit-unavailable", `the latest main commit of ${repository} could not be fetched`);
+		if (!response) throw new MainChannelError("main-commit-unavailable", `the latest main commit of ${repository} could not be fetched`);
 	}
-	const sha = response?.ok ? String(await response.text()).trim() : "";
-	if (!SHA.test(sha)) {
-		throw new MainChannelError("main-commit-unavailable", `GitHub did not return the latest main commit of ${repository} (HTTP ${response?.status ?? "error"})`);
+	const sha = bytes && bytes.length <= MAX_REFS_BYTES ? advertisedMain(bytes) : null;
+	if (!sha) {
+		throw new MainChannelError("main-commit-unavailable", `GitHub did not return the latest main commit of ${repository} (HTTP ${response.status})`);
 	}
 	return sha;
 }

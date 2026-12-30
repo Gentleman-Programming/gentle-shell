@@ -1,5 +1,5 @@
-// Gentle Shell Desktop actions (odd/tasks/herdr-desktop.md T7, S2/S5): the
-// Herdr app mods ask a live session to act by dropping one small JSON file in
+// Desktop feed actions: external
+// clients ask a live session to act by dropping one small JSON file in
 // the session's private inbox, `<agentDir>/desktop/inbox/<session>/<id>.json`;
 // the session answers in `<agentDir>/desktop/outbox/<session>/<id>.json`.
 //
@@ -9,28 +9,31 @@
 // owner's own rules still decide. Questions are never answered here: the
 // session only checks that the question the desktop shows is the one open and
 // tells it which keys the real TUI list takes; the keys are pressed in the
-// terminal like a person would. Consent prompts have no action at all, and a
-// provider consent or maintenance authorization the agent relays through an
-// ask tool is answered in the terminal only. `abort_turn` (T10) is the TUI's
+// terminal like a person would.
+// `abort_turn` (T10) is the TUI's
 // Esc Esc: the session's own abort, and only while its agent works.
 //
-// T11 (S10): a session that runs outside Herdr app has no terminal the desktop
-// can type into, so two more paths go through the inbox, with the same
+// T11 (S10): a session whose terminal the desktop does not own cannot
+// be typed into, so two more paths go through the inbox, with the same
 // authority as its editor: `send_prompt` hands the text to pi as if typed and
 // submitted (steering while the agent works, as Enter does in the TUI), never
-// while a question, prompt or consent is open, and only for plain text, prompt
+// while a question or prompt is open, and only for plain text, prompt
 // templates and skills: pi's built-in commands, extension commands (TUI code
 // with their own authority, /gentle:mode among them) and `!` shell lines stay
 // in that session's terminal. `answer_question { via: "session" }` answers an
 // ask tool question through the tool's own handle (lib/desktop-feed-answers.ts)
-// under the same rules as the key path.
+// under the same rules as the key path, and every open extension dialog through
+// lib/desktop-feed-dialogs.ts (remote-dialog-answers).
 //
 // Any process of the same user can write the inbox, the agent's own tools
 // included (the guard in extensions/gentle-ai.ts denies the folder to the
 // agent's file and shell tools, but a shell can always spell a path some other
-// way, and a detached process outlives the turn). So a permission ESCALATION is
-// refused when its file was written while the agent, a background job or a
-// subagent of this session could act, or within 2 s after, and is otherwise
+// way, and a detached process outlives the turn). Answers to questions and dialogs
+// take that trust, by the owner's choice (remote-dialog-answers L6):
+// a misbehaving agent that gets past the guard could answer its own dialog.
+// A permission ESCALATION is refused when its file was written while the
+// agent, a background job or a subagent of this session could act, or within
+// 2 s after, and is otherwise
 // applied only after the human confirms it in the session's own UI; lowering
 // the mode and stopping work are always accepted.
 //
@@ -46,6 +49,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { clipText, DESKTOP_FEED_BUILTIN_COMMANDS, type DesktopFeedTimers } from "./desktop-feed.ts";
+import { allowsCustomResponse } from "./desktop-feed-answers.ts";
 import { desktopFeedFile, desktopFeedName, desktopFeedProcessGone } from "./desktop-feed-store.ts";
 import { isPermissionMode } from "./permission-mode-policy.ts";
 
@@ -93,8 +97,6 @@ export const DESKTOP_ACTION_LIMITS = {
 	activitySpans: 64,
 	/** Non-regular inbox entries remembered so they are never reprocessed. */
 	ignored: 64,
-	/** Text of a tool result read for a provider decision envelope. */
-	scanChars: 256 * 1024,
 } as const;
 
 /** The session's pid, written in its inbox so the sweep can tell a live session. */
@@ -193,68 +195,28 @@ export interface DesktopActionQuestion {
 	custom: boolean;
 	questions: number;
 	multi: boolean;
-	/** A provider consent or maintenance authorization relayed by the agent: terminal only. */
-	provider: boolean;
 }
 
-// Provider-owned decisions (assets/orchestrator-prompts.md): review consent
-// envelopes, their bindings, and maintenance/repair authorizations. Matching
-// more than needed only sends a question to the terminal.
-const PROVIDER_DECISION = /gentle-ai\.review-integration\.consent\/|gentle-ai\.review-repair-authorization\/|native-review-consent-required|\bconsent_required\b|\bconsent_?binding\b|maintainer_authorization|explicit-maintainer-action|--consent\s+(?:granted|declined)\b/i;
-// A relayed consent's option tokens are the envelope's own answers.
-const CONSENT_TOKENS = new Set(["granted", "declined"]);
-
-/** Whether a tool result (or any value) carries a provider decision envelope; reads a bounded amount. */
-export function providerDecisionIn(value: unknown): boolean {
-	let budget: number = DESKTOP_ACTION_LIMITS.scanChars;
-	const seen = new Set<unknown>();
-	const visit = (item: unknown, depth: number): boolean => {
-		if (budget <= 0 || depth > 8) return false;
-		if (typeof item === "string") {
-			const text = item.length > budget ? item.slice(0, budget) : item;
-			budget -= text.length;
-			return PROVIDER_DECISION.test(text);
-		}
-		if (item === null || typeof item !== "object" || seen.has(item)) return false;
-		seen.add(item);
-		if (Array.isArray(item)) return item.some((entry) => visit(entry, depth + 1));
-		return Object.entries(item as Record<string, unknown>).some(([key, entry]) => visit(key, depth + 1) || visit(entry, depth + 1));
-	};
-	try { return visit(value, 0); } catch { return true; }
-}
-
-/** Whether an ask call's own text or option tokens are a relayed provider decision. */
-function relayedDecision(input: Record<string, unknown>): boolean {
-	const options = [input.options, ...(Array.isArray(input.questions) ? input.questions.map((question) => record(question)?.options) : [])]
-		.flatMap((list) => (Array.isArray(list) ? list : []));
-	if (options.some((option) => { const value = record(option)?.value; return typeof value === "string" && CONSENT_TOKENS.has(value.trim().toLowerCase()); })) return true;
-	return providerDecisionIn(input);
-}
-
-/**
- * The shape of an ask tool call from its arguments, or undefined for any other
- * tool. `relayed`: the session saw a provider decision envelope in this turn's
- * tool results, so this question is the agent relaying it.
- */
-export function questionShape(toolName: string, toolCallId: string, args: unknown, relayed = false): DesktopActionQuestion | undefined {
+/** The shape of an ask tool call from its arguments, or undefined for any other tool. */
+export function questionShape(toolName: string, toolCallId: string, args: unknown): DesktopActionQuestion | undefined {
 	const input = record(args) ?? {};
 	if (toolName === "ask_user_choice") {
 		const options = Array.isArray(input.options) ? input.options.length : 0;
-		return { toolCallId, tool: toolName, options, custom: input.allowCustomResponse === true, questions: 1, multi: false, provider: relayed || relayedDecision(input) };
+		return { toolCallId, tool: toolName, options, custom: allowsCustomResponse(input.allowCustomResponse), questions: 1, multi: false };
 	}
 	if (toolName === "ask_user_question") {
 		const questions = Array.isArray(input.questions) ? input.questions : [];
 		const first = record(questions[0]) ?? {};
 		const options = Array.isArray(first.options) ? first.options.length : 0;
 		// The questionnaire view always offers its free-text row after the options.
-		return { toolCallId, tool: toolName, options, custom: true, questions: questions.length, multi: first.multiSelect === true, provider: relayed || relayedDecision(input) };
+		return { toolCallId, tool: toolName, options, custom: true, questions: questions.length, multi: first.multiSelect === true };
 	}
 	return undefined;
 }
 
 /** Whether the desktop may pick an answer for this question (else: the terminal). */
 export function answerableFromDesktop(question: DesktopActionQuestion): boolean {
-	return !question.provider && question.questions === 1 && !question.multi && question.options >= 1;
+	return question.questions === 1 && !question.multi && question.options >= 1;
 }
 
 const TERMINAL_ONLY: DesktopActionError = { code: "answer_in_terminal", message: "Answer this question in the Terminal view" };
@@ -308,6 +270,8 @@ export interface DesktopActionOwners {
 	 * editor does (`after: "compaction"`), or answers `compacting` when it already holds one.
 	 */
 	sendPrompt?(text: string, expand: boolean): { queued: boolean; after?: "compaction" } | { compacting: true };
+	/** Answers an open extension dialog (lib/desktop-feed-dialogs.ts) by its id. */
+	answerDialog?(id: string, answer: { option?: number; text?: string }): "answered" | "closed" | "invalid";
 	/** Answers the open ask tool question through the tool's own handle; false without one. */
 	answerQuestion?(toolCallId: string, answer: { option?: number; text?: string }): boolean;
 	/** The usage owner's forced refresh (the TUI panel's r), for the whole scope or one provider (S12). */
@@ -438,9 +402,15 @@ export async function runDesktopAction(action: DesktopAction, owners: DesktopAct
 			case "answer_question": {
 				const open = owners.question();
 				const toolCallId = action.args.toolCallId as string;
-				if (!open || open.toolCallId !== toolCallId) return fail("question_mismatch", "That question is no longer open");
 				const text = action.args.text as string | undefined;
 				const option = action.args.option as number | undefined;
+				// remote-dialog-answers S2: an extension dialog is answered through the session only.
+				if ((!open || open.toolCallId !== toolCallId) && action.args.via === "session" && owners.answerDialog) {
+					const outcome = owners.answerDialog(toolCallId, text !== undefined ? { text } : { option: option as number });
+					if (outcome === "answered") return { ok: true, data: { toolCallId, answered: true } };
+					if (outcome === "invalid") return fail("invalid_action", "That dialog cannot take this answer");
+				}
+				if (!open || open.toolCallId !== toolCallId) return fail("question_mismatch", "That question is no longer open");
 				const keys = answerKeys(open, { option, text });
 				if ("error" in keys) return { ok: false, error: keys.error };
 				if (action.args.via === "session") {
@@ -658,7 +628,7 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 		finally { if (temporary) { try { fs.unlinkSync(temporary); } catch { /* best effort */ } } }
 	};
 
-	// The mod removes each answer it read; anything left is pruned by age and count.
+	// The client may remove each answer it read; anything left is pruned by age and count.
 	const prune = () => {
 		// File times are the real clock's.
 		const now = Date.now();

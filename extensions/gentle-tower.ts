@@ -3,8 +3,9 @@
 // Read-only: it reuses the existing todo replay, session stats, ODD phase and
 // the desktop agents adapter; it owns no state of its own beyond the file.
 
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { gentleAiIsolationEnv, resolveGentleAiBinary } from "../lib/gentle-ai-binary.ts";
 import type { TowerServer } from "../lib/tower-server.ts";
 import { openInBrowser, openTowerServer, TOWER_WEB_DIR, TowerNotBuiltError } from "../lib/tower-open.ts";
 import { discoverDesktopAgentsService } from "../lib/desktop-agents-service.ts";
@@ -48,8 +49,33 @@ function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
 
 const ACTION_LABEL: Record<TowerSessionAction["type"], string> = { message: "deliver the message", "cancel-helper": "stop the helper", permission: "change permissions", review: "change review mode" };
 
-function runGentleAi(args: string[], cwd: string): Promise<string> {
-	return new Promise((resolve, reject) => execFile("gentle-ai", args, { cwd, timeout: 15000, maxBuffer: 256 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(String(stdout)))));
+export interface RunGentleAiDeps {
+	env?: NodeJS.ProcessEnv;
+	resolveBinary?: () => string;
+	execFile?: (
+		file: string,
+		args: readonly string[],
+		options: ExecFileOptions,
+		callback: (error: Error | null, stdout: string | Buffer) => void,
+	) => unknown;
+}
+
+export function runGentleAi(args: string[], cwd: string, deps: RunGentleAiDeps = {}): Promise<string> {
+	return new Promise((resolve, reject) => {
+		let binary: string;
+		try {
+			binary = (deps.resolveBinary ?? resolveGentleAiBinary)();
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		const env: NodeJS.ProcessEnv = {
+			...gentleAiIsolationEnv(deps.env ?? process.env),
+			GENTLE_AI_NO_SELF_UPDATE: "1",
+		};
+		const run = deps.execFile ?? execFile;
+		run(binary, args, { cwd, env, timeout: 15000, maxBuffer: 256 * 1024, windowsHide: true }, (error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+	});
 }
 
 export interface TowerHandle {
@@ -78,7 +104,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	let notice: { text: string; ok: boolean; at: number } | undefined;
 	let inbox: ReturnType<typeof setInterval> | undefined;
 	let busy = false;
-	const reviewCli = options.reviewCli ?? runGentleAi;
+	const reviewCli = options.reviewCli ?? ((args: string[], cwd: string) => runGentleAi(args, cwd, { env }));
 	const actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
 	/** Notices of the inbox batch being run; published together when it ends. */
 	let batch: Array<{ text: string; ok: boolean }> | undefined;

@@ -47,16 +47,42 @@ session directly — the TUI command and its push-to-talk are not involved.
 |--------|----------|
 | `voice_status` | `{ installed, installing, download, recording, transcribing, error }`. `download` is `{ done_bytes, total_bytes }` or null; `error` is the last failure's code, never a raw message. |
 | `voice_install` | Starts the pinned install (runtime first, then the model) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
-| `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background and `voice_update` carries `recording: true` or the failure code. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
+| `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background. Wait for `voice_update` with `recording: true` before speaking. A failure carries an error code instead. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
-| `voice_cancel` | Discards the recording without transcribing; a no-op when nothing records. |
+| `voice_cancel` | Discards the recording and releases the local worker, including an idle one. |
+| `voice_settings` | `{ installed, microphone, microphones, vocabulary, vocabulary_limit }`. `microphone` is the chosen `{ id, name }`, connected or not, or null for the system default. `microphones` is null until a first listing finished; a new one starts with each call and arrives in `voice_microphone`. |
+| `voice_set_settings` | Saves either `{ microphone }` (`{ id, name }` or null) or `{ vocabulary }` (the whole list) and answers like `voice_settings`. Anything it cannot save as sent is `invalid_request`. |
+| `voice_test_start` | Opens the chosen microphone to show its level; no audio is kept and no model is loaded. Closes by itself after a minute, and when a dictation starts. Refuses `not_installed`, `already_recording`. |
+| `voice_test_stop` | Closes the microphone test, if one is running. |
+
+The `voice_microphone` event carries `{ microphones, testing, level, error }`: the
+list, whether a test has the microphone open, its level from 0 to 10, and why a
+listing or test failed (`microphones_failed`, `microphone_missing`,
+`no_microphone`, `capture_failed`).
+
+**Desktop dictation stops after 15 consecutive seconds of quiet**, even if you
+haven't started speaking. Speaking again before then restarts the countdown.
+The app finishes dictation just like `voice_stop`: everything said before the
+quiet goes into your draft without being sent, and a blank transcript reports `no_speech`. Only reaching the
+recording limit marks the transcript as truncated, even if both stops coincide.
+Terminal dictation is unchanged.
+
+The worker measures the microphone level locally in 20 ms windows, not the time
+between partial transcripts. Speech is what rises above twice the background
+level, which it follows as the room changes. Sudden loud noise can restart the
+countdown, and speech barely above the background can count as silence.
 
 No voice method blocks the serial Desktop RPC channel on capture or decode.
-While recording, the worker re-decodes the accumulated audio every few seconds
-and each text so far travels as a one-shot `partial` in `voice_update` (the
-start request enables it; the TUI never does, so its behavior is unchanged).
+While recording, the worker settles the text of finished segments (see
+[Dictation session](#dictation-session)) and re-decodes only the audio after
+them, resting 300 ms or as long as the last decode took, whichever is longer.
+The text still open is shown without its closing punctuation, because the
+recognizer ends every unfinished sentence with a period. Each text so far travels as a one-shot `partial` in
+`voice_update` (the start request enables it; the TUI never does). Partials
+pause while you are quiet and slow down when decoding is slow.
 The `voice_update` event carries the same fields as `voice_status` plus the
-one-shot `transcript` and `partial`: install progress (throttled), recording
+one-shot `transcript`, `partial` and `level` (how loud the speech is, from 0 for
+none to 10, at most ten times a second and only when it changes): install progress (throttled), recording
 state changes, the recording-limit auto-stop (which delivers its transcript
 the same way), transcript delivery, live partials, and failures. A session reset cancels any recording so no
 microphone survives the session; an install in flight survives the reset and
@@ -84,9 +110,38 @@ limit stays at 2 minutes without changing the push-to-talk toggle. The same
 limit applies to **Start dictation** and holding Space. Changes apply when the
 next recording starts. Toggling push-to-talk keeps a valid recording limit.
 
-Longer recordings use more memory; the transcription timeout is unchanged.
+Longer terminal recordings use more memory; Desktop releases audio as its text
+settles. The transcription timeout is unchanged.
 Ten minutes is the supported setting ceiling, not a verified capture or
 transcription duration on real hardware.
+
+## Microphone
+
+Dictation records from the system's default microphone. The desktop app's
+Dictation page can choose another one, saved as `microphone` (`id` and `name`)
+in the same `voice-settings.json`; terminal dictation uses it too. If the
+chosen microphone is not connected, dictation reports `microphone_missing`
+instead of recording from a different one. A Gentle Shell older than this
+setting ignores the whole file while `microphone` or `vocabulary` is in it.
+
+## Vocabulary
+
+Names and technical terms the model does not know come out as similar common
+words. List them in the desktop app's Dictation page, or in `vocabulary`, in the
+same `voice-settings.json`, written the way you want to read them:
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "pushToTalk": true,
+  "vocabulary": ["Gentle Shell", "engram", "codegraph", "clippy"]
+}
+```
+
+Up to 100 entries of 40 characters at most, made of letters, digits, spaces and
+`. ' + # _ -`; anything else is skipped. Changes apply when the next recording
+starts, which loads the model again. The list makes a word more likely, it does
+not force it.
 
 ## Push-to-talk (hold Space)
 
@@ -207,44 +262,44 @@ reported as the current one.
 
 ## Dictation session
 
-`lib/voice-session.ts` records one dictation and returns its text. It never
+`lib/voice-session.ts` returns a separate transcript for each recording. It never
 submits the text or touches the editor; the caller decides what to do with it.
 
-- **Separate process.** `start()` runs `scripts/voice-worker.cjs` with the same
+- **Separate process.** The first recording runs `scripts/voice-worker.cjs` with the same
   Node executable, from the runtime directory, with no shell. Microphone
   capture, the model load and the decode all happen in that process, so a
   native crash or a long decode cannot freeze Gentle AI. Importing the module or
-  creating a session does nothing until `start()`.
-- **Checked before loading.** `start()` first requires both components to be
+  creating a session does nothing until a recording is requested.
+- **Checked before loading.** Each recording requires both components to be
   reported installed. The worker then checks the files again before it loads
   the native code that uses them: every entry in the runtime and model
   directories must be a plain directory or regular file, owned by the current
   user and not writable by everyone (ownership and modes are not checked on
   Windows). Each required runtime file must be present, and each model file
   must match its pinned size and SHA-256. The digests are recomputed on every
-  session, which reads the whole model (about 670 MB). Directories above the
+  recording, which reads the whole model (about 670 MB). Directories above the
   voice home are not checked. These checks catch broken or swapped installs;
   they cannot stop someone with the same user account from replacing the files,
   which is the same as running code as that user.
 - **Order.** So that the first words are recorded, the worker validates the
   runtime files, loads node-cpal and opens the microphone, then reports
   `recording` and verifies the model digests while recording, reading each
-  file in chunks so capture keeps running. sherpa-onnx and the model are loaded
-  only after every digest matched and recording stopped, because that load is
-  synchronous and would stall capture. A mismatch found while recording closes
-  the microphone at once and reports the model as invalid; one found after stop
-  is reported instead of a transcript. Cancel stops the verification and loads
-  nothing. The tradeoff: the recognizer load (about 0.85 seconds measured on an
-  Apple Silicon Mac) now happens after stop, so a transcript takes that much
-  longer to arrive, and any verification still running when you stop is
-  awaited too.
-- **Lifecycle.** A session is used once: `start()` resolves when recording
-  begins, `stop()` resolves with `{ text, truncated }`, and `cancel()` (or
-  `dispose()`) discards everything, including a transcript that arrives late.
-  `start()` resolves while the worker keeps recording; `stop()`, `cancel()` and
-  a failed `start()` settle only after the worker has exited. A worker that does
-  not exit within 2 seconds of finishing or being cancelled is killed. If the parent
-  disappears, the worker sees its input close and stops capturing.
+  file in chunks so capture keeps running. The model load and every decode run
+  in the background for the same reason, one at a time. Both live and final decoding wait
+  for verification. A mismatch closes capture and reports an invalid model.
+- **Desktop.** `startDesktop()` loads the recognizer on the first live or final
+  decode. After a successful take, the worker keeps the recognizer in memory
+  for the next take, not the recording buffer or an open microphone. Each take
+  opens a new stream and closes it before final decoding. If closing fails, as on
+  Linux devices that cannot pause, the take still delivers its transcript, but
+  the worker then exits to release the device and the next take uses a new one.
+  Cancellation, failure or session reset releases the worker. Short takes may
+  still wait for verification.
+- **Terminal.** `start()` uses a new worker for each recording. It resolves once
+  the microphone opens. `stop()` waits for exit and returns `{ text, truncated }`.
+  On both paths, `cancel()` (or `dispose()`) discards late results. A worker that
+  fails to shut down within 2 seconds is killed. If the parent disappears, the
+  worker sees its input close and stops capturing.
 - **Bounds.** Recording stops by itself after the configured limit (120 seconds
   by default), and the worker then transcribes what it has (`truncated: true`).
   Starting (runtime checks and
@@ -257,6 +312,17 @@ submits the text or touches the editor; the caller decides what to do with it.
   16 kHz in JavaScript (averaging when downsampling, linear interpolation when
   upsampling). No SoX or FFmpeg is used. Less than 0.1 seconds of audio is
   reported as empty, and a blank transcript as no speech.
+- **Segments.** No decode gets more than 10 seconds of audio. Longer audio is cut
+  at its quietest 200 ms between 5 and 10 seconds into the segment, and the
+  transcript joins the segment texts. Desktop decodes finished segments while
+  recording, so stopping decodes only the rest; the terminal decodes them all
+  after stopping. A segment that fails while recording is decoded again at the
+  end. Quiet audio is never dropped from the transcript.
+- **Dropped audio.** If the computer is too busy and capture loses audio,
+  dictation continues and the text shows `…` where 100 ms or more are missing,
+  as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
+  decoded together. A loss at the very end of a recording cannot be placed, so
+  it is not marked.
 - **Errors.** The worker reports a fixed code only, and the session turns it
   into a fixed message. Native error text, file paths and environment values
   are never included, and the worker's stderr is discarded.
@@ -266,10 +332,10 @@ submits the text or touches the editor; the caller decides what to do with it.
   `LC_CTYPE`). Credentials, `PATH`, `NODE_OPTIONS` and loader variables are
   dropped.
 - **Protocol.** JSON lines with schema `gentle.voice/v1`. The parent sends
-  `start` (with paths computed from the pinned manifests), then `stop` or
-  `cancel`. The worker answers `recording`, `transcribing`, and one final
-  `result` or `error`. Any other message, an unknown field, more than 16 lines
-  or a line over 64 KB stops the worker.
+  `start` (terminal) or `start-desktop` (each desktop take) with paths computed
+  from the pinned manifests, then `stop` or `cancel`. The worker reports
+  `recording`, optional `partial` and `level` updates, `transcribing`, and one final
+  `result` or `error`. Line bounds apply separately to each take.
 
 The session has been tested only with scripted fake workers and with the real
 worker driving fake capture and recognizer modules. It has not loaded the real

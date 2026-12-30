@@ -6,7 +6,7 @@ import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallEr
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
 import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
-import { readVoiceMaxRecordingMinutes, readVoicePushToTalk, writeVoicePushToTalk } from "./voice-settings.ts";
+import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoicePushToTalk, readVoiceVocabulary, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
 
 // /gentle:voice (S1-S3): the only entry point to optional local dictation. It
@@ -265,7 +265,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	// fetch override is ever passed from here.
 	const installRuntime = deps.installRuntime ?? (({ target, signal, onProgress }) => installVoiceRuntime({ env, target, signal, onProgress }));
 	const installModel = deps.installModel ?? (({ signal, onProgress }) => installVoiceModel({ env, signal, onProgress }));
-	const createSession = deps.createSession ?? ((options) => createVoiceSession({ env, ...options }));
+	const createSession = deps.createSession ?? ((options) => createVoiceSession({ env, vocabulary: () => readVoiceVocabulary({ env }), microphone: () => readVoiceMicrophone({ env })?.id, ...options }));
 	const settings = deps.settings ?? {
 		read: () => readVoicePushToTalk({ env }),
 		write: (enabled: boolean) => { writeVoicePushToTalk(enabled, { env }); },

@@ -92,18 +92,58 @@ test("a malformed channel state fails closed instead of falling back to release"
 	} finally { s.cleanup(); }
 });
 
-test("the latest main commit comes from GitHub as an exact 40-character SHA", async () => {
-	const requests: Array<{ url: string; accept: string | undefined }> = [];
-	const fetch = async (url: string, init: { headers: Record<string, string> }) => {
-		requests.push({ url, accept: init.headers.Accept });
-		return { ok: true, status: 200, text: async () => `${SHELL_SHA}\n` };
+/** git's smart HTTP ref advertisement (pkt-lines), as github.com answers `info/refs?service=git-upload-pack`. */
+const pkt = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line;
+const CAPABILITIES = "\0multi_ack side-band-64k symref=HEAD:refs/heads/main object-format=sha1 agent=git/github";
+const OTHER_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const refsBody = (...lines: string[]) => `${pkt("# service=git-upload-pack\n")}0000${lines.map((line) => pkt(`${line}\n`)).join("")}0000`;
+const mainRefs = (sha: string) => refsBody(`${sha} HEAD${CAPABILITIES}`, `${sha} refs/heads/main`);
+const answer = (body: string, status = 200) => ({ ok: status === 200, status, arrayBuffer: async () => new TextEncoder().encode(body).buffer });
+
+test("the latest main commit comes from the repository's git ref advertisement, not the rate-limited API", async () => {
+	const urls: string[] = [];
+	const fetch = async (url: string) => {
+		urls.push(url);
+		return answer(mainRefs(SHELL_SHA));
 	};
 	assert.equal(await resolveMainCommit("Gentleman-Programming/gentle-shell", { fetch }), SHELL_SHA);
-	assert.deepEqual(requests, [{ url: "https://api.github.com/repos/Gentleman-Programming/gentle-shell/commits/main", accept: "application/vnd.github.sha" }]);
-	for (const response of [{ ok: true, status: 200, text: async () => "abc123" }, { ok: false, status: 403, text: async () => SHELL_SHA }]) {
-		await assert.rejects(resolveMainCommit("Gentleman-Programming/gentle-shell", { fetch: async () => response }),
-			(error: MainChannelError) => error.code === "main-commit-unavailable");
+	assert.deepEqual(urls, ["https://github.com/Gentleman-Programming/gentle-shell.git/info/refs?service=git-upload-pack"]);
+});
+
+test("only the exact refs/heads/main names the main commit", async () => {
+	const resolve = (body: string) => resolveMainCommit("Gentleman-Programming/gentle-shell", { fetch: async () => answer(body) });
+	assert.equal(await resolve(refsBody(`${OTHER_SHA} HEAD${CAPABILITIES}`, `${OTHER_SHA} refs/heads/fix/ñandú`, `${OTHER_SHA} refs/heads/feature/refs/heads/main`,
+		`${SHELL_SHA} refs/heads/main`, `${OTHER_SHA} refs/heads/main2`, `${OTHER_SHA} refs/heads/x/main`, `${OTHER_SHA} refs/pull/1/head`, `${OTHER_SHA} refs/tags/main`)), SHELL_SHA);
+	// The first ref carries the capabilities after a NUL, even when it is main itself.
+	assert.equal(await resolve(refsBody(`${SHELL_SHA} refs/heads/main${CAPABILITIES}`, `${OTHER_SHA} refs/heads/main2`)), SHELL_SHA);
+});
+
+test("a ref advertisement without a trustworthy main fails closed and names the repository and HTTP status", async () => {
+	const complete = mainRefs(SHELL_SHA);
+	const missing = refsBody(`${OTHER_SHA} HEAD${CAPABILITIES}`, `${OTHER_SHA} refs/heads/main2`, `${OTHER_SHA} refs/heads/x/main`, `${OTHER_SHA} refs/pull/1/head`);
+	for (const [name, response, status] of [
+		["non-OK status", answer(complete, 403), 403],
+		["missing main", answer(missing), 200],
+		["cut inside a line", answer(complete.slice(0, -10)), 200],
+		["cut between lines, after main", answer(complete.slice(0, -4)), 200],
+		["cut after the service header", answer(`${pkt("# service=git-upload-pack\n")}0000`), 200],
+		["main instead of the service header", answer(`${pkt(`${SHELL_SHA} refs/heads/main\n`)}00000000`), 200],
+		["main before the ref section", answer(`${pkt("# service=git-upload-pack\n")}${pkt(`${OTHER_SHA} refs/heads/main\n`)}0000${pkt(`${SHELL_SHA} refs/heads/main\n`)}0000`), 200],
+		["empty", answer(""), 200],
+		["not pkt-lines", answer(`<html>${SHELL_SHA} refs/heads/main</html>`), 200],
+		["invalid line length", answer(complete.replace(/0000$/, "00030000")), 200],
+		["short SHA", answer(mainRefs("abc123")), 200],
+		["oversized", { ok: true, status: 200, arrayBuffer: async () => Buffer.concat([Buffer.from(complete.slice(0, -4)), Buffer.from(pkt(`${OTHER_SHA} refs/tags/${"x".repeat(60_000)}\n`).repeat(200)), Buffer.from("0000")]) }, 200],
+		["connection lost in the body", { ok: true, status: 200, arrayBuffer: async () => { throw new TypeError("terminated"); } }, 200],
+	] as const) {
+		await assert.rejects(resolveMainCommit("Gentleman-Programming/gentle-shell", { fetch: async () => response }), (error: MainChannelError) => {
+			assert.equal(error.code, "main-commit-unavailable", name);
+			assert.equal(error.message, `main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-shell (HTTP ${status})`, name);
+			return true;
+		});
 	}
+	await assert.rejects(resolveMainCommit("Gentleman-Programming/gentle-shell", { fetch: async () => { throw new TypeError("fetch failed"); } }),
+		{ message: "main-commit-unavailable: the latest main commit of Gentleman-Programming/gentle-shell could not be fetched" });
 });
 
 test("a main version marks the release version with the commit", () => {
@@ -372,10 +412,10 @@ test("the runner adapter resolves commits and records the channel through the gi
 		const urls: string[] = [];
 		const adapter = mainChannelAdapter({ fs: fsPromises, fetch: async (url: string) => {
 			urls.push(url);
-			return { ok: true, status: 200, text: async () => AI_SHA };
+			return answer(mainRefs(AI_SHA));
 		} });
 		assert.equal(await adapter.resolveCommit("Gentleman-Programming/gentle-ai"), AI_SHA);
-		assert.deepEqual(urls, ["https://api.github.com/repos/Gentleman-Programming/gentle-ai/commits/main"]);
+		assert.deepEqual(urls, ["https://github.com/Gentleman-Programming/gentle-ai.git/info/refs?service=git-upload-pack"]);
 		await adapter.writeChannel(s.ctx, { channel: "main", shellCommit: SHELL_SHA, gentleAiCommit: AI_SHA });
 		assert.deepEqual(await readChannel(s.ctx, fsPromises), { channel: "main", shellCommit: SHELL_SHA, gentleAiCommit: AI_SHA });
 	} finally { s.cleanup(); }
@@ -431,7 +471,7 @@ async function upgradeWorld({ userGo = null as string | null, pinned = false, ac
 	}
 	await writeChannel(s.ctx, { channel: "main", shellCommit: SHELL_SHA, gentleAiCommit: AI_SHA }, fsPromises);
 	const calls: Call[] = [];
-	const fetch = async (url: string) => ({ ok: true, status: 200, text: async () => (url.endsWith("/gentle-ai/commits/main") ? NEW_AI : SHELL_SHA) });
+	const fetch = async (url: string) => answer(mainRefs(url.includes("/gentle-ai.git/info/refs") ? NEW_AI : SHELL_SHA));
 	const run = async (command: string, argv: string[], options: Call["options"]) => {
 		calls.push({ command, argv, options });
 		const isGo = command === "/usr/bin/go" || command === pinnedGo;

@@ -16,6 +16,13 @@ export function isInteractiveRpcHost(mode: string, env: NodeJS.ProcessEnv = proc
 	return mode === "rpc" && env[INTERACTIVE_HOST_ENV] === "1";
 }
 
+const GPUI_GIT_OWNER_ENV = "GENTLE_SHELL_GPUI_GIT_OWNER";
+
+/** Only the explicitly opted-in interactive desktop owns background Git reads. */
+export function gpuiOwnsGit(mode: string, env: NodeJS.ProcessEnv): boolean {
+	return isInteractiveRpcHost(mode, env) && env[GPUI_GIT_OWNER_ENV] === "1";
+}
+
 /**
  * True for the interactive TUI, or for an interactive RPC host. Extensions
  * use this to offer dialog-capable behaviour without special-casing RPC.
@@ -25,12 +32,15 @@ export function isInteractiveMode(mode: string, env: NodeJS.ProcessEnv = process
 }
 
 /**
- * Copy of `env` with the interactive host variable removed. Used when
+ * Copy of `env` with the interactive host and Git ownership signals removed. Used when
  * assembling a subagent child's environment so it never inherits the
  * parent's interactive-host signal, even when the parent itself is one.
  */
 export function withoutInteractiveHost(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const next = { ...env };
-	delete next[INTERACTIVE_HOST_ENV];
+	for (const key of Object.keys(next)) {
+		const name = process.platform === "win32" ? key.toUpperCase() : key;
+		if (name === INTERACTIVE_HOST_ENV || name === GPUI_GIT_OWNER_ENV) delete next[key];
+	}
 	return next;
 }

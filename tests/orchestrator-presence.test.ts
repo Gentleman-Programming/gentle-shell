@@ -287,6 +287,103 @@ test("full under-limit payload is admitted; oversize is explicit and never trunc
 	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, "recovered");
 });
 
+test("oversized initial tool output skips serialization and recovers on the next update", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const input = rows();
+	input[0].thread.items[3].output = "y".repeat(ACTIVITY_LIMIT + 1);
+	const stringify = JSON.stringify;
+	let serialized = 0;
+	const spy = t.mock.method(JSON, "stringify", (value: any) => {
+		if (value?.activity?.tasks || value?.tasks) serialized++;
+		return stringify(value);
+	});
+	const pub = publisher(t, profile, input);
+	spy.mock.restore();
+	assert.equal(serialized, 0);
+	const first = header(profile);
+	assert.equal(first.unavailable, "activity-too-large");
+	assert.equal(first.digest, null);
+	assert.equal(first.generation, 1);
+	assert.equal(first.counts.running, 1);
+	assert.equal(readActivity(profile, first).unavailable, "activity-too-large");
+	assert.equal(fs.existsSync(paths(profile, first).activity), false);
+
+	pub.update(rows("recovered"));
+	t.mock.timers.tick(400);
+	const next = header(profile);
+	assert.equal(next.generation, 2);
+	assert.equal(next.unavailable, null);
+	assert.equal(readActivity(profile, next).activity?.tasks[0].thread.items[0].text, "recovered");
+});
+
+test("the envelope limit includes escaped UTF-8 and oversized activity never reaches stringify", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const mixed = '"\\\b\t\n\f\r\u0000\u001f\u007f\u0080\u07ff\u0800\ud800!\udfff\ud83d\udfe2';
+	const pub = publisher(t, profile, rows(mixed));
+	const file = paths(profile, header(profile)).activity;
+	const exact = mixed + "x".repeat(ACTIVITY_LIMIT - fs.statSync(file).size);
+	pub.update(rows(exact));
+	t.mock.timers.tick(400);
+	assert.equal(fs.statSync(file).size, ACTIVITY_LIMIT);
+	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, exact);
+
+	const stringify = JSON.stringify;
+	let serialized = 0;
+	const spy = t.mock.method(JSON, "stringify", (value: any) => {
+		if (value?.activity?.tasks || value?.tasks) serialized++;
+		return stringify(value);
+	});
+	pub.update(rows(exact + "x"));
+	t.mock.timers.tick(400);
+	assert.equal(header(profile).unavailable, "activity-too-large");
+	assert.equal(header(profile).digest, null);
+	assert.equal(serialized, 0);
+	spy.mock.restore();
+});
+
+test("concurrent agents coalesce large retained outputs before serialization", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const pub = publisher(t, profile);
+	for (const count of [1, 3, 5, 10]) {
+		const agents = Array.from({ length: count }, (_, index) => {
+			const row = rows()[0];
+			row.task.id = String(index);
+			row.thread.items[3].output = String(index).repeat(1024 * 1024);
+			return row;
+		});
+		const stringify = JSON.stringify;
+		let serialized = 0;
+		const spy = t.mock.method(JSON, "stringify", (value: any) => {
+			if (value?.activity?.tasks || value?.tasks) serialized++;
+			return stringify(value);
+		});
+		const start = performance.now();
+		await Promise.all(agents.map(async (agent) => {
+			await Promise.resolve(); // Deliver each fake agent's event in its own microtask.
+			agent.thread.version++;
+			pub.update(agents);
+		}));
+		t.mock.timers.tick(400);
+		assert.equal(serialized, 1);
+		const available = header(profile);
+		assert.equal(available.unavailable, null);
+		assert.equal(available.counts.running, count);
+		for (const agent of agents) agent.thread.items[3].output = "\u0000".repeat(3 * 1024 * 1024);
+		pub.update(agents);
+		t.mock.timers.tick(400);
+		spy.mock.restore();
+		t.diagnostic(JSON.stringify({ count, ms: performance.now() - start, rss: process.memoryUsage.rss(),
+			peakKiB: process.resourceUsage().maxRSS }));
+		assert.equal(serialized, 1);
+		const h = header(profile);
+		assert.equal(h.unavailable, "activity-too-large");
+		assert.equal(h.counts.running, count);
+	}
+});
+
 test("reader rejects malformed, oversized, wrong digest/schema and unsafe exact targets", (t) => {
 	const profile = fixture(t);
 	publisher(t, profile);

@@ -1,11 +1,23 @@
 # Read a Gentle Shell session's desktop snapshot
 
 Every live Gentle Shell session keeps one JSON snapshot of what its terminal UI
-shows, so another process (the Gentle Shell Desktop mods for Herdr app) can show
+shows, so another process (such as a desktop client) can show
 the same information without attaching to the session. The packaged
 `gentle-desktop-feed` extension loads automatically; it is only active in
 interactive top-level Gentle Shell sessions (the TUI or an interactive RPC host).
 Subagent children, plain Pi, and print/JSON runs publish nothing.
+
+In interactive RPC only, the native GPUI launcher can set
+`GENTLE_SHELL_GPUI_GIT_OWNER=1` alongside `GENTLE_SHELL_INTERACTIVE_HOST=1`.
+This suppresses the shell widget's background Git scans, not explicit Changes
+or diff reads. Neither signal is passed to subagents.
+
+When GPUI owns Git, the desktop feed also skips Git on its first flush and
+after settled turns unless `HERDR_ENV=1`. The feed still publishes the rest of
+the snapshot, but external readers (including Herdr watching from elsewhere)
+see `null` for `project.branch`, `project.dirty` and `changes` when scans are
+skipped. That means unknown, not a clean worktree. TUI sessions and interactive
+RPC sessions without GPUI ownership still scan as usual.
 
 ## Location
 
@@ -23,35 +35,15 @@ instead.
 
 ### Where readers look
 
-The Herdr app mods read the snapshots of every agent dir they know, bundled
-first:
+Clients read the snapshots of every agent dir they know: usually
+`~/.gentle-shell/agent` and `~/.pi/agent`, plus any custom home. Send a
+session's actions to the inbox under its own `identity.agentDir`; a snapshot from
+an older Gentle Shell without it belongs to the agent dir it was found in.
 
-1. `~/.gentle-shell/agent`
-2. `~/.pi/agent`
-3. each entry of `~/.config/herdr-app/gentle-shell-roots.json`, when that file
-   exists: `{ "roots": ["/abs/agent/dir", "~/other/agent"] }` (a bare array works
-   too). Entries are absolute or start with `~/`; anything else is ignored, and
-   at most 8 agent dirs are read in total.
-
-They watch each existing `desktop/sessions` folder (a 10 s timer catches a
-folder created later), match a terminal to a snapshot across all of them, and
-send that session's actions to the inbox under its own `identity.agentDir`.
-
-Every live snapshot is a session the desktop shows, wherever it runs: in a
-terminal of the Herdr app window (kind **Herdr**), or in any other terminal —
-the Herdr TUI, Ghostty, a herdr-core terminal this window does not show (kind
-**TUI**). A snapshot counts as live while its publisher's `identity.pid` runs
-(one `ps -p` per refresh for the pids not checked in the last 5 s; where `ps`
-cannot start or does not answer, as on Windows, one `tasklist` instead). Only a
-listing that answered decides: `ps` exiting 0, or 1 with nothing on stderr (a pid
-is gone), or `tasklist` exiting 0. A `ps` that rejects its own flags (an MSYS/Git
-`ps` on a Windows `PATH`) decides nothing, and when no listing answers every
-snapshot counts. A Herdr session takes typed input in its terminal; a TUI
-session takes prompts and answers through its inbox (`send_prompt`,
-`answer_question` with `via: "session"`, below). A
-snapshot from an older Gentle Shell without `identity.agentDir` is treated as
-belonging to the agent dir it was found in. Herdr app lets mods read only under
-the home folder, so an agent dir outside it is not seen.
+A snapshot counts as live while its publisher's `identity.pid` runs. When the
+process list cannot be read, treat the session as live. A session whose terminal
+the client does not own takes prompts and answers through its inbox
+(`send_prompt`, `answer_question` with `via: "session"`, below).
 
 The file is replaced atomically (exclusive temp file in the same folder, then
 rename), only when its content changed (`updatedAt` and job elapsed counters
@@ -79,7 +71,7 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `permission` | `mode` (`normal`, `auto`, `yolo`, `super-yolo`), `defaultMode`, `yolo`, `detail` |
 | `statuses`, `integrations` | always `null` (pi exposes extension statuses only to the footer owner) |
 | `todo` | `items[]` (`id`, `title`, `state`, `note`), `progress` (`done`, `total`, `open`), `current`, `truncated` |
-| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan. An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
+| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan or when no changes are known and the inventory is incomplete (`project.dirty` is then also `null`). An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
 | `agents` | `items[]` (`id`, `name`, `role` = `null`, `state`, `step`, `model`, `thinking`, `spend`), `active`, `spend` |
 | `jobs` | `running[]` and `recent[]` (finished tail) with `startedAt`, `endedAt`, `exitCode`, `elapsedMs` at write time |
 | `review` | `state`, `label`, `scope` |
@@ -90,15 +82,48 @@ gone or that were not updated for a day. The folder is created `0700` and files
 
 `pendingQuestion.kind` is `choice` (`ask_user_choice`), `questionnaire`
 (`ask_user_question`), `prompt` (an extension dialog: `promptKind` is `select`,
-`confirm`, `input` or `editor`) or `consent` (a blocker without content, such as
-review consent; `question` is its label). Ask tool questions carry `tool` and
+`confirm`, `input` or `editor`) or `consent` (a blocker without
+content; `question` is its title or label). Ask tool questions carry `tool` and
 `toolCallId`, the flattened first `question`, `header`, `options`
-(`label`, `description`), `multi`, `custom`, and every question in `questions`.
+(`label`, `description`), `multi`, `custom`, `context`, and every question in `questions`.
+`custom` says whether the question takes the person's own words (`text` in
+`answer_question`): always for `ask_user_question`, and for `ask_user_choice` unless
+the call passes `allowCustomResponse: false`; a text is then refused with
+`invalid_action`.
 Opaque answer tokens (`ask_user_choice` option values) are never written.
-`terminalOnly` is `true` when the desktop must not pick an answer: prompts,
-consent, several questions or a multi-select question, and a provider consent or
-maintenance authorization the agent relays through an ask tool (below). The
-desktop then shows the options for reading only, with "Answer in Terminal".
+
+`context` is what the agent said about that question, so a person can answer it without
+opening the session: `happening` (what is going on), `done` (what was already done), `risk`
+(what can go wrong), `recommendation` and `ifUnanswered` (what happens without an answer).
+Each is trimmed text, or `null` when the agent did not give it; `context` itself is `null`
+when none is left, and always for dialogs and blockers. Show what comes and nothing in its
+place when it is `null`. Each entry of `questions` has its own, and the top-level one is the
+first question's, like the other flattened fields. The terminal does not show it. It is an
+added field, so the schema stays `v1`: an older app ignores it, and a newer app reading an
+older Gentle Shell finds no `context` key and treats it as `null`.
+
+Every `confirm`, `select` and `input` an extension opens is published while it is open with `toolCallId` `dialog-<n>` (its id for
+`answer_question`), its title as `question`, a confirm's message as `header`, its
+choices as `options` (a confirm: `Yes`, `No`)
+and `custom: true` for an input; the newest open dialog is the one shown. The
+feed wraps the `ctx.ui` object every extension shares once per session
+(lib/desktop-feed-dialogs.ts): whichever side answers first, the terminal or the
+desktop, wins, and a desktop answer dismisses the terminal dialog through its
+signal. An `editor` and other custom components have no such id, and neither has a dialog
+the feed cannot publish whole (more than 10 options, an option over 500 characters, or a title
+or message over 2000): it stays in the terminal, so a client never confirms what it cannot show.
+
+`terminalOnly` is `true` when the desktop must not pick an answer: several
+questions or a multi-select question, an `editor`, and a blocker without content.
+The desktop then shows the options for reading only, with "Answer in Terminal".
+
+The inbox trusts any process of the owner's user, the agent's own tools included
+(the path guard in extensions/gentle-ai.ts is best effort), so a misbehaving
+agent that gets past it could answer its own dialog or consent; the owner chose
+that trust to answer every session from anywhere. Actions run one at a time, so
+the session's own confirmation of a permission escalation is never answered
+through the inbox: the answer waits behind the escalation, which is refused when
+its confirmation times out.
 
 `usage` follows the panel's own fetches; the feed never asks a provider itself.
 gentle-shell fetches when the session starts (forced) and after each turn (at most
@@ -133,7 +158,7 @@ unknown `schema`.
 
 ## Performance
 
-S13 (`odd/tasks/herdr-desktop.md`): every write wakes every desktop reader, and
+Every write wakes every desktop reader, and
 every flush runs on pi's event loop, so the publisher keeps both rare and cheap.
 
 - **Urgent tier (≤ 16 ms):** a question opening or closing (`pendingQuestion`),
@@ -172,7 +197,7 @@ appears after the next session start or resource rediscovery.
 ## Privacy
 
 The snapshot holds workspace paths, the session file path, todo titles and notes,
-changed file names, and open question text. It never holds prompts, tool
+changed file names, and open question text with the context the agent gave. It never holds prompts, tool
 arguments other than an open question, tool output, or job commands. Do not
 expose the folder through a public server.
 
@@ -208,7 +233,7 @@ whole `<agentDir>/desktop/` folder like any other sensitive path. An action file
 | `send_prompt` | `{ text }` (1-4000 characters, not blank; new lines and tabs, no other control character; a CRLF line end counts as one new line) | pi's `sendUserMessage`, as if typed in the session's editor and submitted: a prompt while the agent is idle, a steer while it works (the TUI's Enter); trimmed like the editor. Refused with `question_open` while a question, an extension prompt or a consent is open. A prompt template or a skill (`/review …`, `/skill:…`) expands as in the editor; a pi built-in command, an extension command (`/gentle:mode`, …) or a `!` shell line is refused with `terminal_command` (they are TUI code with their own authority); a `/word` no command owns is plain text. Answers `{ queued }`. While pi runs a manual compaction (`/compact`) or a `/tree` navigation it refuses prompts, so the session holds the text, as the TUI editor queues it, and submits it once pi takes prompts again; it answers `{ queued: true, after: "compaction" }` (`{ queued: true }` when pi is busy with no agent run the session heard of yet). One prompt is held at a time: another one is refused with `session_compacting`; a held prompt the session ends before submitting is dropped with an error in that session's UI |
 | `refresh_usage` | `{}` or `{ provider }` (1-128 characters) | the usage owner's forced refresh, as desktop RPC `refresh_subscription_usage` and the TUI usage panel's `r`; answers `{ providers: [{ provider, status, refresh? }] }` (`refresh`: `unsupported` for a provider whose windows only come with responses, `out_of_scope` for a provider the session does not target); the snapshot's `usage` follows |
 | `apply_profile` | `{ name }` or `{ name, confirmation }` (each 1-128 characters) | `/gentle:profiles`' own "Use in this session", as desktop RPC `apply_profile` with mode `session` (never the global default, never another mode): the owner checks the name and binds the profile to this session. Answers `{ profile, mode, status, notes }` (`applied` or `not_applied`, with the screen's notices), or `status: "confirmation_required"` with `confirmation` `{ title, message, token }`: the desktop shows that dialog and, on Confirm, sends the same action with `confirmation: token` (the owner accepts it only while its dialog would still say the same). Owner refusals keep their codes: `unknown_profile`, `profile_apply_busy`, `profiles_unavailable`. Like `/gentle:profiles`, it also runs while the session works |
-| `answer_question` with `via: "session"` | `{ toolCallId, option, via }` or `{ toolCallId, text, via }` | the same checks as the key path (still the open question, answerable from the desktop, an existing option or the list's free-text row), then the ask tool's own list takes the answer, exactly as a click or Enter in it would; answers `{ toolCallId, answered: true }`, or `answer_in_terminal` ("Answer this question in that session's terminal.") when the list has no handle (a Gentle Shell older than this one) |
+| `answer_question` with `via: "session"` | `{ toolCallId, option, via }` or `{ toolCallId, text, via }` | the same checks as the key path (still the open question, answerable from the desktop, an existing option or the list's free-text row), then the ask tool's own list takes the answer, exactly as a click or Enter in it would; answers `{ toolCallId, answered: true }`, or `answer_in_terminal` ("Answer this question in that session's terminal.") when the list has no handle (a Gentle Shell older than this one). A `dialog-<n>` id answers that open dialog instead: `option` picks one of its `options` (a confirm's `Yes` is 0), `text` answers an input; `invalid_action` when the dialog cannot take it, `question_mismatch` once it is closed. A dialog is answered only this way, never by keys |
 
 The session refuses, removes and answers (code in `error.code`) a file that is a
 link, not a private regular file (`unsafe_file`), over 16 KiB (`too_large`), older
@@ -268,45 +293,8 @@ The answer is `{ schema: "gentle-shell.desktop-action-result/v1", id, sessionId,
 kind, ok, data | error, finishedAt }`, `0600`, `data` at most 4 KiB. Owner errors
 keep the owner's code and message (`permission_denied`, `not_found`, …); the
 desktop shows them. The session keeps at most 32 answers for 10 minutes and
-removes the folder when it ends (Herdr mods may write files only under the app's
-own folder, so the desktop leaves answers in place). A session killed without
+removes the folder when it ends. A session killed without
 its shutdown leaves both folders behind; a later session start removes them once
 they have not changed for 10 minutes and their session is proven gone: the pid in
 `.owner` (or, without one, in its snapshot) no longer runs, or there is neither.
 A live session's folders stay however long it is idle.
-
-What the desktop does without this inbox, as the person would, for a session in
-a terminal of its window (kind Herdr): it sends prompts
-and the TUI's own slash commands (any command typed in the composer or chosen in
-the `/` menu or the ⌘K palette, and the views' own `/gentle:changes`,
-`/gentle:agents`, `/gentle:jobs`, `/gentle:profiles`, `/gentle:persona`) with
-`hc send`, only while no question is open (the composer refuses to send while
-one is); it pastes the clipboard with Ctrl+V; and the review switch runs
-`gentle-ai review mode enable|disable --scope global --cwd <project> --json`
-after a confirmation that says it is global: it changes receipt-driven review for
-every repository (a repository's clone-local `off` still wins). Super-YOLO and
-the review switch ask in a dialog first (`gentle-confirm`: Confirm runs the
-action once; Cancel or Esc forgets it, and an unanswered dialog expires after two
-minutes). Right before pressing an answer's keys, the chat reads the snapshot
-again and presses nothing if the question changed.
-
-## Desktop keys
-
-The Herdr mods ship `herdr/keys.json`, a `layout:gentle-shell` section for the
-person's `~/.config/herdr-app/keys.json` (merged into it, never replacing a key
-they already use):
-
-| Key | Command | Does |
-|---|---|---|
-| ⌘K | `mod.open:gentle-palette` | the Gentle commands palette: needs-you items, session commands, views, permission modes, every command of the session |
-| ⌘J | `gentle-status.toggle` | Chat ↔ Terminal |
-| ⌘. | `gentle-status.stop` | stops the shown session's turn (`abort_turn`) |
-| ⌥⌘1 … ⌥⌘6 | `gentle-inspector.tab-<changes\|todo\|agents\|jobs\|review\|session>` | the inspector tab |
-
-`gentle-status.session-next` and `gentle-status.session-prev` (no default key; run
-them with `herdr-app do` or bind them) show the next or previous live session,
-wherever it runs.
-
-Inside the chat, without that merge: ⌘K opens the palette, ⌘J shows the Terminal,
-Esc Esc stops the agent (Esc first closes the `/` menu), and `/` in the composer
-opens the command menu (↑/↓ move, Enter runs, Tab completes, Esc closes).

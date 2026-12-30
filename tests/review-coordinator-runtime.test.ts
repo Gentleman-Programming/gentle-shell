@@ -10,6 +10,7 @@ import { createGentleAiExtension, __testing } from "../extensions/gentle-ai.ts";
 import { decodeReviewStatusV3 } from "../lib/review-integration-v2.ts";
 import type { NativeReviewCli } from "../lib/native-review-cli.ts";
 import { statusV9 } from "./support/status-v9.ts";
+import { breakReviewContract } from "./support/broken-review-contract.ts";
 
 test("registered coordinator executes existing facade and preserves the baseline native trace", async (t) => {
 	const cwd = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), "rdd-coordinator-runtime-")));
@@ -43,6 +44,25 @@ test("registered coordinator executes existing facade and preserves the baseline
 		assert.equal(result.current_candidate, undefined);
 		assert.equal(coordinated.candidateReads(), 0, "ACK requires no post-burn query");
 	} finally { coordinated.close(); }
+});
+
+test("without the packaged review contract gentle_review_run starts nothing and still finishes an existing review", async (t) => {
+	const cwd = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), "rdd-coordinator-contract-")));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q"], { cwd });
+	breakReviewContract(t, "missing");
+	const fresh = createCoordinatorRuntime(cwd, "coordinator", { scenario: "untracked-selection" });
+	try {
+		const run = await fresh.invoke("gentle_review_run", { lenses: ["risk"], lensesReason: "fixture", untrackedScope: "exclude" });
+		assert.equal(fresh.startRequests.length, 0, "native START must not run");
+		assert.equal(run.outcome, "blocked");
+		assert.equal(run.result.outcome, "review-contract-unavailable");
+	} finally { fresh.close(); }
+	const existing = createCoordinatorRuntime(cwd, "coordinator");
+	try {
+		assert.equal((await existing.invoke("gentle_review_run", { lineageId: existing.lineage })).outcome, "closed");
+		assert.deepEqual(existing.nativeCalls.at(-1), "acknowledge");
+	} finally { existing.close(); }
 });
 
 test("experimental coordinator respects RDD off and a switch disabled during its forecast", async (t) => {

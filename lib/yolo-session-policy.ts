@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text, type TUI } from "@earendil-works/pi-tui";
 import { sidebarState } from "./shell-sidebar.ts";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
-import { sameReviewSessionIdentity, resolveCanonicalGitRepositoryIdentity, type ReviewSessionIdentity } from "./review-session-standing-permission.ts";
+import { sameReviewSessionIdentity, resolveCanonicalGitRepositoryIdentity, type ReviewSessionIdentity } from "./review-session-identity.ts";
 import { realpath } from "node:fs/promises";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { isInteractiveMode } from "./rpc-host.ts";
@@ -17,14 +17,14 @@ export const SUPER_YOLO_STATUS_TEXT = "💥 SUPER YOLO ON — no permission prom
 export const SUPER_YOLO_DIRECTIVE = `<gentle-super-yolo-session>
 SUPER YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace. No permission questions are asked in this mode: proceed through ordinary and destructive shell work (including rm, resets, force operations and configured-guard confirmations) without confirmation dialogs, and make implementation and delivery choices directly.
 The ONLY hard line is private material: never read, print, copy, transmit or commit secrets or private credentials — .env files, .ssh, keychains, *.pem/*.key/*.p12/*.pfx, auth.json, secrets/ directories, cloud credential files. Running a project command that makes another program load those files is allowed; opening, printing, copying or transmitting their contents is not. If a task seems to need them, stop and ask the human.
-This does NOT override explicit human restrictions in the live conversation, and never auto-answers permission-mode selections, ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task and receive no independent delivery grant; subagents of a session in Super Yolo ask no permission questions either; private material stays blocked for them, and children still block recognized destructive commands.
+This does NOT override explicit human restrictions in the live conversation, and never auto-answers permission-mode selections, ask_user tools, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task and receive no independent delivery grant; subagents of a session in Super Yolo ask no permission questions either; private material stays blocked for them, and children still block recognized destructive commands.
 </gentle-super-yolo-session>`;
 export const YOLO_DIRECTIVE = `<gentle-yolo-session>
 YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace (directly or through a trusted global default).
 Qualify the default commit, push and PR confirmation clauses: for ordinary already-scoped implementation, checks, commits, non-force pushes and PR creation, this activation supplies standing permission instead of repeated permission questions. Make ordinary reversible implementation choices without needless interviews.
 Quoted, cited, logged or analyzed destructive text is not an execution: the mandatory destructive confirmations apply only to commands this session actually runs, never to destructive commands appearing inside issue bodies, file contents, documentation, transcripts or command output. Reading and listing non-sensitive material outside the workspace — including Gentle AI's own skills, docs and configuration — is covered by this standing permission; do not ask permission for those reads. Sensitive-path and private-credential blocks still win. Running a project command that makes another program load sensitive files is allowed; opening, printing, copying or transmitting their contents is not.
 This does NOT override explicit human restrictions, repository policy, project trust, configured confirmations or blocks, or the authorized task scope. Ask before scope expansion, privacy-sensitive disclosure, genuinely unresolved consequential product choices, or ambiguous destinations or credentials. Never invent destinations or credentials.
-Destructive/data-loss confirmations remain mandatory and independent. Never auto-answer ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Review standing permission and RDD are unchanged. Children remain bounded by their delegated task; they receive no independent delivery grant or YOLO inheritance.
+Destructive/data-loss confirmations remain mandatory and independent. Never auto-answer ask_user tools, maintenance/recovery authorization or opaque-token decisions. RDD is unchanged. Children remain bounded by their delegated task; they receive no independent delivery grant or YOLO inheritance.
 </gentle-yolo-session>`;
 
 // Super Yolo reaches subagents: set by a launching parent settled in Super Yolo.
@@ -40,7 +40,7 @@ export function isSuperYoloSession(manager: object | undefined): boolean {
 	try { return id !== undefined && id === (manager as { getSessionId?: () => unknown }).getSessionId?.(); } catch { return false; }
 }
 
-/** Legacy standalone API; separate from review grants and their registry. */
+/** Legacy standalone API. */
 export class YoloSessionPolicy {
 	private grant: ReviewSessionIdentity | undefined;
 	private generation = 0;

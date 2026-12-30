@@ -39,8 +39,8 @@ test("overengineering warnings visibly simplify the plan without weakening safeg
   assert.ok(policy.includes("Keep required functional checks, security controls, and native review authority intact"));
 });
 
-test("existing verification isolation and bounded correction remain required", () => {
+test("existing verification isolation and scoped rechecks remain required", () => {
   assert.ok(verify.includes("run it only against isolated state"));
-  assert.ok(verify.includes("one correction batch and one recheck limited to the reported blockers"));
+  assert.ok(verify.includes("On a recheck, verify only the reported blockers, their direct regressions"));
   assert.ok(policy.includes("Advisories never start a correction"));
 });

@@ -1,12 +1,11 @@
-// Gentle Shell Desktop answers for sessions outside Herdr app (odd/tasks/herdr-desktop.md
-// T11, S10). The ask tools (extensions/ask-user-choice.ts, ask-user-question.ts) register one
+// Desktop feed answers through the session itself. The ask tools (extensions/ask-user-choice.ts, ask-user-question.ts) register one
 // handle per open TUI list, by tool call id, in a process-wide registry (not on the event bus:
 // the tools' bus traffic stays exactly as it was); the desktop feed looks the open question's
 // handle up and, for an `answer_question { via: "session" }` action, answers through it. The handle finishes
 // the list exactly as a click or Enter in it would (the same result shape, once), so the tool,
 // its renderer and its answer capture see an ordinary answer. Which questions the desktop may
-// answer at all is still decided by lib/desktop-feed-actions.ts (no relayed consent, no
-// multi-question or multi-select list); the handle only refuses what its list cannot take.
+// answer at all is still decided by lib/desktop-feed-actions.ts (no multi-question or
+// multi-select list); the handle only refuses what its list cannot take.
 
 /** One registry per process, whichever copy of this module an extension loaded. */
 const REGISTRY = Symbol.for("gentle-pi.desktop.ask-answer-handles/v1");
@@ -48,12 +47,8 @@ export function isAskAnswerHandle(value: unknown): value is AskAnswerHandle {
 
 const optionIndex = (pick: AskAnswerPick, count: number): number | undefined =>
 	Number.isInteger(pick.option) && (pick.option as number) >= 0 && (pick.option as number) < count ? pick.option : undefined;
-// A relayed provider consent's own answers: never given from the desktop, whatever
-// lib/desktop-feed-actions.ts decided (defence in depth).
-const CONSENT_TOKENS = new Set(["granted", "declined"]);
-const consentToken = (value: string | undefined): boolean => value !== undefined && CONSENT_TOKENS.has(value.trim().toLowerCase());
 const typed = (pick: AskAnswerPick): string | undefined =>
-	typeof pick.text === "string" && pick.text.trim().length > 0 && !consentToken(pick.text) ? pick.text : undefined;
+	typeof pick.text === "string" && pick.text.trim().length > 0 ? pick.text : undefined;
 
 function register(handle: AskAnswerHandle, finished: () => boolean): void {
 	const map = registry();
@@ -67,13 +62,23 @@ function register(handle: AskAnswerHandle, finished: () => boolean): void {
 	while (map.size > MAX_HANDLES) map.delete(map.keys().next().value as string);
 }
 
+/**
+ * Whether an ask_user_choice call takes the person's own words: yes unless `allowCustomResponse`
+ * is false. The one rule for the tool, the feed and both answer paths. The feed reads the call's
+ * raw arguments, before pi validates them (it turns "false" and 0 into false and drops null), so
+ * any other value counts as closed: false guards consent prompts and exact-token decisions.
+ */
+export function allowsCustomResponse(allowCustomResponse: unknown): boolean {
+	return allowCustomResponse === undefined || allowCustomResponse === null || allowCustomResponse === true;
+}
+
 interface ChoiceParamsLike {
 	options: ReadonlyArray<{ label: string; value: string }>;
 	allowCustomResponse?: boolean;
 }
 type ChoiceAnswer = { value: string; label: string; index: number } | { customResponse: string };
 
-/** ask_user_choice: `finish` is the list's own finish (an option or the Other… response). */
+/** ask_user_choice: `finish` is the list's own finish (an option or the typed response). */
 export function publishChoiceAnswerHandle(toolCallId: string, params: ChoiceParamsLike, finish: (result: ChoiceAnswer) => void, finished: () => boolean): void {
 	const handle: AskAnswerHandle = {
 		toolCallId,
@@ -81,13 +86,13 @@ export function publishChoiceAnswerHandle(toolCallId: string, params: ChoicePara
 			if (finished()) return false;
 			if (pick.text !== undefined) {
 				const text = typed(pick);
-				if (params.allowCustomResponse !== true || text === undefined) return false;
+				if (!allowsCustomResponse(params.allowCustomResponse) || text === undefined) return false;
 				finish({ customResponse: text });
 				return true;
 			}
 			const index = optionIndex(pick, params.options.length);
 			const option = index === undefined ? undefined : params.options[index];
-			if (index === undefined || !option || consentToken(option.value) || consentToken(option.label)) return false;
+			if (index === undefined || !option) return false;
 			finish({ value: option.value, label: option.label, index: index + 1 });
 			return true;
 		},
@@ -120,7 +125,7 @@ export function publishQuestionnaireAnswerHandle(toolCallId: string, questions: 
 			}
 			const index = optionIndex(pick, question.options.length);
 			const option = index === undefined ? undefined : question.options[index];
-			if (!option || consentToken(option.label)) return false;
+			if (!option) return false;
 			complete({ cancelled: false, answers: [{ questionIndex: 0, question: question.question, kind: "option", answer: option.label, ...(option.preview !== undefined ? { preview: option.preview } : {}) }] });
 			return true;
 		},

@@ -42,7 +42,7 @@ import { resolveVisualSettings } from "../lib/visual-customization-policy.ts";
 import { createCompletionQueue } from "../lib/agents-completion-delivery.ts";
 import { createAgentMessageQueue, type PendingAgentMessage } from "../lib/agents-message-delivery.ts";
 import { capReport, withReportCap } from "../lib/agents-report-cap.ts";
-import { parseModelRef, AGENT_MODE, PROFILE_SOURCE, PROVIDER_REVIEW_ROLES, discoverAgents, formatModelRef, loadAgentsConfig, resolveAgentProfile, unmatchedProfileKeys, withPinnedModelProfiles, type AgentDefinition, type AgentMode, type ProfileSource } from "../lib/agents-config.ts";
+import { parseModelRef, AGENT_MODE, PROFILE_SOURCE, PROVIDER_REVIEW_ROLES, THINKING_LEVEL, discoverAgents, formatModelRef, loadAgentsConfig, resolveAgentProfile, unmatchedProfileKeys, withPinnedModelProfiles, type AgentDefinition, type AgentMode, type ModelRef, type ProfileSource, type ResolvedProfile } from "../lib/agents-config.ts";
 import { freezeSessionProfileAtStartup, inheritedProfileDriftNotice, resolveSessionProfile, sessionProfileRoutingAt, type InheritedProfileOptions, type SessionProfileResolution } from "../lib/session-profile-freeze.ts";
 import { resolveProfilePin, resolveUnversionedProjectProfile } from "../lib/agent-profile-pin.ts";
 import { requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
@@ -298,6 +298,52 @@ function modelSourceToken(
 	const pin = resolveProfilePin(routingTarget);
 	if (pin !== undefined) return `pin:${pin.source}`;
 	return resolveUnversionedProjectProfile(routingTarget.cwd, routingTarget.configHome) !== undefined ? "declaration" : "profile";
+}
+
+const LAUNCH_THINKING_LEVELS = Object.values(THINKING_LEVEL) as ThinkingLevel[];
+
+interface LaunchProfileOverride {
+	model?: ModelRef;
+	thinking?: ThinkingLevel;
+}
+
+function parseLaunchProfileOverride(params: Record<string, unknown>, ctx: ExtensionContext): LaunchProfileOverride | undefined {
+	const hasModel = Object.hasOwn(params, "model") && params.model !== undefined;
+	const hasThinking = Object.hasOwn(params, "thinking") && params.thinking !== undefined;
+	if (!hasModel && !hasThinking) return undefined;
+	let model: ModelRef | undefined;
+	if (hasModel) {
+		if (typeof params.model !== "string") throw new Error("Subagent model must be an exact provider/model-id string.");
+		const trimmed = params.model.trim();
+		const parsed = parseModelRef(trimmed);
+		if (!parsed?.provider || !parsed.id || /\s/.test(trimmed)) throw new Error("Subagent model must be an exact provider/model-id string.");
+		const catalogModel = ctx.modelRegistry?.find(parsed.provider, parsed.id);
+		if (!catalogModel) throw new Error(`Unknown subagent model "${parsed.provider}/${parsed.id}".`);
+		const registry = ctx.modelRegistry as { hasConfiguredAuth?: (candidate: typeof catalogModel) => boolean };
+		if (typeof registry.hasConfiguredAuth === "function" && !registry.hasConfiguredAuth(catalogModel)) {
+			throw new Error(`Subagent model "${parsed.provider}/${parsed.id}" is not available with the current credentials.`);
+		}
+		model = { provider: parsed.provider, id: parsed.id };
+	}
+	let thinking: ThinkingLevel | undefined;
+	if (hasThinking) {
+		if (typeof params.thinking !== "string") throw new Error(`Subagent thinking must be one of ${LAUNCH_THINKING_LEVELS.join(", ")}.`);
+		const normalized = params.thinking.trim().toLowerCase();
+		if (!(LAUNCH_THINKING_LEVELS as string[]).includes(normalized)) throw new Error(`Subagent thinking must be one of ${LAUNCH_THINKING_LEVELS.join(", ")}.`);
+		thinking = normalized as ThinkingLevel;
+	}
+	return { ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }) };
+}
+
+function applyLaunchProfile(resolved: ResolvedProfile, override: LaunchProfileOverride | undefined): ResolvedProfile {
+	if (override === undefined) return resolved;
+	const next: ResolvedProfile = {
+		...resolved,
+		...(override.model === undefined ? {} : { model: override.model }),
+		...(override.thinking === undefined ? {} : { thinking: override.thinking }),
+	};
+	if (override.model !== undefined) delete next.tier;
+	return next;
 }
 
 export function agentRuntimePaths(home: string, agentHome = join(home, ".pi", "agent")): { sessions: string; transcripts: string } {
@@ -2772,7 +2818,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// match no agent and suggest none, so the notice fires once per session.
 	const unmatchedKeysNotifiedSessions = new Set<string>();
 
-	const buildRequest = async (ctx: ExtensionContext, agent: AgentDefinition, prompt: string, label: string | undefined, context: string | undefined, mode: AgentMode, previous?: TaskRecord, workspaceRoot?: string, signal?: AbortSignal, repositoryRoot?: string): Promise<TaskRequest> => {
+	const buildRequest = async (ctx: ExtensionContext, agent: AgentDefinition, prompt: string, label: string | undefined, context: string | undefined, mode: AgentMode, previous?: TaskRecord, workspaceRoot?: string, signal?: AbortSignal, repositoryRoot?: string, launchProfileOverride?: LaunchProfileOverride): Promise<TaskRequest> => {
 		const resume = previous?.sessionPath ?? undefined;
 		if (retiredSddAgent(agent.name)) throw new Error("Retired SDD agents cannot be dispatched.");
 		if (![AGENT_MODE.TASK, AGENT_MODE.BACKGROUND].includes(mode)) throw new Error("Subagent mode must be task or background.");
@@ -2868,7 +2914,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				loadAgentsConfig(roots(ctx)),
 				sessionProfileRoutingAt(sessionProfile, { cwd: root, configHome: profileConfigHome, resolveWorktree: deps.resolveWorktree }),
 			);
-			const model = resolveAgentProfile(agent, config).model ?? ctx.model;
+			const model = applyLaunchProfile(resolveAgentProfile(agent, config), launchProfileOverride).model ?? ctx.model;
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
 			if (!catalogModel) throw new Error("Writer bootstrap requires a valid effective model in this session's catalog.");
 			admittedModel = `${catalogModel.provider}/${catalogModel.id}`;
@@ -2958,7 +3004,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			});
 			if (drift !== undefined) ctx.ui.notify(drift, "info");
 		}
-		const profile = resolveAgentProfile(agent, config);
+		const profile = applyLaunchProfile(resolveAgentProfile(agent, config), launchProfileOverride);
 		// Issue #2196 (PR #2233 maintainer decision): a model_profiles key that
 		// names no discovered agent was silently ignored while the child inherited
 		// the orchestrator model. When a configured key suggests this agent, name
@@ -2985,7 +3031,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		// #2180: the winning layer is named from the resolution and routing this
 		// request already performed, never by re-resolving them.
-		const modelSource = modelSourceToken(profile.source.model, sessionProfile, routingTarget);
+		const modelSource = launchProfileOverride?.model !== undefined ? "launch" : modelSourceToken(profile.source.model, sessionProfile, routingTarget);
 		if (admittedModel !== undefined) {
 			const model = profile.model ?? ctx.model;
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
@@ -3691,6 +3737,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					+ " Invalid classification is ignored with a warning for local runs. For explicit root selectors, correct or omit it before launch." },
 				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
 				repository_root: { type: "string", description: "Separate Git root; interactive session-scoped consent before queueing." },
+				model: { type: "string", description: "Optional exact provider/model-id for this launch only, overriding profile and agent model routing; must exist in the session catalog." },
+				thinking: { type: "string", description: "Optional thinking level for this launch only: off, minimal, low, medium, high, xhigh, max." },
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
@@ -3714,6 +3762,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const manager = ctx.sessionManager, sessionId = manager.getSessionId();
 			if (typeof params.agent !== "string" || !params.agent.trim() || typeof params.task !== "string" || !params.task.trim() || (params.context !== undefined && typeof params.context !== "string") || (params.label !== undefined && typeof params.label !== "string")) throw new Error("Subagent dispatch requires a named agent, non-empty task and string context/label.");
 			if (params.mode !== undefined && params.mode !== AGENT_MODE.TASK && params.mode !== AGENT_MODE.BACKGROUND) throw new Error("Subagent mode must be task or background.");
+			const launchProfileOverride = parseLaunchProfileOverride(params, ctx);
 			// An empty selector names no destination: only real roots are mutually
 			// exclusive, so a blank string must not masquerade as a second target.
 			const hasWorkspaceRoot = Object.hasOwn(params, "workspace_root") && params.workspace_root !== "";
@@ -3733,7 +3782,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const repositoryRoot = typeof params.repository_root === "string" && params.repository_root !== "" ? params.repository_root : undefined;
 			const publication: { status: "recorded" | "unavailable" } = { status: "unavailable" };
 			const current = () => ctx.sessionManager === manager && manager.getSessionId() === sessionId && !!activeTransportFor(ctx);
-			const result = await launch(ctx, await buildRequest(ctx, agent, writerDispatchPrompt(params, params.task), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
+			const result = await launch(ctx, await buildRequest(ctx, agent, writerDispatchPrompt(params, params.task), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot, launchProfileOverride), signal, work ? id => {
 				try {
 					if (!current()) return;
 					const state = stateCache.get(manager)?.state ?? {};

@@ -547,7 +547,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const status = (text: string | undefined) => {
 			if (!live()) return;
 			try {
-				ctx.ui.setStatus(STATUS_KEY, text && provider ? `${providerInfo(provider).origin} · ${text}` : text);
+				ctx.ui.setStatus(STATUS_KEY, text && provider ? `${text} · ${providerInfo(provider).origin}` : text);
 			} catch {
 				/* the status is display only */
 			}

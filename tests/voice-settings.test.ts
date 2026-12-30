@@ -232,6 +232,27 @@ test("external dictation accepts owner-controlled 0644 settings and refuses shar
 	assert.equal(readVoicePushToTalk(options), true);
 });
 
+test("linked local preferences still load and a toggle replaces only the link", { skip: process.platform === "win32" }, () => {
+	for (const provider of [undefined, { type: "builtin" }]) {
+		const options = { gentlePiConfigHome: scratchHome() };
+		const target = join(scratchHome(), "preferences.json");
+		const path = join(options.gentlePiConfigHome, VOICE_SETTINGS_FILE);
+		const saved = { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, maxRecordingMinutes: 3, vocabulary: ["hello"], microphone: { id: "1", name: "Headset" } };
+		const raw = JSON.stringify({ ...saved, provider });
+		writeFileSync(target, raw);
+		fs.symlinkSync(target, path);
+		assert.equal(readVoiceProvider(options), undefined);
+		assert.equal(readVoicePushToTalk(options), true);
+		assert.equal(readVoiceMaxRecordingMinutes(options), 3);
+		assert.deepEqual(readVoiceVocabulary(options), saved.vocabulary);
+		assert.deepEqual(readVoiceMicrophone(options), saved.microphone);
+		writeVoicePushToTalk(false, options);
+		assert.equal(fs.lstatSync(path).isFile(), true);
+		assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...saved, pushToTalk: false });
+		assert.equal(readFileSync(target, "utf8"), raw);
+	}
+});
+
 test("a linked file or config directory cannot opt into external dictation", { skip: process.platform === "win32" }, () => {
 	const settings = scratchHome();
 	const fileLink = scratchHome();

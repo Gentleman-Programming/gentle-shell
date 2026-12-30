@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
@@ -114,9 +114,13 @@ export function parseVoiceSettingsFile(raw: string): boolean | undefined {
 // edit must never turn an untrusted provider into a trusted one.
 function loadVoicePreferences(home: string): VoicePreferences | undefined {
 	const path = join(home, VOICE_SETTINGS_FILE);
-	const entry = lstatSync(path);
+	// A linked dotfile can supply local preferences, but never an upload destination.
+	const original = lstatSync(path);
+	const linked = original.isSymbolicLink();
+	const source = linked ? realpathSync(path) : path;
+	const entry = linked ? lstatSync(source) : original;
 	if (!entry.isFile()) return { provider: null };
-	const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+	const fd = openSync(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
 	try {
 		const file = fstatSync(fd);
 		if (!file.isFile() || file.dev !== entry.dev || file.ino !== entry.ino) return { provider: null };
@@ -125,7 +129,7 @@ function loadVoicePreferences(home: string): VoicePreferences | undefined {
 			const directory = lstatSync(dirname(path));
 			const uid = process.getuid?.();
 			const shared = uid !== undefined && [directory, file].some((info) => info.uid !== uid || (info.mode & 0o022) !== 0);
-			if (!isAbsolute(home) || !directory.isDirectory() || shared) settings.provider = null;
+			if (linked || !isAbsolute(home) || !directory.isDirectory() || shared) settings.provider = null;
 		}
 		return settings;
 	} finally {

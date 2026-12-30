@@ -882,3 +882,28 @@ test("external dictation installs just the runtime, declares its destination and
 	assert.equal((await statusOf(fixture)).installed, false);
 	assert.equal(JSON.stringify(fixture.emitted).includes("private-test-value"), false);
 });
+
+test("a status read started while idle reports the provider of the take that won the race", async (t) => {
+	const env = configHome(t);
+	const path = join(env.GENTLE_PI_CONFIG_HOME!, "voice-settings.json");
+	const select = (host: string) => writeFileSync(path, JSON.stringify({
+		schema: "gentle-pi.voice-settings/v1",
+		provider: { type: "openai-compatible", endpoint: `https://${host}/v1/audio/transcriptions`, model: "sensevoice" },
+	}));
+	select("first.example");
+	const gate = deferred<void>();
+	let reads = 0;
+	const fixture = makeFixture({ installed: true, env, beforeRead: () => (++reads === 1 ? gate.promise : undefined) });
+	const pending = statusOf(fixture);
+	assert.equal(reads, 1);
+	select("second.example");
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	fixture.setInstalled(false);
+	gate.resolve();
+	const status = await pending;
+	assert.equal(status.recording, true);
+	assert.equal(status.provider?.origin, "https://second.example");
+	assert.equal(status.installed, true);
+	okData(await call(fixture, "voice_cancel"));
+});

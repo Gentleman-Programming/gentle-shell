@@ -242,6 +242,12 @@ export class DesktopVoiceBridge {
 			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
 			installed = (provider !== undefined || read.model.state === "installed") && read.runtime?.state === "installed";
 		}
+		// A take can start (and even finish) while the idle install check is
+		// pending. Report the same verified destination as the recording.
+		if (this.session || this.pendingTranscript) {
+			provider = this.sessionProvider;
+			installed = true;
+		}
 		const state = this.session?.state;
 		return {
 			installed,

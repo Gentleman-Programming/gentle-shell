@@ -72,6 +72,42 @@ test("dictation view accepts Enter only while recording and Esc once in any stat
 	for (const width of [80, 24]) assert.ok(view.render(width).every((line) => visibleWidth(line) <= width));
 });
 
+test("dictation keeps the state and full destination visible on narrow terminals", () => {
+	const origin = "https://speech-transcription.internal.example.com";
+	const view = new VoiceDictationView({ theme, origin, ...counters() });
+	const check = (status: string) => {
+		for (const width of [80, 40, 20]) {
+			const lines = view.render(width);
+			assert.ok(lines.every((line) => visibleWidth(line) <= width));
+			assert.ok(lines.some((line) => line.startsWith(status)), status);
+			assert.ok(lines.join("").includes(origin), "wrapped destination");
+			assert.doesNotMatch(lines.join("\n"), /locally|and model/i);
+		}
+	};
+	for (const state of ["idle", "starting"] as const) {
+		view.setState(state);
+		check("Preparing");
+		assert.ok(view.render(40).includes("Preparing the microphone…"));
+	}
+	view.setState("recording");
+	check("● Recording");
+	view.handleInput(ENTER);
+	check("Stopping…");
+	view.setState("transcribing");
+	check("Transcribing…");
+	view.setState("finished");
+	check("Finishing…");
+	view.handleInput(ESC);
+	check("Cancelling…");
+});
+
+test("built-in dictation keeps local preparation and transcription wording", () => {
+	const view = new VoiceDictationView({ theme, ...counters() });
+	assert.ok(view.render(40).includes("Preparing the microphone and model…"));
+	view.setState("transcribing");
+	assert.ok(view.render(40).includes("Transcribing locally…"));
+});
+
 test("the dictation view renders the supplied recording limit", () => {
 	const c = counters();
 	for (const [maxRecordingMs, wording] of [[60_000, "1 minute"], [600_000, "10 minutes"]] as const) {

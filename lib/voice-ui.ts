@@ -1,4 +1,4 @@
-import { isKeyRelease, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { VoiceInstallProgress } from "./voice-install.ts";
 import { VOICE_SESSION_DEFAULTS, type VoiceSessionState } from "./voice-session.ts";
 
@@ -35,12 +35,12 @@ abstract class VoiceView {
 		return this.options.theme;
 	}
 
-	protected abstract body(): string[];
+	protected abstract body(width: number): string[];
 
 	render(width: number): string[] {
 		const rule = this.theme.fg("border", "─".repeat(Math.max(0, width)));
 		const title = this.theme.fg("accent", "Voice dictation");
-		return [rule, title, ...this.body(), rule].map((line) => truncateToWidth(line, Math.max(0, width)));
+		return [rule, title, ...this.body(width), rule].map((line) => truncateToWidth(line, Math.max(0, width)));
 	}
 
 	invalidate(): void {}
@@ -155,16 +155,16 @@ export class VoiceDictationView extends VoiceView {
 		this.onStop();
 	}
 
-	protected body(): string[] {
+	protected body(width: number): string[] {
 		let stateText = this.state === "recording" ? this.stopping ? "Stopping…" : this.recordingText : STATE_TEXT[this.state];
 		if (this.origin) {
 			if (this.state === "starting" || this.state === "idle") stateText = "Preparing the microphone…";
 			if (this.state === "transcribing") stateText = "Transcribing…";
-			stateText = `${this.origin} · ${stateText}`;
 		}
 		const status = this.cancelling ? "Cancelling…" : stateText;
 		const color = this.state === "recording" && !this.cancelling ? "error" : "muted";
 		const hint = this.cancelling ? "" : this.state === "recording" && !this.stopping ? "enter stop and insert · esc cancel" : "esc cancel";
-		return [this.theme.fg(color, status), this.theme.fg("dim", hint)];
+		const destination = this.origin && width > 0 ? wrapTextWithAnsi(this.origin, width) : [];
+		return [this.theme.fg(color, status), ...destination.map((line) => this.theme.fg("muted", line)), this.theme.fg("dim", hint)];
 	}
 }

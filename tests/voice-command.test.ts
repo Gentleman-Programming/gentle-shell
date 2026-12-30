@@ -868,3 +868,25 @@ test("the dictation menu discloses the endpoint and only offers the runtime down
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+test("push-to-talk keeps the active phase ahead of a long endpoint origin", async () => {
+	const home = mkdtempSync(join(tmpdir(), "voice-hold-"));
+	try {
+		const h = harness({ installed: true, pushToTalk: true, env: { GENTLE_PI_CONFIG_HOME: home } });
+		const origin = "https://speech-transcription.internal.example.com";
+		const provider = { type: "openai-compatible", endpoint: origin + "/v1/audio/transcriptions", model: "sensevoice" };
+		writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider, pushToTalk: true }));
+		const ui = fakeContext();
+		await startSession(register(h), ui);
+		const session = await holdUntilRecording(h, ui);
+		assert.match(ui.statuses.at(-1)!.slice(0, 20), /recording/i);
+		assert.ok(ui.statuses.at(-1)!.includes(origin));
+		h.clock.advance(RELEASE);
+		await until(() => session.calls.includes("stop"));
+		assert.match(ui.statuses.at(-1)!.slice(0, 20), /transcrib/i);
+		session.result.resolve({ text: "你好", truncated: false });
+		await until(() => ui.statuses.at(-1) === undefined);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

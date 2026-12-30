@@ -387,16 +387,14 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		if (controller.signal.aborted) say(INSTALL_MESSAGES.aborted, "info");
 		else if (failure !== undefined) say(failure instanceof VoiceInstallError ? INSTALL_MESSAGES[failure.code] : "Voice download failed.", "error");
 		else {
-			// Push-to-talk is turned on by a successful download (assumption in
-			// the task document); the menu turns it off again.
+			if (run.generation !== generation) return;
+			// An endpoint install must preserve the saved choice about sending audio.
 			installed = { target: plan.target, platform: plan.platform };
 			let enabled = false;
 			try {
-				if (run.generation === generation && !plan.provider) {
-					settings.write(true);
-					enabled = true;
-					arm(ctx);
-				}
+				if (!plan.provider) settings.write(true);
+				enabled = !plan.provider || readToggle();
+				if (enabled) arm(ctx);
 			} catch {
 				/* push-to-talk stays off; /gentle:voice still dictates */
 			}
@@ -458,6 +456,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	const disarm = () => {
 		const current = armed;
 		armed = undefined;
+		if (installed === "checking") installed = undefined;
 		if (!current) return;
 		current.detector.dispose();
 		try {
@@ -493,6 +492,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	// meanwhile. A missing install disarms push-to-talk until it is re-enabled.
 	const checkInstalled = async (current: Armed): Promise<void> => {
 		const checkGeneration = generation;
+		let warning = "Push-to-talk is paused: voice dictation is not installed. Run /gentle:voice to download it.";
 		let found: { target: VoiceTarget; platform: string } | undefined;
 		try {
 			const platform = probe();
@@ -500,15 +500,20 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			if (diagnosis.support !== "unsupported" && diagnosis.target) {
 				const status = await readStatus(diagnosis.target);
 				const provider = readVoiceProvider({ env });
-				if (status.runtime?.state === "installed" && provider !== null && (provider || status.model.state === "installed")) found = { target: diagnosis.target, platform: platform.platform };
+				if (status.runtime?.state === "installed") {
+					if (provider === null) warning = providerWarning;
+					else if (provider || status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform };
+				}
 			}
 		} catch {
 			/* an unreadable install counts as not installed */
 		}
-		if (installed === "checking") installed = found;
-		if (checkGeneration !== generation || armed !== current || found) return;
+		// A download or session change may have superseded the lazy check.
+		if (checkGeneration !== generation || armed !== current || installed !== "checking") return;
+		installed = found;
+		if (found) return;
 		disarm();
-		current.ctx.ui.notify("Push-to-talk is paused: voice dictation is not installed. Run /gentle:voice to download it.", "warning");
+		current.ctx.ui.notify(warning, "warning");
 	};
 
 	const startHold = (current: Armed): boolean => {

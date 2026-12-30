@@ -890,3 +890,105 @@ test("push-to-talk keeps the active phase ahead of a long endpoint origin", asyn
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+function endpointHarness(pushToTalk: boolean, options: { missingKey?: boolean; installed?: boolean } = {}) {
+	const home = mkdtempSync(join(tmpdir(), "voice-endpoint-"));
+	const provider = {
+		type: "openai-compatible", endpoint: "http://127.0.0.1:8000/v1/audio/transcriptions", model: "sensevoice",
+		apiKeyEnv: options.missingKey ? "MISSING_KEY" : undefined,
+	};
+	writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider }));
+	const h = harness({ env: { GENTLE_PI_CONFIG_HOME: home }, pushToTalk, installed: options.installed });
+	const ui = fakeContext({ select: pick(/download/i), confirm: () => true });
+	return { h, ui, cleanup: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+for (const enabled of [true, false]) {
+	test("installing the endpoint runtime respects push-to-talk " + (enabled ? "on" : "off"), async () => {
+		const { h, ui, cleanup } = endpointHarness(enabled);
+		try {
+			const pi = register(h);
+			await startSession(pi, ui);
+			if (enabled) {
+				holdSpace(h, ui, 4);
+				await until(() => ui.terminal.unsubscribes === 1);
+			}
+			await run(pi, ui);
+			assert.deepEqual(h.installs.map((item) => item.kind), ["runtime"]);
+			assert.deepEqual(h.settings.writes, []);
+			assert.equal(ui.terminal.subscribes - ui.terminal.unsubscribes, Number(enabled));
+			holdSpace(h, ui, 4);
+			assert.equal(h.sessions.length, Number(enabled));
+		} finally {
+			cleanup();
+		}
+	});
+}
+
+test("a missing endpoint key pauses push-to-talk without suggesting a download", async () => {
+	const { h, ui, cleanup } = endpointHarness(true, { installed: true, missingKey: true });
+	try {
+		await startSession(register(h), ui);
+		holdSpace(h, ui, 4);
+		await until(() => ui.notices.length > 0);
+		assert.match(ui.notices[0]!.message, /voice-settings\.json/);
+		assert.doesNotMatch(ui.notices[0]!.message, /download/i);
+		assert.equal(ui.terminal.unsubscribes, 1);
+		assert.equal(h.sessions.length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a stale missing-runtime check cannot disarm a completed endpoint install", async () => {
+	const { h, ui, cleanup } = endpointHarness(true);
+	try {
+		const ready = deferred<void>();
+		const read = h.deps.readStatus!;
+		let first = true;
+		h.deps.readStatus = async (target) => {
+			if (first) {
+				first = false;
+				await ready.promise;
+			}
+			return read(target);
+		};
+		const pi = register(h);
+		await startSession(pi, ui);
+		holdSpace(h, ui, 4);
+		assert.equal(first, false);
+		await run(pi, ui);
+		ready.resolve();
+		await tick();
+		assert.equal(ui.terminal.unsubscribes, 0);
+		holdSpace(h, ui, 1, false);
+		assert.equal(h.sessions.length, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a new session can check the runtime before the previous check settles", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pending = deferred<void>();
+	const read = h.deps.readStatus!;
+	let checks = 0;
+	h.deps.readStatus = async (target) => {
+		if (++checks === 1) await pending.promise;
+		return read(target);
+	};
+	const pi = register(h);
+	const old = fakeContext();
+	await startSession(pi, old);
+	holdSpace(h, old, 4);
+	await pi.fire("session_shutdown");
+	const fresh = fakeContext();
+	await startSession(pi, fresh);
+	holdSpace(h, fresh, 4);
+	assert.equal(checks, 2);
+	pending.resolve();
+	await tick();
+	holdSpace(h, fresh, 1, false);
+	assert.equal(h.sessions.length, 1);
+	assert.equal(old.notices.length, 0);
+});

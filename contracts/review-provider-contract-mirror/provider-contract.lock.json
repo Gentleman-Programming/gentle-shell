@@ -3,7 +3,8 @@
   "acquisition": "field-test-local",
   "contract_semver": "1.9.0",
   "source": {
-    "kind": "tree"
+    "kind": "archive",
+    "archive_sha256": "9777969a4faf684a54e5ef21c33bd5f1860caa5fc41be87817238fb77f684b70"
   },
   "tree_sha256": "58786604442fa2d5830979ac84b8ba3cde62a60ba76ca3157d0eb2293ac546b6",
   "entries": {

@@ -1166,9 +1166,14 @@ export const NATIVE_CLI_CONTRACTS = Object.freeze({
 	// The published darwin/arm64 v5.4.0 binary returns the v5.3.1 capabilities
 	// document (capabilities/v2.6, protocol 2.6, compact-v2 only) except for its
 	// package, build, and executable identity, so Shell keeps the same negotiated
-	// columns. Separately, the provider bundle moved from 1.7.0 to 1.8.0; only its
-	// Pi orchestration text changed.
+	// columns. Its published provider bundle was 1.8.0.
 	"5.4.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
+	// The published darwin/arm64 v5.5.0 binary returns the v5.4.0 capabilities
+	// document (capabilities/v2.6, protocol 2.6, compact-v2 only) except for its
+	// package, build, and executable identity, so Shell keeps the same negotiated
+	// columns. Separately, the provider bundle moved from 1.8.0 to 1.9.0; only its
+	// Pi orchestration and routing texts changed.
+	"5.5.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
 });
 
 

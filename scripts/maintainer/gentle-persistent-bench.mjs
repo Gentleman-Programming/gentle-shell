@@ -193,7 +193,7 @@ async function runArm({ pair, scenario }, arm, route, script) {
 					done = input.action === "update" && input.id === taskId && input.status === "done" &&
 						acceptedAt < row.attempts && priorStatus === "in_progress" &&
 						current?.id === taskId && current?.status === "done";
-					if (!current || current.id !== taskId || (current.status === "done" && !done)) taskId = undefined;
+					if (!current || current.id !== taskId || (current.status !== "in_progress" && !done)) taskId = undefined;
 				}
 				priorStatus = current?.status;
 			}

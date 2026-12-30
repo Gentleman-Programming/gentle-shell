@@ -59,6 +59,15 @@ for (const [name, pair, script] of [
 	});
 }
 
+for (const status of ["pending", "blocked", "dropped"]) {
+	test(`returning from ${status} to in_progress cannot restore credit`, async () => {
+		const detour = ["todo", { action: "update", id: 1, status, ...(status === "blocked" && { note: "Missing approval" }) }];
+		const resume = ["todo", { action: "update", id: 1, status: "in_progress" }];
+		const rows = await offlinePair(1, [plan, submit, detour, resume, done]);
+		assert.deepEqual(rows.map(r => [r.failure, r.verified]), [[undefined, false], [undefined, false]]);
+	});
+}
+
 test("a later list preserves credit for a successful update", async () => {
 	const rows = await offlinePair(1, [plan, submit, done, ["todo", { action: "list" }]]);
 	assert.deepEqual(rows.map(r => [r.attempts, r.verified]), [[5, true], [5, true]]);

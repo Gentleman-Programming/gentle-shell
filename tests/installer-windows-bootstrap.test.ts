@@ -220,10 +220,14 @@ function pnpmTar(metadata = pinnedPackage) {
 	return tarFixture({ "package/package.json": JSON.stringify(metadata), "package/bin/pnpm.mjs": "// fixture only" });
 }
 const digest = () => Buffer.from(artifactFor("pnpm").integrity.slice(7), "base64");
+// A freshly extracted binary can still hold a handle on its temp tree while
+// finally cleanup removes it (just-exited process, AV scan); Node retries
+// transient EPERM/EBUSY instead of failing an otherwise-green test (#4168).
+const TEST_DIR_REMOVAL = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
 function fixture() {
 	// Canonical root: macOS tmpdir() is /var -> /private/var, and the tools guard rejects aliased paths.
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle windows 雪 & ! % (fixture) ")));
-	return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+	return { root, cleanup: () => rmSync(root, TEST_DIR_REMOVAL) };
 }
 
 test("tar bytes are fully validated and bounded before publication", () => {
@@ -2032,7 +2036,7 @@ test("native Windows: CMD runs the .cmd beside an extensionless Git Bash script,
 			assert.equal(result.status, 0, `${cwd}: ${result.stderr}`);
 			assert.equal(result.stdout.trim(), "cmd-shim-ran", cwd);
 		}
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 test("native Windows: Node.js's npm.cmd and an npm cmd-shim pnpm.cmd run without cmd.exe exactly what CMD runs", { skip: nativeUnavailable }, async () => {
@@ -2068,7 +2072,7 @@ test("native Windows: Node.js's npm.cmd and an npm cmd-shim pnpm.cmd run without
 		const tools = join(root, "tools"); mkdirSync(tools);
 		const reused = await ensureWindowsPnpm({ tools, env, adapters: { storage: () => {} } });
 		assert.deepEqual([reused.acquired, reused.command.toLowerCase(), reused.prefix], [false, join(dirname(process.execPath), "node.exe").toLowerCase(), [join(packageDir, "bin", "pnpm.mjs")]]);
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // S8: `gentle-shell upgrade` (and the wizard's update) on a real Windows host.
@@ -2088,7 +2092,7 @@ test("native Windows: the upgrade's invocation runs the real npm without cmd.exe
 		writeFileSync(join(root, "pnpm.cmd"), corepackShims[0]); writeFileSync(join(root, "node_modules", "corepack", "dist", "pnpm.js"), "process.exit(9)\n");
 		const env = nativePath([root, dirname(process.execPath), join(process.env.SystemRoot!, "System32")]);
 		assert.equal(await upgradeInvocation({ platform: "win32", env, ...adapters })!("pnpm"), null);
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // S6 notice on a real Windows host: one Windows PowerShell launch, real ACLs.
@@ -2237,7 +2241,7 @@ test("native Windows: the main channel extracts its source with System32's tar.e
 			pnpm: { command: "pnpm", prefix: [] }, fs: await import("node:fs/promises"), platform: "win32" });
 		assert.equal(tgz, join(root, "config", "main", "packages", "gentle-pi-4.0.0-main.6e7e3a18f794.tgz"));
 		assert.deepEqual(extracted, [join(process.env.SystemRoot!, "System32", "tar.exe")]);
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // Run 38063142924: from a 179-character package root (a pnpm 11 store path) Go's asm.exe failed
@@ -2254,7 +2258,7 @@ test("native Windows: the pinned Go downloads from go.dev, verifies and runs", {
 		assert.equal(version.status, 0, version.stderr);
 		assert.match(version.stdout.trim(), new RegExp(`^go version go${result.version} windows/`));
 	} finally {
-		rmSync(root, { recursive: true, force: true });
+		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });
 
@@ -2278,7 +2282,7 @@ test("native Windows: the Gentle AI source build succeeds from a package root de
 		assert.equal(result.binaryPath, join(packageRoot, ".gentle-ai", `v${installer.INSTALLER_VERSION}`, "gentle-ai.exe"));
 		assert.ok(existsSync(result.binaryPath));
 		assert.deepEqual(readdirSync(temporaryDirectory), [], "the short build directory is removed");
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // Bundled install (S2, S3, S6) on a real Windows host. The pinned Node and pnpm
@@ -2364,7 +2368,7 @@ test("native Windows: a bundled version installs in place with the real pinned p
 		assert.equal(npm.status, 0, npm.stderr);
 		assert.equal(npm.stdout.trim(), JSON.parse(readFileSync(join(layout.nodeDir, "node_modules", "npm", "package.json"), "utf8")).version);
 		assert.equal(existsSync(join(layout.nodeDir, "npm.cmd")), true);
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // The bundled install's single Windows PATH change: the HKCU user Path, edited in
@@ -2482,7 +2486,7 @@ test("native Windows: the bundled pnpm keeps its store, cache and state in the p
 		assert.ok(insideFolder(layout.store, pnpm("store", "path")), "the resolved store is inside the prefix");
 		assert.deepEqual(readdirSync(local).filter((name) => /pnpm/i.test(name)), []);
 		assert.deepEqual(readdirSync(profile).filter((name) => /pnpm|npmrc/i.test(name)), []);
-	} finally { rmSync(root, { recursive: true, force: true }); }
+	} finally { rmSync(root, TEST_DIR_REMOVAL); }
 });
 
 // T6 (S6): a bundled self-uninstall runs on the prefix's own node.exe, which

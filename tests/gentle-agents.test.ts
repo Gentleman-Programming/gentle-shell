@@ -71,8 +71,10 @@ interface Registered {
 const plainTheme = { fg: (_color: string, text: string) => text };
 // Session shutdown persists finished subagent history asynchronously, so a
 // late write can race a teardown removal; Node retries ENOTEMPTY/EBUSY here
-// instead of failing the test (macOS showed it, #1840).
-const TEST_DIR_REMOVAL = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
+// instead of failing the test (macOS showed it, #1840). Windows holds handles
+// on freshly spawned/listener trees a little longer — 5x50ms still lost to
+// EPERM in CI (#4168), so the bound is 10x100ms.
+const TEST_DIR_REMOVAL = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
 const fakeTui = { requestRender() {} };
 const inertSessionTransport: SessionTransportFactory = {
 	createRegistry: async () => ({ list: async () => [], listActivations: async () => [] }),
@@ -7078,7 +7080,7 @@ test("orchestrator_list surfaces the real session-presence failure code", async 
 		assert.equal((result.details as { reason?: string }).reason, "busy");
 	} finally {
 		await h.fire("session_shutdown", ctx);
-		rmSync(profile, { recursive: true, force: true });
+		rmSync(profile, TEST_DIR_REMOVAL);
 	}
 });
 
@@ -7699,7 +7701,7 @@ test("recipient picker uses published labels and grows the suffix until every la
 		for (chosen = 0; chosen < 3; chosen += 1) await tool.execute("send", params, undefined, undefined, ctx);
 	} finally {
 		for (const publisher of publishers) publisher.dispose();
-		rmSync(profile, { recursive: true, force: true });
+		rmSync(profile, TEST_DIR_REMOVAL);
 	}
 	// The published label leads, the workspace basename follows only when it adds
 	// something, and the shared four-character tail forces the suffix to grow to six.
@@ -7741,7 +7743,7 @@ test("recipient picker keeps one row per session when a transport repeats an act
 		await h.tools.get("orchestrator_send_message")!.execute("send", { message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx);
 	} finally {
 		for (const publisher of publishers) publisher.dispose();
-		rmSync(profile, { recursive: true, force: true });
+		rmSync(profile, TEST_DIR_REMOVAL);
 	}
 	// One row per session, and the duplicated session stays unlabelled: discovery still
 	// sees both activations and fails closed instead of guessing which one it is.
@@ -7864,7 +7866,7 @@ test("only the message limit tells the sender not to resend: real listener and r
 		assert.deepEqual(await send(), ["Error: session message was not accepted.", "not accepted"], "a stale transport is only a failed send");
 	} finally {
 		await sender.h.fire("session_shutdown", sender.ctx); await receiver.h.fire("session_shutdown", receiver.ctx);
-		rmSync(profile, { recursive: true, force: true });
+		rmSync(profile, TEST_DIR_REMOVAL);
 	}
 });
 

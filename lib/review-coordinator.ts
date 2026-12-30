@@ -237,7 +237,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  let correctionKeys: Body = {};
  // The provider's non-blocking findings of the STATUS that stopped the run on
  // a correction request or a stop (escalated). Never routed on.
- let closureEscalation: Body = {};
+ let lastClosure: Body = {};
  let nonBlockingKeys: Body = {};
  // That closure's capture envelope, kept unread for cancelled only while the
  // retained closure carries advisory_findings.
@@ -318,7 +318,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   if (transition.kind === "stop") {
    // Read for relay only, after the routing decision above.
    nonBlockingKeys = nonBlockingFindingKeys(native);
-   return { ...finish("stopped", details), ...escalationFindingKeys(native, closureEscalation) };
+   return { ...finish("stopped", details), ...escalationFindingKeys(native, record(lastClosure.escalation)) };
   }
   if (transition.kind === "execute") {
    const operation = record(transition.execute).operation;
@@ -420,7 +420,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   if (Object.hasOwn(capture, "closure")) {
    // Read only these keys' presence and value; closure state and variants stay unread.
    const closure = record(capture.closure);
-   closureEscalation = record(closure.escalation);
+   lastClosure = closure;
    closureFindings = Object.hasOwn(closure, "advisory_findings") ? { value: structuredClone(closure.advisory_findings) } : undefined;
     closureValidatorEvidence = Object.hasOwn(closure, "targeted_validator_evidence") ? { value: structuredClone(closure.targeted_validator_evidence) } : undefined;
    // Relayed only as a plain object of strings; any other shape is dropped.

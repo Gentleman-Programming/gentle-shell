@@ -324,7 +324,12 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const runtimeMissing = status.runtime?.state !== "installed";
 		const provider = readVoiceProvider({ env });
 		if (provider === null) {
-			say(providerWarning, "error");
+			if (readToggle()) {
+				const choice = await ctx.ui.select(providerWarning, [DISABLE_PUSH_TO_TALK]);
+				if (live() && choice === DISABLE_PUSH_TO_TALK) setPushToTalk(ctx, false, say);
+			} else {
+				say(providerWarning, "error");
+			}
 			return;
 		}
 		const modelMissing = !provider && status.model.state !== "installed";

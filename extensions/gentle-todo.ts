@@ -93,7 +93,7 @@ export { todoCollapseKey } from "../lib/shell-todo.ts";
 type PlacedMessage = { role: "custom"; customType: string; content: string; display: false; details: PersistedPlacement; timestamp: number };
 
 const PERSISTENT_WINDOW_MS = 10 * 60_000;
-const WAIT_TOOLS = new Set(["ask_user_question", "ask_user_choice", "subagent_run", "bash_background", "monitor"]);
+const WAIT_TOOLS = new Set(["ask_user_question", "ask_user_choice", "subagent_run", "subagent_continue", "bash_background", "monitor"]);
 const REASSESS = "Gentle Persistent: Reassess the open todo work once against the original request. This grants no new authority. Respect stops, denials, consent, explicit limits, pending decisions and waits for launched work. If the pause was intentional or the plan is stale, stop. Only continue clearly authorized, actionable work; never repeat an attempt without new evidence.";
 
 interface TodoSession {
@@ -377,7 +377,10 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const current = session(ctx);
 			const result = applyTodo(current.state, params as TodoParams, current.turn);
-			if (!result.error) {
+			if (result.error) {
+				// Todo validation errors are returned in details, not as failed executions.
+				disarm(ctx);
+			} else {
 				current.state = result.state;
 				current.clearOnNextTurn = false;
 				if (params.action !== "list") {

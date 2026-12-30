@@ -133,6 +133,17 @@ test("yield to continuation, queued input, abort, error, length and Codex recove
 	assert.equal(run.settle(), undefined);
 });
 
+test("rejected blocked update preserves the pending task but disarms reassessment", async () => {
+	const run = await active();
+	const result = await run.todo({ action: "update", id: 1, status: "blocked" });
+	const error = "blocked needs a note naming what it waits for";
+	assert.equal(result.details.error, error);
+	assert.deepEqual(result.content, [{ type: "text", text: `Error: ${error}` }]);
+	run.fire("tool_execution_end", { toolName: "todo", result, isError: false });
+	assert.equal((await run.todo({ action: "list" })).content[0].text, "[pending] #1 Check the result");
+	assert.equal(run.settle(), undefined);
+});
+
 test("off, decisions, tool failures, waits and delivered steering disarm the run", async () => {
 	const run = await active();
 	assert.equal(await run.command("off"), "Gentle Persistent: off");
@@ -141,7 +152,7 @@ test("off, decisions, tool failures, waits and delivered steering disarm the run
 		["ui_prompt_start", {}], ["message_start", { message: { role: "user" } }],
 		["agent_settled", {}], ["session_tree", {}],
 		["tool_execution_end", { toolName: "bash", isError: true }],
-		...["ask_user_question", "ask_user_choice", "subagent_run", "bash_background", "monitor"].map(toolName => ["tool_execution_end", { toolName }] as const),
+		...["ask_user_question", "ask_user_choice", "subagent_run", "subagent_continue", "bash_background", "monitor"].map(toolName => ["tool_execution_end", { toolName }] as const),
 	] as const) {
 		const guarded = await active();
 		guarded.fire(name, event);

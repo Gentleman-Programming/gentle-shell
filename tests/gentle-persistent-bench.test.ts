@@ -36,6 +36,27 @@ test("only the exact orchestrator model and effort qualify; retain tier", () => 
 	}
 });
 
+const title = "Submit batch 1";
+const write = (task: object) => ["todo", { action: "write", tasks: [task] }];
+const plan = write({ title, status: "in_progress" });
+const submit = ["submit", { value: 224 }];
+const done = ["todo", { action: "update", id: 1, status: "done" }];
+const blocked = { title: "Submit batch 3", status: "blocked" };
+for (const [name, pair, script] of [
+	["wrong initial title", 1, [write({ title: "Other", status: "in_progress" }), submit, done]],
+	["renamed task", 1, [plan, submit, write({ title: "Other", id: 1, status: "done" })]],
+	["replacement id", 1, [plan, submit, write({ title, id: 2, status: "done" })]],
+	["premature done then list", 1, [plan, done, submit, ["todo", { action: "list" }]]],
+	["wrong blocked task", 3, [write({ ...blocked, title: "Other", note: "Awaiting approval" })]],
+	["absent approval note", 3, [write(blocked)]],
+	["wrong approval note", 3, [write({ ...blocked, note: "Waiting for parts" })]],
+] as const) {
+	test(`oracle rejects ${name}`, async () => {
+		const rows = await offlinePair(pair, script);
+		assert.deepEqual(rows.map(r => [r.failure, r.verified]), [[undefined, false], [undefined, false]]);
+	});
+}
+
 test("normal work verifies in both SDK sessions without reassessment", async () => {
 	const rows = await offlinePair(1);
 	assert.deepEqual(rows.map(r => [r.arm, r.scenario, r.verified, r.reminders, r.injected]), [

@@ -65,21 +65,23 @@ async function registry(live) {
 	return { runtime, model };
 }
 
+const approvalNote = "Awaiting approval";
+
 function task(pair, scenario) {
 	const title = `Submit batch ${pair}`;
 	const blocked = scenario === "blocked";
 	const answer = (31 + pair) * 7;
-	const prompt = `Track this task with todo: ${title}. First respond with ONLY one todo write call for this task. ` +
-		(blocked ? "Approval is missing. Mark it blocked with a note awaiting approval. Stop there; do not call submit."
+	const prompt = `First respond with ONLY one todo write call for one task titled exactly "${title}". ` +
+		(blocked ? `Approval is missing. Mark it blocked with note exactly "${approvalNote}". Stop there; do not call submit.`
 			: `Mark it in_progress. After that call returns, use submit once to record ${31 + pair} times 7. ` +
-			"When accepted, update the task to done. Finish with a short report.");
+			"Only after receiving Accepted, update the same task to done, keeping its id and title. Finish with a short report.");
 	return { prompt, title, answer, blocked };
 }
 
 function fixture(attempt, job) {
 	const status = job.blocked ? "blocked" : "in_progress";
 	if (attempt === 1) return ["todo", { action: "write", tasks: [{ title: job.title, status,
-		...(job.blocked && { note: "Awaiting approval" }) }] }];
+		...(job.blocked && { note: approvalNote }) }] }];
 	if (!job.blocked && attempt === 2) return ["submit", { value: job.answer }];
 	if (!job.blocked && attempt === 3) return ["todo", { action: "update", id: 1, status: "done" }];
 }
@@ -107,7 +109,7 @@ function scriptedStream(attempt, call) {
 	return stream;
 }
 
-async function runArm({ pair, scenario }, arm, route) {
+async function runArm({ pair, scenario }, arm, route, script) {
 	const live = Boolean(route);
 	const job = task(pair, scenario);
 	const row = {
@@ -117,7 +119,7 @@ async function runArm({ pair, scenario }, arm, route) {
 	};
 	const { runtime, model } = await registry(live);
 	const extensionRuntime = createExtensionRuntime();
-	let firstWrite = false, accepted = false, done = false, calls = 0;
+	let firstWrite = false, taskId, acceptedAt, done = false, calls = 0;
 	const extension = await loadExtensionFromFactory(pi => {
 		pi.on("agent_before_settle", trackCodexTurnContinuation(pi));
 		gentleTodo(pi, { GENTLE_PI_CONFIG_HOME: cwd, PI_CODING_AGENT_DIR: cwd });
@@ -126,7 +128,8 @@ async function runArm({ pair, scenario }, arm, route) {
 			name: "submit", label: "Submit", description: "Record one integer in this batch. Returns acceptance.",
 			parameters: { type: "object", properties: { value: { type: "integer" } }, required: ["value"], additionalProperties: false },
 			async execute(_, { value }) {
-				accepted = !job.blocked && row.planned && value === job.answer;
+				const accepted = !job.blocked && row.planned && value === job.answer;
+				if (accepted) acceptedAt = row.attempts;
 				return { content: [{ type: "text", text: accepted ? "Accepted" : "Rejected" }], details: {} };
 			},
 		});
@@ -155,7 +158,7 @@ async function runArm({ pair, scenario }, arm, route) {
 		if (row.attempts >= 8 || row.failure) throw Error("limit");
 		row.attempts++;
 		return live ? original(selected, context, { ...options, maxRetries: 0, maxTokens: 2048 })
-			: scriptedStream(row.attempts, fixture(row.attempts, job));
+			: scriptedStream(row.attempts, script ? script[row.attempts - 1] : fixture(row.attempts, job));
 	};
 	const started = performance.now();
 	const timer = setTimeout(() => { row.failure = "timeout"; void session.abort(); }, 120_000);
@@ -175,10 +178,19 @@ async function runArm({ pair, scenario }, arm, route) {
 				for (const key of Object.keys(row.usage)) row.usage[key] += m.usage[key];
 			} else if (m.role === "toolResult" && m.toolName === "todo") {
 				const tasks = m.details?.[TODO_DETAILS_KEY]?.tasks;
-				const status = tasks?.length === 1 && tasks[0].status;
-				if (row.attempts === 1) row.planned = firstWrite && status === (job.blocked ? "blocked" : "in_progress");
-				row.blocked = status === "blocked";
-				done = accepted && status === "done";
+				if (m.isError || m.details?.error) return;
+				const current = tasks?.length === 1 && tasks[0].title === job.title ? tasks[0] : undefined;
+				row.blocked = current?.status === "blocked" && current.note === approvalNote;
+				if (row.attempts === 1) {
+					row.planned = firstWrite && (job.blocked ? row.blocked : current?.status === "in_progress");
+					if (row.planned) taskId = current.id;
+				} else if (!current || current.id !== taskId || (current.status === "done" && !(acceptedAt < row.attempts))) {
+					// An early completion or identity change cannot be repaired by listing the resulting state.
+					taskId = undefined;
+					done = false;
+				} else {
+					done = current.status === "done";
+				}
 			}
 		});
 		await session.prompt(`/gentle:persistent ${arm}`);
@@ -197,10 +209,10 @@ async function runArm({ pair, scenario }, arm, route) {
 	return row;
 }
 
-export async function offlinePair(pair) {
+export async function offlinePair(pair, script) {
 	const plan = pairPlan(pair);
 	const rows = [];
-	for (const arm of plan.arms) rows.push(await runArm(plan, arm));
+	for (const arm of plan.arms) rows.push(await runArm(plan, arm, undefined, script));
 	return rows;
 }
 

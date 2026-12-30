@@ -14,7 +14,7 @@ import type { InProcessReviewerRegistry } from "../../lib/inprocess-reviewer.ts"
 import { gentleAiProcessEnvironment, NativeReviewCliV216, type ExecFileAdapter, type NativeReviewCli } from "../../lib/native-review-cli.ts";
 import { REVIEW_HOST_RELAY_FAILURE, ReviewHostRelayError, reviewHostRelaySlots, runReviewHostRelaySlot } from "../../lib/review-host-relay.ts";
 import { GENTLE_PI_REVIEW_RELAY_CONTRACT, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV } from "../../lib/review-relay-contract.ts";
-import { decodeReviewConsentV3, decodeReviewStatusV3 } from "../../lib/review-integration-v2.ts";
+import { decodeReviewConsentV3, decodeReviewStartV4, decodeReviewStatusV3 } from "../../lib/review-integration-v2.ts";
 import { requireDevBinary } from "../support/native-binary-gate.ts";
 
 // gentle-pi#311 P4 / P3: lens captures run one in-process reviewer completion
@@ -192,11 +192,12 @@ function enableGlobalReview(binary: string, sessionCwd: string, cwd: string, env
 interface RegisteredReviewTools {
 	controller: RegisteredTool;
 	capture: RegisteredTool;
+	run?: RegisteredTool;
 }
 
-function reviewToolsForNative(nativeReviewCli: NativeReviewCli): RegisteredReviewTools {
+function reviewToolsForNative(nativeReviewCli: NativeReviewCli, processEnv?: NodeJS.ProcessEnv): RegisteredReviewTools {
 	const tools = new Map<string, RegisteredTool>();
-	createGentleAiExtension({ nativeReviewCli } as unknown as Parameters<typeof createGentleAiExtension>[0])({
+	createGentleAiExtension({ nativeReviewCli, processEnv } as unknown as Parameters<typeof createGentleAiExtension>[0])({
 		on() {},
 		registerTool(definition: RegisteredTool & { name: string }) { tools.set(definition.name, definition); },
 		registerCommand() {},
@@ -205,7 +206,7 @@ function reviewToolsForNative(nativeReviewCli: NativeReviewCli): RegisteredRevie
 	const capture = tools.get("gentle_review_capture");
 	assert.ok(controller, "gentle_review controller must be registered");
 	assert.ok(capture, "gentle_review_capture must be registered");
-	return { controller: controller!, capture: capture! };
+	return { controller: controller!, capture: capture!, run: tools.get("gentle_review_run") };
 }
 
 function controllerForNative(nativeReviewCli: NativeReviewCli): RegisteredTool {
@@ -578,7 +579,8 @@ test("dev-binary: Pi returns a terminal single-lens escalation from the real com
 	git(cwd, "commit", "-qm", "candidate");
 	enableGlobalReview(binary, cwd, cwd, environment);
 	const calls: NativeProcessCall[] = [];
-	const { controller, capture } = reviewToolsForNative(devNativeCli(binary, environment, calls));
+	// Model a parent session even when the test runner itself is a child session.
+	const { controller, capture, run } = reviewToolsForNative(devNativeCli(binary, environment, calls), { GENTLE_AI_TELEMETRY: "0" });
 	const context = sessionContext(cwd), selector = { baseRef, committedOnly: true };
 	await controller.execute("escalation-inspect", { operation: "inspect", workspaceRoot: cwd }, undefined, undefined, context);
 	const started = record((await controller.execute("escalation-start", { operation: "start", workspaceRoot: cwd, input: JSON.stringify({ mode: "ordinary", ...selector }) }, undefined, undefined, context)).details, "escalation start");
@@ -607,7 +609,14 @@ test("dev-binary: Pi returns a terminal single-lens escalation from the real com
 	assert.equal(result.status, "closed", JSON.stringify(result));
 	assert.equal(result.state, "escalated");
 	const closure = record(result.closure, "escalation closure");
-	assert.deepEqual(closure.escalation, { cause: "unknown_causality", finding_ids: ["R3-001"] });
+	const escalation = record(closure.escalation, "captured escalation");
+	assert.equal(escalation.cause, "unknown_causality");
+	assert.deepEqual(escalation.finding_ids, ["R3-001"]);
+	const emitted = candidateStatus(binary, cwd, cwd, environment, lineage, ["--base-ref", baseRef, "--committed-only"]);
+	assert.deepEqual(escalation, emitted.raw.escalation, "preserve all native evidence, including optional findings");
+	if (emitted.escalation?.findings !== undefined) {
+		assert.deepEqual(emitted.escalation.findings.map(({ id, claim }) => ({ id, claim })), [{ id: "R3-001", claim: "synthetic severe finding with unknown causal origin" }]);
+	}
 	assert.equal(closure.acknowledgement, undefined);
 	assert.equal(result.next_action, undefined);
 	assert.equal(reviewer.calls.length, 1);
@@ -618,6 +627,46 @@ test("dev-binary: Pi returns a terminal single-lens escalation from the real com
 	assert.equal(record(nativeStatus.authority, "terminal authority").revision, closure.store_revision);
 	assert.equal(record(nativeStatus.next_transition, "terminal transition").reason_code, "native_stop_required");
 	assert.deepEqual(nativeStatus.escalation, closure.escalation);
+
+	// Only a real edit at the reported location can make the predecessor offer START.
+	writeFileSync(join(cwd, "app.ts"), "export const value = 3;\n");
+	git(cwd, "commit", "-qam", "fix reported value at app.ts:1");
+	const offer = candidateStatus(binary, cwd, cwd, environment, lineage, ["--base-ref", baseRef, "--committed-only"]);
+	assert.notEqual(offer.targetIdentity, nativeStatus.target_identity);
+	assert.equal(offer.nextTransition?.kind, "execute", JSON.stringify(offer.nextTransition));
+	const execute = offer.nextTransition?.execute;
+	assert.ok(execute && execute.operation === "review.start");
+	const successor = stringValue(execute.binding.lineageId, "offered successor");
+	assert.notEqual(successor, lineage);
+	assert.equal(execute.binding.targetIdentity, offer.targetIdentity);
+	const clean = fauxReviewerFor(subjectHash => JSON.stringify({
+		subject_hash: subjectHash, inspection: { status: "completed", paths: ["app.ts"] },
+		findings: [], evidence: ["app.ts:1 contains the corrected value"],
+	}));
+	__testing.setReviewHostRelayRunnerForTesting(async request => {
+		clean.enqueue();
+		return await runReviewHostRelaySlot({ ...request, gentleAiExecutable: binary, environment, reviewerRegistry: clean.registry, selection: clean.selection, routingKey: clean.routingKey });
+	});
+	assert.ok(run, "the parent coordinator must be registered");
+	const resumedAt = calls.length;
+	const resumed = record((await run.execute("escalation-resume", { workspaceRoot: cwd, lineageId: lineage, ...selector }, undefined, undefined, context)).details, "successor run");
+	const journey = calls.slice(resumedAt).filter(call => call.arguments[0] === "review");
+	const starts = journey.filter(call => call.arguments[1] === "start");
+	assert.deepEqual(starts.map(call => call.arguments), [["review", "start", ...execute.arguments.map(arg => arg.token)]], JSON.stringify(resumed).slice(0, 1000));
+	const created = decodeReviewStartV4(JSON.parse(stringValue(starts[0]!.stdout, "successor START response")));
+	assert.equal(created.lineageId, successor);
+	assert.equal(created.nextTransition?.execute?.operation, "review.status");
+	const bound = journey.slice(journey.indexOf(starts[0]!) + 1).find(call => call.arguments[1] === "status");
+	assert.ok(bound);
+	assert.equal(bound.arguments[bound.arguments.indexOf("--lineage") + 1], successor);
+	const reviewing = decodeReviewStatusV3(JSON.parse(stringValue(bound.stdout, "successor STATUS response")));
+	assert.equal(reviewing.authority?.lineageId, successor);
+	assert.equal(reviewing.targetIdentity, offer.targetIdentity);
+	assert.equal(reviewing.authority?.state, "reviewing");
+	assert.ok(journey.every(call => ["mode", "status", "start", "acknowledge-approved"].includes(call.arguments[1]!)), JSON.stringify(journey.map(call => call.arguments[1])));
+	assert.equal(resumed.lineage_id, successor);
+	assert.equal(resumed.outcome, "closed", JSON.stringify(resumed).slice(0, 1000));
+	assert.equal(clean.calls.length, 1);
 });
 
 // gentle-pi#998: real admitted validator rejection must survive Pi's closure decoder.

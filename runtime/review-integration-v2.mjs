@@ -77,7 +77,7 @@ export const REVIEW_START_STATE = {
 
 const START_ACTIONS = ["created", "resumed", "closed", "blocked-scope-action"]         ;
 const RISK_LEVELS = ["low", "medium", "high"]         ;
-const REVIEW_LENSES = ["review-risk", "review-resilience", "review-readability", "review-reliability"]         ;
+export const REVIEW_LENSES = ["review-risk", "review-resilience", "review-readability", "review-reliability"]         ;
 const RISK_REASON_CODES = ["agent_escalation", "configuration_change", "dangerous_sink", "empty_content", "executable_change", "executable_mode", "hot_path", "large_change", "non_executable_only", "process_boundary", "process_scan_limit", "service_token", "shell_source"]         ;
 const RISK_SIGNALS = ["auth", "update", "security", "payments", "permissions", "shell_process", "dangerous_sink", "agent_escalation"]         ;
 // "collect" and "execute" are the v2 envelope's projection of a live
@@ -584,12 +584,22 @@ const ESCALATION_REFUTER_OUTCOMES = ["corroborated", "refuted", "inconclusive"] 
 
 
 
+
 function decodeReviewEscalationV1(value         , label        )                     {
-	const source = exactRecord(value, label, ["cause", "finding_ids"], ["refuter_outcomes"]);
+	const source = exactRecord(value, label, ["cause", "finding_ids"], ["findings", "refuter_outcomes"]);
 	const escalation                     = {
 		cause: enumeration(source.cause, ESCALATION_CAUSES, `${label}.cause`),
 		findingIds: stringArray(source.finding_ids, `${label}.finding_ids`),
 	};
+	if (Object.hasOwn(source, "findings")) {
+		escalation.findings = array(source.findings, `${label}.findings`, decodeReviewLastEventReviewerFindingV1, { minimum: 1 });
+		let next = 0;
+		for (const finding of escalation.findings) {
+			const index = escalation.findingIds.indexOf(finding.id, next);
+			if (index < 0) throw new TypeError(`${label}.findings must follow finding_ids in order`);
+			next = index + 1;
+		}
+	}
 	if (Object.hasOwn(source, "refuter_outcomes")) escalation.refuterOutcomes = array(source.refuter_outcomes, `${label}.refuter_outcomes`, (entry, itemLabel) => {
 		const row = exactRecord(entry, itemLabel, ["finding_id", "outcome", "proof"]);
 		return {

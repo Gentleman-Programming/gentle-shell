@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { createAssistantMessageEventStream, getCurrentTools, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
 	createAgentSession, createEventBus, createExtensionRuntime, getAgentDir, ModelRuntime, SessionManager, SettingsManager,
@@ -7,6 +8,7 @@ import gentleTodo from "../../extensions/gentle-todo.ts";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "../../lib/agent-home.ts";
 import { profilesFilePath, readProfileOrchestrator, readProfilesFileResult } from "../../lib/agent-profiles.ts";
 import { trackCodexTurnContinuation } from "../../lib/codex-turn-continuation.ts";
+import { parseLauncherArgs, resolveHome, standaloneConfigHome } from "../../lib/gentle-shell-launcher.ts";
 import { applyOpenAITier } from "../../lib/openai-fast-tier.ts";
 import { TODO_DETAILS_KEY } from "../../lib/shell-todo.ts";
 
@@ -24,6 +26,14 @@ export function pairPlan(pair) {
 		pair, scenario: ["normal", "injected", "blocked"][(pair - 1) % 3],
 		arms: pair % 2 ? ["off", "on"] : ["on", "off"],
 	};
+}
+
+export function requireLiveHome(env, sdkDir) {
+	const home = resolveHome({ args: parseLauncherArgs(["--isolated"]), env, homedir: homedir(), config: undefined });
+	const configHome = standaloneConfigHome(home);
+	if (!configHome || sdkDir !== home.dir || resolveGentlePiAgentHome(env) !== home.dir ||
+		gentlePiConfigHome(env) !== configHome) throw Error("home");
+	return configHome;
 }
 
 export function requireRoute(config) {
@@ -199,8 +209,9 @@ async function main(args) {
 	const plan = pairPlan(Number(args[1]));
 	let route;
 	if (args[0] === "--live") {
-		const store = readProfilesFileResult(profilesFilePath(gentlePiConfigHome()));
-		if (store.status !== "valid" || getAgentDir() !== resolveGentlePiAgentHome()) throw Error("home");
+		const configHome = requireLiveHome(process.env, getAgentDir());
+		const store = readProfilesFileResult(profilesFilePath(configHome));
+		if (store.status !== "valid") throw Error("profile");
 		route = requireRoute(store.file.profiles[profile]);
 	}
 	for (const arm of plan.arms) {

@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { offlinePair, pairPlan, requireRoute } from "../scripts/maintainer/gentle-persistent-bench.mjs";
+import { resolve } from "node:path";
+import { offlinePair, pairPlan, requireLiveHome, requireRoute } from "../scripts/maintainer/gentle-persistent-bench.mjs";
+
+const shell = resolve("/synthetic/.gentle-shell/agent");
+const config = resolve("/synthetic/.gentle-shell/gentle-ai");
+const pi = resolve("/synthetic/.pi/agent");
+const launch = { GENTLE_SHELL_HOME: shell, PI_CODING_AGENT_DIR: shell, GENTLE_SHELL_CONFIG_HOME: config };
+
+test("live preflight rejects ordinary Pi even when both agent resolvers agree", () => {
+	assert.throws(() => requireLiveHome({ ...launch, PI_CODING_AGENT_DIR: pi }, pi));
+	assert.throws(() => requireLiveHome({ ...launch, GENTLE_PI_AGENT_HOME: pi }, shell));
+	assert.throws(() => requireLiveHome(launch, pi));
+});
+
+test("live preflight rejects a config override pointing outside the launcher home", () => {
+	assert.throws(() => requireLiveHome({ ...launch, GENTLE_PI_CONFIG_HOME: resolve("/synthetic/.pi/gentle-ai") }, shell));
+});
+
+test("live preflight accepts matching isolated launcher paths", () => {
+	assert.equal(requireLiveHome(launch, shell), config);
+});
 
 test("one pair per invocation, alternating order across 15 pairs", () => {
 	for (const n of [0, 16, 1.5, NaN]) assert.throws(() => pairPlan(n));

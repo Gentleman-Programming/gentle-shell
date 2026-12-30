@@ -1124,6 +1124,10 @@ A project can still override the global default with:
 
 `/gentle:persona` writes the global config and updates an existing project override when one is present, so the current project does not stay stale. Run `/reload` or start a new Pi session after switching persona.
 
+## Gentle Persistent
+
+`/gentle:persistent on` enables one [bounded reassessment](work-continuity.md#gentle-persistent) per eligible user prompt in this session. `/gentle:persistent status` reports the setting. `/gentle:persistent off` cancels eligibility and restores the default. Requires Gentle Todo in the primary session. An extra model request can incur usage.
+
 ## Model and effort assignment
 
 ```text

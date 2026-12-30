@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import test, { after } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import gentleTodo from "../extensions/gentle-todo.ts";
+import { isolatedConfigEnv, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
+
+after(removeIsolatedConfigHomes);
+
+const assistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Progress report" }] };
+const prior = { type: "custom", customType: "other", data: 1 };
+const pending = { action: "add", title: "Check the result" };
+
+function install(env: NodeJS.ProcessEnv = {}) {
+	const hooks = new Map<string, Function>();
+	const commands = new Map<string, Function>();
+	const tools = new Map<string, Function>();
+	gentleTodo({
+		on: (name: string, handler: Function) => hooks.set(name, handler),
+		registerCommand: (name: string, command: { handler: Function }) => commands.set(name, command.handler),
+		registerTool: (tool: { name: string; execute: Function }) => tools.set(tool.name, tool.execute),
+		registerShortcut() {},
+	} as unknown as ExtensionAPI, isolatedConfigEnv(env));
+	const abort = new AbortController();
+	let sessionId = "one";
+	const notices: string[] = [];
+	const ctx = {
+		sessionManager: { getSessionId: () => sessionId, getBranch: () => [] },
+		ui: { notify: (message: string) => notices.push(message) },
+		signal: abort.signal, hasPendingMessages: () => false,
+	};
+	const fire = (name: string, event = {}) => hooks.get(name)?.(event, ctx);
+	const command = async (args: string) => {
+		await commands.get("gentle:persistent")?.(args, ctx);
+		return notices.at(-1);
+	};
+	const start = (messageType = "user") => {
+		fire("before_agent_start", { messageType, systemPromptOptions: { appendSystemPrompt: "" } });
+		fire("message_start", { message: { role: messageType } });
+	};
+	const todo = (params = pending as object) => tools.get("todo")!("id", params, undefined, undefined, ctx);
+	const settle = (options = {}, message = assistant as object) => fire("agent_before_settle", {
+		outcome: "completed", entries: [prior], continue: false,
+		context: { contextMessages: [message], pendingMessages: [], canContinue: false }, ...options,
+	});
+	return { command, commands, fire, start, todo, settle, abort, switchTo(id: string) { sessionId = id; } };
+}
+
+async function active() {
+	const run = install();
+	assert.equal(await run.command("on"), "Gentle Persistent: on");
+	run.start();
+	await run.todo();
+	return run;
+}
+
+test("off by default; session-local controls never enable children or disabled todo", async () => {
+	const run = install();
+	run.start();
+	assert.match((await run.todo()).content[0].text, /Check the result/);
+	assert.equal(run.settle(), undefined);
+	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	await run.command("on");
+	assert.equal(await run.command("bad"), "Usage: /gentle:persistent on|off|status");
+	assert.equal(await run.command("status"), "Gentle Persistent: on");
+	run.switchTo("two");
+	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	run.switchTo("one");
+	run.fire("session_shutdown");
+	assert.equal(await run.command("status"), "Gentle Persistent: off");
+	for (const env of [{ GENTLE_PI_AGENTS_CHILD: "1" }, { GENTLE_PI_TODO: "off" }]) {
+		assert.equal(install(env).commands.size, 0);
+	}
+});
+
+test("one visible reassessment preserves earlier entries and does not reset on more writes", async () => {
+	const run = await active();
+	run.fire("agent_end");
+	const result = run.settle();
+	assert.equal(result.continue, true);
+	assert.equal(result.entries.length, 2);
+	assert.equal(result.entries[0], prior);
+	const reminder = result.entries[1];
+	assert.equal(reminder.type, "custom_message");
+	assert.equal(reminder.customType, "gentle-persistent");
+	assert.equal(reminder.display, true);
+	assert.match(reminder.content, /Reassess/);
+	assert.match(reminder.content, /no new authority/);
+	await run.todo();
+	assert.equal(run.settle(), undefined);
+	run.start();
+	await run.todo({ action: "update", id: 1, status: "in_progress" });
+	assert.equal(run.settle().continue, true);
+});
+
+test("no stale, read-only, unchanged, custom, blocked or closed work", async () => {
+	const run = await active();
+	run.start();
+	await run.todo({ action: "list" });
+	await run.todo({ action: "update", id: 1, note: "same task" });
+	assert.equal(run.settle(), undefined);
+	run.start("custom");
+	await run.todo();
+	assert.equal(run.settle(), undefined);
+	run.start();
+	await run.todo();
+	await run.todo({ action: "add", title: "Wait", status: "blocked", note: "needs consent" });
+	assert.equal(run.settle(), undefined);
+	for (const status of ["blocked", "done", "dropped"]) {
+		run.start();
+		await run.todo({ action: "write", tasks: [{ title: "Test", status, note: "external dependency" }] });
+		assert.equal(run.settle(), undefined);
+	}
+});
+
+test("expire at ten minutes even with fresh progress", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: 100 });
+	const run = await active();
+	t.mock.timers.tick(600_000);
+	await run.todo();
+	assert.equal(run.settle(), undefined);
+});
+
+test("yield to continuation, queued input, abort, error, length and Codex recovery", async () => {
+	for (const options of [{ continue: true }, { outcome: "aborted" }, { outcome: "error" },
+		{ context: { contextMessages: [assistant], pendingMessages: [{ role: "user" }] } }]) {
+		assert.equal((await active()).settle(options), undefined);
+	}
+	for (const fields of [{ stopReason: "length" }, { api: "openai-codex-responses", endTurn: false }]) {
+		assert.equal((await active()).settle({}, { ...assistant, ...fields }), undefined);
+	}
+	const run = await active();
+	run.abort.abort();
+	assert.equal(run.settle(), undefined);
+});
+
+test("off, decisions, tool failures, waits and delivered steering disarm the run", async () => {
+	const run = await active();
+	assert.equal(await run.command("off"), "Gentle Persistent: off");
+	assert.equal(run.settle(), undefined);
+	for (const [name, event] of [
+		["ui_prompt_start", {}], ["message_start", { message: { role: "user" } }],
+		["agent_settled", {}], ["session_tree", {}],
+		["tool_execution_end", { toolName: "bash", isError: true }],
+		...["ask_user_question", "ask_user_choice", "subagent_run", "bash_background", "monitor"].map(toolName => ["tool_execution_end", { toolName }] as const),
+	] as const) {
+		const guarded = await active();
+		guarded.fire(name, event);
+		await guarded.todo();
+		assert.equal(guarded.settle(), undefined, JSON.stringify(event));
+	}
+});

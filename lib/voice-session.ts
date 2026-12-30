@@ -1,3 +1,4 @@
+import type { TranscriptionProvider } from "./voice-settings.ts";
 import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
@@ -7,7 +8,7 @@ import { readVoiceComponentStatus, resolveVoiceHome, voiceComponentPath } from "
 
 // One dictation session (S1-S3): record from the chosen or default
 // microphone until stop,
-// then transcribe locally with the installed Parakeet model. Capture, the
+// then transcribe with Parakeet or the configured endpoint. Capture, the
 // blocking model load and the decode all run in scripts/voice-worker.cjs, a
 // separate Node process, so nothing native is ever loaded into Gentle AI.
 // Importing this module or constructing a session does no IO; only start()
@@ -121,6 +122,7 @@ export interface VoiceSessionOptions {
 	target: VoiceTarget;
 	// Defaults to resolveVoiceHome(env).
 	voiceHome?: string;
+	provider?: TranscriptionProvider;
 	env?: NodeJS.ProcessEnv;
 	maxRecordingMs?: number;
 	stopOnSilence?: boolean;
@@ -254,7 +256,7 @@ export class VoiceSession {
 	}
 
 	canResume(target: VoiceTarget): boolean {
-		return target === this.options.target && this.currentState === "finished" && !!this.child && !this.outcome;
+		return !this.options.provider && target === this.options.target && this.currentState === "finished" && !!this.child && !this.outcome;
 	}
 
 	// Resolves once the microphone is recording.
@@ -358,7 +360,7 @@ export class VoiceSession {
 	}
 
 	private async prepare(): Promise<{ root: string; request: Record<string, unknown> }> {
-		const { target } = this.options;
+		const { target, provider } = this.options;
 		if (!VOICE_TARGETS.includes(target)) throw fail("unsupported");
 		if (Number((this.options.nodeVersion ?? process.versions.node).split(".")[0]) < 22) throw fail("node-version");
 		const model = this.options.manifests?.model ?? PARAKEET_MODEL_MANIFEST;
@@ -367,7 +369,7 @@ export class VoiceSession {
 		const voiceHome = this.options.voiceHome ?? resolveVoiceHome(this.options.env);
 		const statuses = await Promise.all([
 			readVoiceComponentStatus({ voiceHome, kind: "runtime", manifest: runtime }),
-			readVoiceComponentStatus({ voiceHome, kind: "model", manifest: model }),
+			...(provider ? [] : [readVoiceComponentStatus({ voiceHome, kind: "model", manifest: model })]),
 		]);
 		if (statuses.some((status) => status.state !== "installed")) throw fail("not-installed");
 		const pick = (prefix: string) => {
@@ -376,24 +378,30 @@ export class VoiceSession {
 			return { name: file.name, size: file.size, sha256: file.sha256 };
 		};
 		const root = voiceComponentPath(voiceHome, "runtime", runtime);
-		const vocabulary = this.options.vocabulary?.() ?? [];
+		const vocabulary = provider ? [] : this.options.vocabulary?.() ?? [];
 		const microphone = this.options.microphone?.();
 		const request = {
 			schema: VOICE_WORKER_SCHEMA,
 			target,
-			partials: this.options.onPartial !== undefined,
+			...(!provider ? { partials: this.options.onPartial !== undefined } : {}),
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
 			...(vocabulary.length > 0 ? { vocabulary } : {}),
 			...(microphone ? { microphone } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
-			model: {
-				root: voiceComponentPath(voiceHome, "model", model),
-				files: { encoder: pick("encoder."), decoder: pick("decoder."), joiner: pick("joiner."), tokens: pick("tokens.") },
-			},
 		};
-		return { root, request };
+		if (provider) {
+			const { apiKeyEnv, ...config } = provider;
+			const apiKey = apiKeyEnv ? (this.options.env ?? process.env)[apiKeyEnv] : undefined;
+			if (apiKeyEnv && !/^[!-~]{1,4096}$/.test(apiKey ?? "")) throw fail("invalid-request");
+			return { root, request: { ...request, provider: { ...config, apiKey } } };
+		}
+		const localModel = {
+			root: voiceComponentPath(voiceHome, "model", model),
+			files: { encoder: pick("encoder."), decoder: pick("decoder."), joiner: pick("joiner."), tokens: pick("tokens.") },
+		};
+		return { root, request: { ...request, model: localModel } };
 	}
 
 	private launch(root: string, type: "start" | "start-desktop"): void {
@@ -473,7 +481,7 @@ export class VoiceSession {
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");
 				this.outcome = message.text.trim() ? { transcript: { text: message.text.trim(), truncated: message.truncated } } : { error: fail("no-speech") };
-				if (type === "start-desktop" && "transcript" in this.outcome) {
+				if (type === "start-desktop" && !this.options.provider && "transcript" in this.outcome) {
 					this.clearTimers();
 					this.setState("finished");
 					this.finished.resolve();

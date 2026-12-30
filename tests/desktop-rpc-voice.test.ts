@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -118,6 +118,7 @@ function makeFixture(options: {
 	testMicrophone?: DesktopVoiceBridgeOptions["testMicrophone"];
 } = {}): Fixture {
 	let installed = options.installed ?? false;
+	let runtimeInstalled = false;
 	let statusReads = 0;
 	const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
 	const sessions: FakeSession[] = [];
@@ -144,7 +145,7 @@ function makeFixture(options: {
 			return {
 				voiceHome: "/voice",
 				model: { kind: "model", state: installed ? "installed" : "missing", path: "/voice/model" },
-				runtime: { kind: "runtime", state: installed ? "installed" : "missing", path: "/voice/runtime" },
+				runtime: { kind: "runtime", state: installed || runtimeInstalled ? "installed" : "missing", path: "/voice/runtime" },
 			};
 		},
 		installRuntime: async (installOptions) => {
@@ -152,6 +153,7 @@ function makeFixture(options: {
 			if (failInstall.value) throw new Error("download failed");
 			installOptions.onProgress?.({ component: "runtime", phase: "download", item: "pkg", receivedBytes: 5, totalBytes: 10, overallReceivedBytes: 5, overallTotalBytes: 20 });
 			await installGate.promise;
+			runtimeInstalled = true;
 			return installedResult("runtime");
 		},
 		installModel: async (installOptions) => {
@@ -848,4 +850,35 @@ test("dictation with a chosen microphone that is gone says so", async () => {
 	okData(await call(fixture, "voice_start"));
 	await settle();
 	assert.equal((await statusOf(fixture)).error, "microphone_missing");
+});
+
+test("external dictation installs just the runtime, declares its destination and requires its configured key", async (t) => {
+	const env: NodeJS.ProcessEnv = configHome(t);
+	const provider = { type: "openai-compatible", endpoint: "https://speech.example/v1/audio/transcriptions", model: "sensevoice", apiKeyEnv: "VOICE_KEY" };
+	writeFileSync(join(env.GENTLE_PI_CONFIG_HOME!, "voice-settings.json"), JSON.stringify({ schema: "gentle-pi.voice-settings/v1", provider }));
+	const fixture = makeFixture({ env });
+	assert.equal(errorCode(await call(fixture, "voice_start")), "voice_unavailable");
+	assert.equal(errorCode(await call(fixture, "voice_install")), "voice_unavailable");
+	assert.deepEqual(fixture.installCalls, []);
+	env.VOICE_KEY = "private-test-value";
+	okData(await call(fixture, "voice_install"));
+	fixture.installGate.resolve();
+	await settle();
+	assert.deepEqual(fixture.installCalls, ["runtime"]);
+	const status = await statusOf(fixture);
+	assert.deepEqual(status.provider, { type: "openai-compatible", origin: "https://speech.example", local: false, partials: false });
+	assert.equal(JSON.stringify(status).includes("private-test-value"), false);
+	assert.equal(status.installed, true);
+	assert.equal(errorCode(await call(fixture, "voice_install")), "already_installed");
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	assert.equal(fixture.sessions.length, 1);
+	// Changing providers during a recording must not relabel its final transcript.
+	writeFileSync(join(env.GENTLE_PI_CONFIG_HOME!, "voice-settings.json"), JSON.stringify({ schema: "gentle-pi.voice-settings/v1" }));
+	okData(await call(fixture, "voice_stop"));
+	await settle();
+	const result = updates(fixture).find((update) => update.transcript);
+	assert.deepEqual(result?.provider, status.provider);
+	assert.equal((await statusOf(fixture)).installed, false);
+	assert.equal(JSON.stringify(fixture.emitted).includes("private-test-value"), false);
 });

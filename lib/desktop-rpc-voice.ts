@@ -15,7 +15,7 @@ import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInst
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
 import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
 import { listVoiceMicrophones, testVoiceMicrophone, type VoiceMicrophone, type VoiceMicrophoneTest } from "./voice-microphone.ts";
-import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoiceVocabulary, updateVoiceSettings, usableMicrophone, usableVocabulary, VOICE_VOCABULARY_LIMIT, type VoiceMicrophoneChoice, type VoiceSettingsOptions } from "./voice-settings.ts";
+import { providerInfo, readVoiceProvider, type TranscriptionProvider, readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoiceVocabulary, updateVoiceSettings, usableMicrophone, usableVocabulary, VOICE_VOCABULARY_LIMIT, type VoiceMicrophoneChoice, type VoiceSettingsOptions } from "./voice-settings.ts";
 import type { VoiceTarget } from "./voice-artifacts.ts";
 
 export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel", "voice_settings", "voice_set_settings", "voice_test_start", "voice_test_stop"] as const;
@@ -31,6 +31,7 @@ export interface DesktopVoiceDownload {
 
 /** The `voice_status` answer and the `voice_update` event's status fields. */
 export interface DesktopVoiceStatus {
+	provider?: ReturnType<typeof providerInfo>;
 	installed: boolean;
 	installing: boolean;
 	download: DesktopVoiceDownload | null;
@@ -157,6 +158,7 @@ export class DesktopVoiceBridge {
 	private takeSequence = 0;
 	private session: VoiceSession | undefined;
 	private warm: VoiceSession | undefined;
+	private sessionProvider: TranscriptionProvider | undefined;
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
 	private pendingPartial: string | undefined;
@@ -227,23 +229,28 @@ export class DesktopVoiceBridge {
 		return diagnoseVoicePlatform((this.options.probe ?? readVoicePlatformProbe)()).target;
 	}
 
-	private async status(): Promise<DesktopVoiceStatus> {
+	private provider() {
+		return this.session || this.pendingTranscript ? this.sessionProvider : readVoiceProvider({ env: this.options.env });
+	}
+
+	private async status(provider = this.provider()): Promise<DesktopVoiceStatus> {
 		const target = this.target();
 		// A dictation only starts on a verified install, so its events, several a
 		// second, do not read it again.
 		let installed = this.session !== undefined;
-		if (target && !installed) {
+		if (provider !== null && target && !installed) {
 			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
-			installed = read.model.state === "installed" && read.runtime?.state === "installed";
+			installed = (provider !== undefined || read.model.state === "installed") && read.runtime?.state === "installed";
 		}
 		const state = this.session?.state;
 		return {
 			installed,
+			...(provider && { provider: providerInfo(provider) }),
 			installing: this.installTask !== undefined,
 			download: this.installProgress,
 			recording: state === "recording",
 			transcribing: state === "transcribing",
-			error: this.lastError,
+			error: provider === null ? "voice_unavailable" : this.lastError,
 		};
 	}
 
@@ -280,7 +287,9 @@ export class DesktopVoiceBridge {
 		// Installation can publish the model before staging cleanup finishes.
 		// A newer take owns the error field, even after it has stopped.
 		const take = this.takeSequence;
-		if ((await this.status()).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
+		const provider = this.provider();
+		if (provider === null) return { ok: false, error: VOICE_UNAVAILABLE };
+		if ((await this.status(provider)).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
 		if (this.installTask) return { ok: false, error: VOICE_ERRORS.already_installing };
 		const onProgress = (progress: VoiceInstallProgress) => {
 			this.installProgress = { done_bytes: progress.overallReceivedBytes, total_bytes: progress.overallTotalBytes };
@@ -293,7 +302,7 @@ export class DesktopVoiceBridge {
 		const common = { voiceHome: this.options.voiceHome, env: this.options.env, onProgress };
 		const task = (async () => {
 			await (this.options.installRuntime ?? installVoiceRuntime)({ ...common, target });
-			await (this.options.installModel ?? installVoiceModel)(common);
+			if (!provider) await (this.options.installModel ?? installVoiceModel)(common);
 		})();
 		this.installTask = task;
 		if (take === this.takeSequence) this.lastError = null;
@@ -325,11 +334,13 @@ export class DesktopVoiceBridge {
 		const generation = this.generation;
 		const take = this.takeSequence;
 		if (this.pendingTranscript) await this.emitChain;
-		const { installed } = await this.status();
+		const provider = this.provider();
+		if (provider === null) return { ok: false, error: VOICE_UNAVAILABLE };
+		const { installed } = await this.status(provider);
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
 		// Another start may have claimed the microphone during the install check.
 		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
-		if (this.warm && (!installed || !this.warm.canResume(target))) {
+		if (this.warm && (provider || !installed || !this.warm.canResume(target))) {
 			void this.warm.cancel().catch(() => {});
 			this.warm = undefined;
 		}
@@ -339,6 +350,7 @@ export class DesktopVoiceBridge {
 		let reachedRecording = false;
 		const session: VoiceSession = this.warm ?? (this.options.createSession ?? createVoiceSession)({
 			target,
+			...(provider && { provider }),
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
@@ -368,6 +380,7 @@ export class DesktopVoiceBridge {
 				if (state === "finished" && reachedRecording && !this.stopping) this.collect(session);
 			},
 		});
+		this.sessionProvider = provider;
 		this.session = session;
 		this.warm = undefined;
 		this.takeSequence += 1;
@@ -417,7 +430,7 @@ export class DesktopVoiceBridge {
 				this.stopping = false;
 				this.lastError = null;
 				this.pendingPartial = undefined;
-				this.warm = session;
+				if (!this.sessionProvider) this.warm = session;
 				this.pendingTranscript = { text: transcript.text, truncated: transcript.truncated };
 				this.queueStatus();
 			},
@@ -457,8 +470,9 @@ export class DesktopVoiceBridge {
 		const { env, voiceHome } = this.options;
 		const target = this.target();
 		const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome, env, target });
+		const provider = this.provider();
 		return {
-			installed: target !== undefined && read.model.state === "installed" && read.runtime?.state === "installed",
+			installed: target !== undefined && provider !== null && (provider !== undefined || read.model.state === "installed") && read.runtime?.state === "installed",
 			microphone: readVoiceMicrophone({ env }) ?? null,
 			microphones: this.microphones,
 			vocabulary: readVoiceVocabulary({ env }),

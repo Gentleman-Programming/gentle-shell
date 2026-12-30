@@ -100,6 +100,7 @@ export class VoiceProgressView extends VoiceView {
 }
 
 interface VoiceDictationViewOptions extends VoiceViewOptions {
+	origin?: string;
 	maxRecordingMs?: number;
 	onStop(): void;
 }
@@ -130,10 +131,12 @@ export class VoiceDictationView extends VoiceView {
 	private stopping = false;
 	private readonly onStop: () => void;
 	private readonly recordingText: string;
+	private readonly origin?: string;
 
 	constructor(options: VoiceDictationViewOptions) {
 		super(options);
 		this.onStop = options.onStop;
+		this.origin = options.origin;
 		const minutes = (options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs) / 60_000;
 		this.recordingText = `● Recording · stops by itself after ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
 	}
@@ -153,7 +156,12 @@ export class VoiceDictationView extends VoiceView {
 	}
 
 	protected body(): string[] {
-		const stateText = this.state === "recording" ? this.stopping ? "Stopping…" : this.recordingText : STATE_TEXT[this.state];
+		let stateText = this.state === "recording" ? this.stopping ? "Stopping…" : this.recordingText : STATE_TEXT[this.state];
+		if (this.origin) {
+			if (this.state === "starting" || this.state === "idle") stateText = "Preparing the microphone…";
+			if (this.state === "transcribing") stateText = "Transcribing…";
+			stateText = `${this.origin} · ${stateText}`;
+		}
 		const status = this.cancelling ? "Cancelling…" : stateText;
 		const color = this.state === "recording" && !this.cancelling ? "error" : "muted";
 		const hint = this.cancelling ? "" : this.state === "recording" && !this.stopping ? "enter stop and insert · esc cancel" : "esc cancel";

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { createServer, type RequestListener } from "node:http";
+import { EventEmitter, once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -1319,5 +1320,138 @@ test("refuses a microphone request with an unusable id or unknown fields", async
 		worker.send(microphoneRequest(worker.paths, "test-microphone", overrides));
 		await worker.done;
 		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "invalid-request" }]);
+	}
+});
+
+async function listenForVoice(t: test.TestContext, handler: RequestListener) {
+	const server = createServer(handler);
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	assert.ok(address && typeof address !== "string");
+	return { type: "openai-compatible", endpoint: `http://127.0.0.1:${address.port}/v1/audio/transcriptions`, model: "sensevoice" };
+}
+
+function providerRequest(paths: Install, provider: unknown, overrides: Record<string, unknown> = {}) {
+	const { model, ...request } = startRequest(paths);
+	return { ...request, provider, ...overrides };
+}
+
+test("an endpoint gets one final mono WAV, without a local model or partials", async (t) => {
+	const received: Array<{ url?: string; method?: string; auth?: string; form: FormData }> = [];
+	const provider = await listenForVoice(t, async (req, res) => {
+		const body: Buffer[] = [];
+		for await (const chunk of req) body.push(chunk);
+		const form = await new Response(Buffer.concat(body), { headers: { "content-type": req.headers["content-type"]! } }).formData();
+		received.push({ url: req.url, method: req.method, auth: req.headers.authorization, form });
+		res.end(JSON.stringify({ text: "  你好  " }));
+	});
+	const worker = harness(t);
+	rmSync(worker.paths.modelRoot, { recursive: true });
+	worker.send(providerRequest(worker.paths, { ...provider, apiKey: "test-only", language: "zh" }, { type: "start-desktop" }));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	const stream = worker.streams[0]!;
+	stream.options.onData(interleaved(48000 * 11, 2, (_frame, channel) => channel ? 0 : 16384));
+	assert.equal(received.length, 0);
+	worker.send({ schema: SCHEMA, type: "stop" });
+	await worker.done;
+	assert.deepEqual(worker.types(), ["recording", "transcribing", "result"]);
+	assert.ok(worker.levels.length > 0, "the desktop meter still works without partials");
+	assert.equal(worker.messages.at(-1)!.text, "你好");
+	assert.equal(worker.loaded.length, 1);
+	assert.equal(stream.closes, 1);
+	assert.equal(received.length, 1);
+	const { url, method, auth, form } = received[0]!;
+	assert.equal(url, "/v1/audio/transcriptions");
+	assert.equal(method, "POST");
+	assert.equal(auth, "Bearer test-only");
+	const fields: string[] = [];
+	form.forEach((_value, field) => fields.push(field));
+	assert.deepEqual(fields.sort(), ["file", "language", "model", "response_format"]);
+	assert.equal(form.get("model"), "sensevoice");
+	assert.equal(form.get("language"), "zh");
+	assert.equal(form.get("response_format"), "json");
+	const audio = form.get("file") as File;
+	assert.equal(audio.type, "audio/wav");
+	const wav = Buffer.from(await audio.arrayBuffer());
+	assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+	assert.equal(wav.toString("ascii", 8, 16), "WAVEfmt ");
+	assert.equal(wav.readUInt16LE(20), 1);
+	assert.equal(wav.readUInt16LE(22), 1);
+	assert.equal(wav.readUInt32LE(24), 16000);
+	assert.equal(wav.readUInt16LE(34), 16);
+	assert.equal(wav.readUInt32LE(40), 16000 * 11 * 2);
+	assert.equal(wav.length, 44 + 16000 * 11 * 2);
+	assert.equal(wav.readInt16LE(44), 8192);
+	assert.ok(!worker.raw.join("").includes("test-only"));
+});
+
+test("invalid or ambiguous providers are rejected before opening the microphone", async (t) => {
+	const base = { type: "openai-compatible", endpoint: "https://example.com/v1/audio/transcriptions", model: "test" };
+	for (const extra of [
+		{ endpoint: "http://example.com" }, { endpoint: "http://localhost.example.com" }, { endpoint: "https://user@example.com" },
+		{ endpoint: "https://example.com/path?key=test" }, { endpoint: "https://example.com/#fragment" },
+		{ type: "command" }, { apiKey: "bad\nkey" }, { language: "bad value" }, { model: "" }, { other: true },
+	]) {
+		const worker = harness(t);
+		worker.send(providerRequest(worker.paths, { ...base, ...extra }));
+		await worker.done;
+		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "invalid-request" }]);
+		assert.deepEqual(worker.loaded, []);
+	}
+	for (const extra of [{ partials: true }, { model: {} }, { vocabulary: ["secret"] }]) {
+		const worker = harness(t);
+		worker.send(providerRequest(worker.paths, base, extra));
+		await worker.done;
+		assert.equal(worker.messages[0]!.code, "invalid-request");
+		assert.deepEqual(worker.loaded, []);
+	}
+});
+
+test("provider failures are not retried, followed or echoed; blank text remains no speech", async (t) => {
+	for (const response of [307, 401, "{}", "invalid", JSON.stringify({ text: "x".repeat(16385) }), " ".repeat(65537) + '{"text":"ok"}', '{"text":" "}']) {
+		let calls = 0;
+		const provider = await listenForVoice(t, (req, res) => {
+			calls++;
+			req.resume();
+			if (typeof response === "number") res.writeHead(response, { Location: "/other" }).end("private error");
+			else res.end(response);
+		});
+		const worker = harness(t);
+		worker.send(providerRequest(worker.paths, provider));
+		await worker.waitFor(() => worker.types().includes("recording"));
+		worker.streams[0]!.options.onData(new Int16Array(19200));
+		worker.send({ schema: SCHEMA, type: "stop" });
+		await worker.done;
+		assert.equal(calls, 1);
+		assert.deepEqual(worker.messages.at(-1), response === '{"text":" "}'
+			? { schema: SCHEMA, type: "result", text: "", truncated: false }
+			: { schema: SCHEMA, type: "error", code: "decode" });
+	}
+});
+
+test("cancel before stop sends nothing; cancel while uploading aborts the pending response", async (t) => {
+	for (const stop of [false, true]) {
+		let requests = 0;
+		let closed = false;
+		const provider = await listenForVoice(t, (req, res) => {
+			requests++;
+			req.resume();
+			res.on("close", () => { closed = true; });
+		});
+		const worker = harness(t);
+		worker.send(providerRequest(worker.paths, provider));
+		await worker.waitFor(() => worker.types().includes("recording"));
+		worker.streams[0]!.options.onData(new Int16Array(19200));
+		if (stop) {
+			worker.send({ schema: SCHEMA, type: "stop" });
+			await worker.waitFor(() => requests > 0);
+		}
+		worker.send({ schema: SCHEMA, type: "cancel" });
+		await worker.done;
+		if (stop) await worker.waitFor(() => closed);
+		assert.equal(requests, stop ? 1 : 0);
+		assert.deepEqual(worker.types(), stop ? ["recording", "transcribing"] : ["recording"]);
 	}
 });

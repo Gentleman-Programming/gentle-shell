@@ -6,7 +6,7 @@ import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallEr
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
 import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
-import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoicePushToTalk, readVoiceVocabulary, writeVoicePushToTalk } from "./voice-settings.ts";
+import { providerInfo, readVoiceProvider, type TranscriptionProvider, readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoicePushToTalk, readVoiceVocabulary, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
 
 // /gentle:voice (S1-S3): the only entry point to optional local dictation. It
@@ -49,7 +49,7 @@ export interface VoiceCommandDeps {
 	readStatus?: (target: VoiceTarget) => Promise<VoiceStatusSnapshot>;
 	installRuntime?: (options: VoiceInstallRequest & { target: VoiceTarget }) => Promise<VoiceInstallResult>;
 	installModel?: (options: VoiceInstallRequest) => Promise<VoiceInstallResult>;
-	createSession?: (options: { target: VoiceTarget; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
+	createSession?: (options: { target: VoiceTarget; provider?: TranscriptionProvider; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
 	settings?: { read(): boolean; write(enabled: boolean): void; readMaxRecordingMinutes?(): number | undefined };
 	pushToTalk?: PushToTalkOptions;
 }
@@ -138,7 +138,7 @@ function deliver(ctx: ExtensionContext, result: Outcome, platform: string, start
 // One dictation session driven to an Outcome. stop() and cancel() settle only
 // after the worker has exited; a transcript that lands while cancelling is
 // dropped. A release before recording starts waits for recording.
-function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, maxRecordingMs: number, onState: (state: VoiceSessionState) => void) {
+function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, maxRecordingMs: number, onState: (state: VoiceSessionState) => void, provider?: TranscriptionProvider) {
 	let settled = false;
 	let stopping = false;
 	let cancelled = false;
@@ -172,7 +172,7 @@ function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession
 			/* the observer is advisory */
 		}
 	};
-	const session = createSession({ target, maxRecordingMs, onStateChange });
+	const session = createSession({ target, maxRecordingMs, onStateChange, ...(provider && { provider }) });
 	return {
 		session,
 		outcome,
@@ -202,12 +202,15 @@ function limitationLines(diagnosis: VoicePlatformDiagnosis, platform: string): s
 
 const describe = (status: VoiceComponentStatus | undefined) => (!status ? "unknown" : status.state === "invalid" && status.reason ? `invalid (${status.reason})` : status.state);
 
-function statusReport(target: VoiceTarget, diagnosis: VoicePlatformDiagnosis, status: VoiceStatusSnapshot, platform: string): string {
+const providerWarning = "Voice dictation is unavailable. Check the provider in voice-settings.json and its configured environment variable.";
+const destination = (provider: TranscriptionProvider) => `Audio goes to ${providerInfo(provider).origin} after recording (${provider.model}).`;
+
+function statusReport(target: VoiceTarget, diagnosis: VoicePlatformDiagnosis, status: VoiceStatusSnapshot, platform: string, provider?: TranscriptionProvider): string {
 	return [
 		"Voice dictation status",
 		`Target: ${target} (${diagnosis.support})`,
 		`Voice home: ${status.voiceHome}`,
-		`Model: ${describe(status.model)}`,
+		provider ? destination(provider) : `Model: ${describe(status.model)}`,
 		`Runtime: ${describe(status.runtime)}`,
 		"Limitations:",
 		...limitationLines(diagnosis, platform),
@@ -319,7 +322,12 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const status = await readStatus(target);
 		if (!live()) return;
 		const runtimeMissing = status.runtime?.state !== "installed";
-		const modelMissing = status.model.state !== "installed";
+		const provider = readVoiceProvider({ env });
+		if (provider === null) {
+			say(providerWarning, "error");
+			return;
+		}
+		const modelMissing = !provider && status.model.state !== "installed";
 		const pending = (runtimeMissing ? runtimeBytes(target) : 0) + (modelMissing ? modelBytes() : 0);
 		const download = `Download voice dictation (about ${megabytes(pending)})`;
 		const ready = !runtimeMissing && !modelMissing;
@@ -328,18 +336,19 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		// Enable is offered only once voice is installed; Disable whenever it is on.
 		const pushToTalk = readToggle();
 		const toggle = pushToTalk ? [DISABLE_PUSH_TO_TALK] : ready ? [ENABLE_PUSH_TO_TALK] : [];
-		const choice = await ctx.ui.select(ready ? "Voice dictation · ready" : "Voice dictation · not installed", ready ? [START, ...toggle, STATUS] : [download, ...toggle, STATUS]);
+		const title = ready ? "Voice dictation · ready" : "Voice dictation · not installed";
+		const choice = await ctx.ui.select(provider ? `${title} · ${destination(provider)}` : title, ready ? [START, ...toggle, STATUS] : [download, ...toggle, STATUS]);
 		if (!live() || !choice) return;
-		if (choice === STATUS) say(statusReport(target, diagnosis, status, platform.platform), "info");
+		if (choice === STATUS) say(statusReport(target, diagnosis, status, platform.platform, provider), "info");
 		else if (choice === DISABLE_PUSH_TO_TALK || choice === ENABLE_PUSH_TO_TALK) setPushToTalk(ctx, choice === ENABLE_PUSH_TO_TALK, say);
-		else if (choice === download) await install(ctx, run, { target, diagnosis, status, platform: platform.platform, runtimeMissing, modelMissing }, say);
-		else if (choice === START) await dictate(ctx, run, target, platform.platform, say);
+		else if (choice === download) await install(ctx, run, { target, diagnosis, status, platform: platform.platform, runtimeMissing, modelMissing, provider }, say);
+		else if (choice === START) await dictate(ctx, run, target, platform.platform, say, provider);
 	};
 
 	const install = async (
 		ctx: ExtensionCommandContext,
 		run: Run,
-		plan: { target: VoiceTarget; diagnosis: VoicePlatformDiagnosis; status: VoiceStatusSnapshot; platform: string; runtimeMissing: boolean; modelMissing: boolean },
+		plan: { target: VoiceTarget; diagnosis: VoicePlatformDiagnosis; status: VoiceStatusSnapshot; platform: string; runtimeMissing: boolean; modelMissing: boolean; provider?: TranscriptionProvider },
 		say: (message: string, type: "info" | "warning" | "error") => void,
 	): Promise<void> => {
 		const items = [
@@ -349,6 +358,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const message = [
 			`Downloads into ${plan.status.voiceHome}:`,
 			...items,
+			...(plan.provider ? [destination(plan.provider)] : []),
 			"Every file is checked against its pinned size and digest. Nothing downloaded is loaded or run during the download.",
 			"Licenses and attribution:",
 			...noticeLines(),
@@ -382,7 +392,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			installed = { target: plan.target, platform: plan.platform };
 			let enabled = false;
 			try {
-				if (run.generation === generation) {
+				if (run.generation === generation && !plan.provider) {
 					settings.write(true);
 					enabled = true;
 					arm(ctx);
@@ -394,14 +404,14 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		}
 	};
 
-	const dictate = async (ctx: ExtensionCommandContext, run: Run, target: VoiceTarget, platform: string, say: Say): Promise<void> => {
+	const dictate = async (ctx: ExtensionCommandContext, run: Run, target: VoiceTarget, platform: string, say: Say, provider?: TranscriptionProvider): Promise<void> => {
 		const maxRecordingMs = resolveRecordingLimit();
 		let overlay: Overlay<VoiceDictationView> | undefined;
-		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => overlay?.view()?.setState(state));
+		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => overlay?.view()?.setState(state), provider);
 		const { session } = dictation;
 		run.abort = dictation.cancel;
 		overlay = openOverlay(ctx, (theme, requestRender) => {
-			const view = new VoiceDictationView({ theme, requestRender, maxRecordingMs, onStop: dictation.stop, onCancel: dictation.cancel });
+			const view = new VoiceDictationView({ theme, requestRender, maxRecordingMs, origin: provider && providerInfo(provider).origin, onStop: dictation.stop, onCancel: dictation.cancel });
 			// The factory may run after the session has already moved on.
 			if (session.state !== "idle") view.setState(session.state);
 			return view;
@@ -489,7 +499,8 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			const diagnosis = diagnoseVoicePlatform(platform);
 			if (diagnosis.support !== "unsupported" && diagnosis.target) {
 				const status = await readStatus(diagnosis.target);
-				if (status.runtime?.state === "installed" && status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform };
+				const provider = readVoiceProvider({ env });
+				if (status.runtime?.state === "installed" && provider !== null && (provider || status.model.state === "installed")) found = { target: diagnosis.target, platform: platform.platform };
 			}
 		} catch {
 			/* an unreadable install counts as not installed */
@@ -521,23 +532,28 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	};
 
 	// A hold records into the draft with a footer status instead of an overlay,
-	// so the editor keeps the focus. Esc cancels; nothing is ever sent.
+	// so the editor keeps the focus. Esc cancels the take.
 	const holdDictation = async (current: Armed, run: Run, target: VoiceTarget, platform: string): Promise<void> => {
 		const { ctx } = current;
 		const live = () => run.generation === generation;
 		const say: Say = (message, type) => {
 			if (live()) ctx.ui.notify(message, type);
 		};
+		const provider = readVoiceProvider({ env });
+		if (provider === null) {
+			say(providerWarning, "error");
+			return;
+		}
 		const status = (text: string | undefined) => {
 			if (!live()) return;
 			try {
-				ctx.ui.setStatus(STATUS_KEY, text);
+				ctx.ui.setStatus(STATUS_KEY, text && provider ? `${providerInfo(provider).origin} · ${text}` : text);
 			} catch {
 				/* the status is display only */
 			}
 		};
 		const maxRecordingMs = resolveRecordingLimit();
-		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => status(pushToTalkStatus(state)));
+		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => status(pushToTalkStatus(state)), provider);
 		run.abort = dictation.cancel;
 		current.hold = { release: dictation.stop, cancel: dictation.cancel };
 		status(pushToTalkStatus("starting"));
@@ -569,7 +585,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	};
 
 	pi.registerCommand(VOICE_COMMAND_NAME, {
-		description: "Local voice dictation with Parakeet: download it once, then record and insert the transcript into the draft (never sent).",
+		description: "Voice dictation with local Parakeet or a configured endpoint. Insert the transcript into the draft.",
 		handler: async (_args, ctx) => command(ctx),
 	});
 	pi.on("session_start", (_event, ctx) => {

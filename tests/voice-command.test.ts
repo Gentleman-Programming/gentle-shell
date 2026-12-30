@@ -852,3 +852,19 @@ test("a hold right after a word keeps one space before the pasted transcript", a
 	session.result.resolve({ text: "there", truncated: false });
 	await until(() => ui.editor() === "draft: hi there");
 });
+
+test("the dictation menu discloses the endpoint and only offers the runtime download", async () => {
+	const home = mkdtempSync(join(tmpdir(), "voice-provider-"));
+	try {
+		const h = harness({ env: { GENTLE_PI_CONFIG_HOME: home } });
+		const provider = { type: "openai-compatible", endpoint: "http://127.0.0.1:8000/v1/audio/transcriptions", model: "sensevoice" };
+		writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider }));
+		const ui = fakeContext({ select: pick(/download/i), confirm: () => false });
+		await run(register(h), ui);
+		assert.match(ui.selects[0]!.title, /127\.0\.0\.1:8000/);
+		assert.match(ui.confirms[0]!.message, /127\.0\.0\.1:8000/);
+		assert.doesNotMatch(ui.confirms[0]!.message, /- Parakeet TDT .* model from/);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -810,4 +811,39 @@ test("a microphone test that fails rejects with its code", async (t) => {
 	await run.until(() => run.workers[0]?.received.length === 1);
 	run.workers[0]!.say({ type: "error", code: "microphone-missing" });
 	await rejected;
+});
+
+test("the real capture worker sends a single WAV to the chosen server without a Parakeet install", { skip: !hostTarget }, async (t) => {
+	const fixture = await installFixture(t, hostTarget!);
+	rmSync(voiceComponentPath(fixture.voiceHome, "model", fixture.manifests.model), { recursive: true });
+	const requests: Buffer[] = [];
+	const authorization: Array<string | undefined> = [];
+	const server = createServer(async (req, res) => {
+		const bytes: Buffer[] = [];
+		for await (const chunk of req) bytes.push(chunk);
+		authorization.push(req.headers.authorization);
+		requests.push(Buffer.concat(bytes));
+		res.end(JSON.stringify({ text: "语音识别" }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const addr = server.address();
+	assert.ok(addr && typeof addr === "object");
+	const session = createVoiceSession({
+		...fixture,
+		provider: { type: "openai-compatible", endpoint: "http://127.0.0.1:" + addr.port + "/v1/audio/transcriptions", model: "sensevoice", apiKeyEnv: "VOICE_KEY" },
+		env: { ...process.env, VOICE_KEY: "test-only" },
+		onPartial: () => assert.fail("no partial uploads"),
+		vocabulary: () => ["private"],
+	});
+	t.after(() => session.cancel());
+	await session.startDesktop(30_000);
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.equal(requests.length, 0);
+	assert.deepEqual(await session.stop(), { text: "语音识别", truncated: false });
+	assert.equal(session.canResume(hostTarget!), false);
+	assert.equal(requests.length, 1);
+	assert.ok(requests[0]!.includes("RIFF") && requests[0]!.includes("sensevoice"));
+	assert.ok(!requests[0]!.includes("private") && !requests[0]!.includes("test-only"));
+	assert.deepEqual(authorization, ["Bearer test-only"]);
 });

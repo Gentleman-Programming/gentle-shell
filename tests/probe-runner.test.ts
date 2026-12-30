@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,9 +15,9 @@ const q = (path: string) => `"${path.replaceAll("\\", "/")}"`;
 
 type Run = { code: number | null; stdout: string; stderr: string; elapsedMs: number; receipt?: Record<string, unknown> };
 
-function start(args: string[], command: string, env: NodeJS.ProcessEnv = process.env) {
+function start(args: string[], command: string, env: NodeJS.ProcessEnv = process.env, nodeArgs: string[] = []) {
 	const began = Date.now();
-	const child = spawn(process.execPath, [runner, ...args, "--", command], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	const child = spawn(process.execPath, [...nodeArgs, runner, ...args, "--", command], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 	let stdout = "", stderr = "";
 	child.stdout.on("data", chunk => { stdout += chunk; });
 	child.stderr.on("data", chunk => { stderr += chunk; });
@@ -185,6 +185,9 @@ test("S23: with --scratch the probe starts with only the runner-built clean envi
 		// Git Bash adds its own variables and PATH entries, so Windows checks the required ones by name.
 		for (const name of ["TMP", "TEMP"]) assert.equal(samePath(env[name]), samePath(join(scratch, "tmp")), name);
 		assert.equal(samePath(env.USERPROFILE), samePath(join(scratch, "home")));
+		assert.equal(env.APPDATA && samePath(env.APPDATA), samePath(join(scratch, "home", "AppData", "Roaming")));
+		assert.equal(env.LOCALAPPDATA && samePath(env.LOCALAPPDATA), samePath(join(scratch, "home", "AppData", "Local")));
+		assert.ok(existsSync(env.APPDATA) && existsSync(env.LOCALAPPDATA), "APPDATA and LOCALAPPDATA exist");
 		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) assert.equal(env[name], process.env[name], name);
 		assert.ok(env.PATH, "PATH");
 		return;
@@ -192,6 +195,49 @@ test("S23: with --scratch the probe starts with only the runner-built clean envi
 	assert.equal(env.PATH, process.env.PATH);
 	const allowed = ["FOO", "HOME", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER", "PATH", "TMPDIR", "WITH_EQ"];
 	assert.deepEqual(Object.keys(env).filter(name => !SHELL_ADDED.has(name)).sort(), allowed);
+});
+
+test("S23: on win32 --scratch creates APPDATA and LOCALAPPDATA under the scratch home unless --env overrides them", async t => {
+	const scratch = scratchDir(t), home = scratchDir(t);
+	const { command } = probe(t, printEnv);
+	const parent: NodeJS.ProcessEnv = {
+		...parentWithSecret,
+		HOME: home,
+		USERPROFILE: home,
+		APPDATA: join(home, "host-roaming"),
+		LOCALAPPDATA: join(home, "host-local"),
+	};
+	for (const name of TOOLCHAIN_LOCATIONS) delete parent[name];
+	let nodeArgs: string[] = [];
+	if (!win32) {
+		const programFiles = scratchDir(t);
+		mkdirSync(join(programFiles, "Git", "bin"), { recursive: true });
+		symlinkSync("/bin/sh", join(programFiles, "Git", "bin", "bash.exe"));
+		parent.ProgramFiles = programFiles;
+		parent.SystemRoot = join(programFiles, "Windows");
+		nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent('Object.defineProperty(process,"platform",{value:"win32"});')}`];
+	}
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch], command, parent, nodeArgs).done;
+	assert.equal(run.code, 0, run.stderr);
+	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
+	const roaming = join(scratch, "home", "AppData", "Roaming"), local = join(scratch, "home", "AppData", "Local");
+	assert.equal(env.USERPROFILE && samePath(env.USERPROFILE), samePath(join(scratch, "home")));
+	assert.equal(env.APPDATA && samePath(env.APPDATA), samePath(roaming));
+	assert.equal(env.LOCALAPPDATA && samePath(env.LOCALAPPDATA), samePath(local));
+	assert.ok(existsSync(env.APPDATA) && existsSync(env.LOCALAPPDATA), "APPDATA and LOCALAPPDATA directories exist");
+	assert.equal(env.SECRET_X, undefined);
+
+	const customRoaming = join(scratch, "custom-roaming"), customLocal = join(scratch, "custom-local");
+	const overridden = await start(
+		["--window", "5", "--budget", "20", "--scratch", scratch, "--env", `APPDATA=${customRoaming}`, "--env", `LOCALAPPDATA=${customLocal}`],
+		command,
+		parent,
+		nodeArgs,
+	).done;
+	assert.equal(overridden.code, 0, overridden.stderr);
+	const overriddenEnv = JSON.parse(overridden.stdout.split("\n")[0]) as Record<string, string>;
+	assert.equal(overriddenEnv.APPDATA && samePath(overriddenEnv.APPDATA), samePath(customRoaming));
+	assert.equal(overriddenEnv.LOCALAPPDATA && samePath(overriddenEnv.LOCALAPPDATA), samePath(customLocal));
 });
 
 test("S24: toolchain locations under the real home reach the probe; unset ones without a directory stay out", async t => {

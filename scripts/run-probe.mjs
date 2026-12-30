@@ -10,7 +10,8 @@
 // Exit: the command's exit code when it finished, 124 when stopped. The last stdout line is a JSON receipt.
 //
 // Clean environment (S23): with --scratch (an existing absolute directory) every attempt starts with only PATH,
-// HOME=<scratch>/home and TMPDIR=<scratch>/tmp (both created; on Windows also TMP/TEMP and USERPROFILE),
+// HOME=<scratch>/home and TMPDIR=<scratch>/tmp (both created; on Windows also TMP/TEMP, USERPROFILE,
+// APPDATA=<home>/AppData/Roaming and LOCALAPPDATA=<home>/AppData/Local, also created),
 // NODE_COMPILE_CACHE=<scratch>/node-compile-cache, NO_UPDATE_NOTIFIER=1, on Windows the parent's system roots
 // (WINDOWS_ROOTS), the toolchain locations (TOOLCHAIN_LOCATIONS, S24), and each --env pair; the receipt says
 // cleanEnv true. Without --scratch the probe inherits this runner's environment.
@@ -81,7 +82,9 @@ function cleanEnv(scratch, pairs) {
 	for (const dir of [home, tmp]) mkdirSync(dir, { recursive: true });
 	const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmp, NODE_COMPILE_CACHE: join(scratch, "node-compile-cache"), NO_UPDATE_NOTIFIER: "1" };
 	if (win32) {
-		Object.assign(env, { TMP: tmp, TEMP: tmp, USERPROFILE: home });
+		const appData = join(home, "AppData", "Roaming"), localAppData = join(home, "AppData", "Local");
+		for (const dir of [appData, localAppData]) mkdirSync(dir, { recursive: true });
+		Object.assign(env, { TMP: tmp, TEMP: tmp, USERPROFILE: home, APPDATA: appData, LOCALAPPDATA: localAppData });
 		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) env[name] = process.env[name];
 	}
 	// The runner's own home; without one, only locations the runner has set are forwarded.

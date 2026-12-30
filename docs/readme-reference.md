@@ -1124,6 +1124,10 @@ A project can still override the global default with:
 
 `/gentle:persona` writes the global config and updates an existing project override when one is present, so the current project does not stay stale. Run `/reload` or start a new Pi session after switching persona.
 
+## Gentle Momentum
+
+Gentle Momentum is **on by default** in primary sessions with Gentle Todo. Each eligible user prompt can trigger one [bounded reassessment](work-continuity.md#gentle-momentum). The extra model request can incur usage. `/gentle:momentum off` cancels any pending check and disables further checks until you run `/gentle:momentum on` or start, resume or reload a session. `/gentle:momentum status` reports the setting.
+
 ## Model and effort assignment
 
 ```text

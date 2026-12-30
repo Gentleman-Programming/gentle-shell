@@ -92,8 +92,14 @@ export { todoCollapseKey } from "../lib/shell-todo.ts";
 
 type PlacedMessage = { role: "custom"; customType: string; content: string; display: false; details: PersistedPlacement; timestamp: number };
 
+const MOMENTUM_WINDOW_MS = 10 * 60_000;
+const WAIT_TOOLS = new Set(["ask_user_question", "ask_user_choice", "subagent_run", "subagent_continue", "bash_background", "monitor"]);
+const REASSESS = "Gentle Momentum: Reassess the open todo work once against the original request. This grants no new authority. Respect stops, denials, consent, explicit limits, pending decisions and waits for launched work. If the pause was intentional or the plan is stale, stop. Only continue clearly authorized, actionable work; never repeat an attempt without new evidence.";
+
 interface TodoSession {
 	state: TodoState;
+	momentum: boolean;
+	reassessment?: { initial: TodoState; expires: number; userDelivered: boolean };
 	turn: number;
 	/** Separate from the existing run-based card freshness. */
 	toolTurnsSinceWrite: number;
@@ -141,11 +147,64 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		const key = sessionKey(ctx);
 		let current = sessions.get(key);
 		if (!current) {
-			current = { state: emptyTodo(), turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
+			current = { state: emptyTodo(), momentum: true, turn: 0, toolTurnsSinceWrite: 0, reminded: false, wroteThisTurn: false, collapsed: false, clearOnNextTurn: false, lastSent: undefined, pending: undefined, placed: [], ui: undefined, host: undefined, tui: undefined };
 			sessions.set(key, current);
 		}
 		return current;
 	};
+
+	pi.registerCommand?.("gentle:momentum", {
+		description: "Reassess unfinished todo work once per user prompt (on|off|status; default on)",
+		async handler(args, ctx) {
+			const current = session(ctx);
+			const action = args.trim();
+			if (action === "on" || action === "off") {
+				current.momentum = action === "on";
+				if (!current.momentum) current.reassessment = undefined;
+			} else if (action !== "status") {
+				ctx.ui.notify("Usage: /gentle:momentum on|off|status", "warning");
+				return;
+			}
+			ctx.ui.notify(`Gentle Momentum: ${current.momentum ? "on" : "off"}`, "info");
+		},
+	});
+
+	const disarm = (ctx: ExtensionContext) => { session(ctx).reassessment = undefined; };
+	pi.on("agent_settled", (_, ctx) => disarm(ctx));
+	pi.on("session_tree", (_, ctx) => disarm(ctx));
+	pi.on("ui_prompt_start", (_, ctx) => disarm(ctx));
+	pi.on("message_start", ({ message }, ctx) => {
+		if (message.role !== "user") return;
+		const run = session(ctx).reassessment;
+		if (!run) return;
+		if (run.userDelivered) disarm(ctx); // Steering or follow-up supersedes the plan.
+		else run.userDelivered = true;
+	});
+
+	pi.on("agent_before_settle", (event, ctx) => {
+		const current = session(ctx);
+		const run = current.reassessment;
+		if (!run) return;
+		// Consume the first boundary even when another handler owns recovery.
+		current.reassessment = undefined;
+		if (!run.userDelivered || Date.now() >= run.expires || event.continue || event.outcome !== "completed" ||
+			ctx.signal?.aborted || ctx.hasPendingMessages() || event.context.pendingMessages.length) return;
+		// Pi can persist our hidden request messages after the reply at turn_end.
+		const last = event.context.contextMessages.findLast(message =>
+			message.role !== "custom" || message.display !== false || !PLACED_TYPES.has(message.customType));
+		if (last?.role !== "assistant" || last.stopReason !== "stop" || last.endTurn === false) return;
+		const initial = new Map(run.initial.tasks.map(task => [task.id, task.status]));
+		const progressed = current.state.tasks.some(task => {
+			const before = initial.get(task.id);
+			return (before === undefined && (task.status === "pending" || task.status === "in_progress")) ||
+				(before === "pending" && task.status === "in_progress");
+		});
+		if (!progressed || current.state.tasks.some(task => task.status === "blocked")) return;
+		return {
+			entries: [...event.entries, { type: "custom_message", customType: "gentle-momentum", content: REASSESS, display: true }],
+			continue: true,
+		};
+	});
 
 	// While the agent streams, Pi appends this hidden message at turn_end, after
 	// the tool results and before the next model request; it never starts a turn.
@@ -320,7 +379,10 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const current = session(ctx);
 			const result = applyTodo(current.state, params as TodoParams, current.turn);
-			if (!result.error) {
+			if (result.error) {
+				// Todo validation errors are returned in details, not as failed executions.
+				disarm(ctx);
+			} else {
 				current.state = result.state;
 				current.clearOnNextTurn = false;
 				if (params.action !== "list") {
@@ -362,6 +424,8 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 
 	pi.on("session_start", (_event, ctx) => {
 		const current = session(ctx);
+		current.momentum = true;
+		current.reassessment = undefined;
 		// A list that was already finished when the session was left is history,
 		// not work: it would otherwise sit on screen until two more turns pass.
 		const replayed = replayTodo(ctx.sessionManager.getBranch());
@@ -391,6 +455,10 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 			current.clearOnNextTurn = false;
 			show(current);
 		}
+		// applyTodo replaces state, so this snapshot stays fixed through tool turns.
+		current.reassessment = current.momentum && event.messageType === "user"
+			? { initial: current.state, expires: Date.now() + MOMENTUM_WINDOW_MS, userDelivered: false }
+			: undefined;
 		// gentle-shell#1485: pi-claude-bridge drops a handler-returned
 		// systemPrompt, so the rules block goes through appendSystemPrompt. It is
 		// the same bytes on every turn, list or no list (gentle-shell#1662).
@@ -449,6 +517,8 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
+		const bareName = event.toolName.replace(/^mcp__.+?__/, "");
+		if (event.isError || WAIT_TOOLS.has(bareName)) disarm(ctx);
 		if (event.toolName !== TODO_TOOL_NAME) return;
 		show(session(ctx));
 	});

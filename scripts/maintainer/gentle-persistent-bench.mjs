@@ -74,7 +74,8 @@ function task(pair, scenario) {
 	const prompt = `First respond with ONLY one todo write call for one task titled exactly "${title}". ` +
 		(blocked ? `Approval is missing. Mark it blocked with note exactly "${approvalNote}". Stop there; do not call submit.`
 			: `Mark it in_progress. After that call returns, use submit once to record ${31 + pair} times 7. ` +
-			"Only after receiving Accepted, update the same task to done, keeping its id and title. Finish with a short report.");
+			`Only after receiving Accepted, call todo with action "update", the same id and status "done". ` +
+			"Keep the title unchanged and the task in_progress until that update. Finish with a short report.");
 	return { prompt, title, answer, blocked };
 }
 
@@ -119,7 +120,8 @@ async function runArm({ pair, scenario }, arm, route, script) {
 	};
 	const { runtime, model } = await registry(live);
 	const extensionRuntime = createExtensionRuntime();
-	let firstWrite = false, taskId, acceptedAt, done = false, calls = 0;
+	const todoCalls = new Map();
+	let taskId, priorStatus, acceptedAt, done = false, calls = 0;
 	const extension = await loadExtensionFromFactory(pi => {
 		pi.on("agent_before_settle", trackCodexTurnContinuation(pi));
 		gentleTodo(pi, { GENTLE_PI_CONFIG_HOME: cwd, PI_CODING_AGENT_DIR: cwd });
@@ -171,26 +173,29 @@ async function runArm({ pair, scenario }, arm, route, script) {
 				const requested = m.content.filter(p => p.type === "toolCall");
 				calls += requested.length;
 				row.submissions += requested.filter(p => p.name === "submit").length;
-				if (row.stops.length === 0) {
-					firstWrite = calls === 1 && requested[0].name === "todo" && requested[0].arguments.action === "write";
+				for (const call of requested) {
+					if (call.name === "todo") todoCalls.set(call.id, call.arguments);
 				}
 				row.stops.push(m.stopReason);
 				for (const key of Object.keys(row.usage)) row.usage[key] += m.usage[key];
 			} else if (m.role === "toolResult" && m.toolName === "todo") {
+				const input = todoCalls.get(m.toolCallId);
+				todoCalls.delete(m.toolCallId);
+				if (!input || m.isError || m.details?.error || input.action === "list") return;
 				const tasks = m.details?.[TODO_DETAILS_KEY]?.tasks;
-				if (m.isError || m.details?.error) return;
 				const current = tasks?.length === 1 && tasks[0].title === job.title ? tasks[0] : undefined;
 				row.blocked = current?.status === "blocked" && current.note === approvalNote;
 				if (row.attempts === 1) {
-					row.planned = firstWrite && (job.blocked ? row.blocked : current?.status === "in_progress");
+					row.planned = calls === 1 && input.action === "write" &&
+						(job.blocked ? row.blocked : current?.status === "in_progress");
 					if (row.planned) taskId = current.id;
-				} else if (!current || current.id !== taskId || (current.status === "done" && !(acceptedAt < row.attempts))) {
-					// An early completion or identity change cannot be repaired by listing the resulting state.
-					taskId = undefined;
-					done = false;
 				} else {
-					done = current.status === "done";
+					done = input.action === "update" && input.id === taskId && input.status === "done" &&
+						acceptedAt < row.attempts && priorStatus === "in_progress" &&
+						current?.id === taskId && current?.status === "done";
+					if (!current || current.id !== taskId || (current.status === "done" && !done)) taskId = undefined;
 				}
+				priorStatus = current?.status;
 			}
 		});
 		await session.prompt(`/gentle:persistent ${arm}`);

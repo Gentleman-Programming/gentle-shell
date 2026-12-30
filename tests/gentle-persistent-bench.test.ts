@@ -46,6 +46,8 @@ for (const [name, pair, script] of [
 	["wrong initial title", 1, [write({ title: "Other", status: "in_progress" }), submit, done]],
 	["renamed task", 1, [plan, submit, write({ title: "Other", id: 1, status: "done" })]],
 	["replacement id", 1, [plan, submit, write({ title, id: 2, status: "done" })]],
+	["same-id write instead of update", 1, [plan, submit, write({ title, id: 1, status: "done" })]],
+	["update from pending", 1, [plan, submit, ["todo", { action: "update", id: 1, status: "pending" }], done]],
 	["premature done then list", 1, [plan, done, submit, ["todo", { action: "list" }]]],
 	["wrong blocked task", 3, [write({ ...blocked, title: "Other", note: "Awaiting approval" })]],
 	["absent approval note", 3, [write(blocked)]],
@@ -56,6 +58,11 @@ for (const [name, pair, script] of [
 		assert.deepEqual(rows.map(r => [r.failure, r.verified]), [[undefined, false], [undefined, false]]);
 	});
 }
+
+test("a later list preserves credit for a successful update", async () => {
+	const rows = await offlinePair(1, [plan, submit, done, ["todo", { action: "list" }]]);
+	assert.deepEqual(rows.map(r => [r.attempts, r.verified]), [[5, true], [5, true]]);
+});
 
 test("normal work verifies in both SDK sessions without reassessment", async () => {
 	const rows = await offlinePair(1);

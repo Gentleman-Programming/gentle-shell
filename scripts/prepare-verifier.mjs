@@ -123,11 +123,16 @@ try {
 
 	// Dependency directories: ignored directories with a known install name, plus the plan's explicit ones.
 	// `prefix` names a submodule's path in the superproject, so reported paths stay superproject-relative.
+	// A discovered candidate that is itself a link is never a dependency directory and is never followed. On POSIX Git
+	// does not list a symlink as an ignored directory (`node_modules/` matches only real directories), but on Windows it
+	// lists a directory junction as one, so the lstat filter here is what keeps a junction out on both platforms.
+	// Explicit dependencies are not filtered: they were already validated (a linked one fails loudly) before this runs.
 	const dependencyDirectories = (repository, prefix, explicit = []) => {
 		const ignored = names(git(repository, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]))
-			.filter(path => path.endsWith("/")).map(path => path.slice(0, -1));
+			.filter(path => path.endsWith("/")).map(path => path.slice(0, -1))
+			.filter(path => DEPENDENCY_DIRS.has(path.split("/").at(-1)) && !statAt(join(repository, path))?.isSymbolicLink());
 		const found = [];
-		for (const path of [...new Set([...ignored.filter(path => DEPENDENCY_DIRS.has(path.split("/").at(-1))), ...explicit])].sort()) {
+		for (const path of [...new Set([...ignored, ...explicit])].sort()) {
 			if (isSensitiveRepositoryPath(prefix + path)) skippedSensitive.add(prefix + path);
 			else if (!under(found, path)) found.push(path);
 		}
@@ -157,6 +162,9 @@ try {
 	// Only a real path in the linked worktree shadows the main install. A link there (typically node_modules pointing at the
 	// main worktree's install; a junction on Windows) is never a dependency directory and is never followed: it neither
 	// suppresses the fallback nor reaches the scratch, which gets the validated main install wherever the link points.
+	// dependencyDirectories already drops such a link (POSIX: Git never lists it; Windows: Git lists the junction as an
+	// ignored directory and the lstat filter removes it), so `under(dependencies, path)` cannot suppress the fallback;
+	// `shadows` independently refuses to let any linked path count as a shadowing install.
 	const shadows = path => { try { return !lstatSync(join(source, path)).isSymbolicLink(); } catch { return false; } };
 	const fallbackDependencies = mainDependencies
 		.filter(path => !shadows(path) && !under(dependencies, path) && !tracked.some(entry => under([path], entry) || under([entry], path)));

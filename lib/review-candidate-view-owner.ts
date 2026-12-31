@@ -56,6 +56,41 @@ export function withWindowsSystemProbeRetry<T>(probe: () => T): T {
 	}
 }
 
+// Windows environment blocks are case-insensitive and the first case-variant
+// of a name wins, so a spread of process.env that carries both SYSTEMROOT
+// and SystemRoot (or WINDIR and windir) hands PowerShell the spoofed first
+// entry and it aborts at startup (8009001d). Build every PowerShell child
+// environment through this one helper: it deletes every case-variant of
+// SystemRoot/windir from the copied base, restores a single canonical-cased
+// key carrying the canonical spelling's value when present (otherwise the
+// first variant's), then applies overrides the same way. The base object is
+// never mutated and unrelated keys pass through untouched.
+const WINDOWS_ENV_CANONICAL_KEYS = new Map([["systemroot", "SystemRoot"], ["windir", "windir"]]);
+
+export function windowsChildEnvironment(base: NodeJS.ProcessEnv = process.env, overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	const result: NodeJS.ProcessEnv = {};
+	const preserved = new Map<string, string | undefined>();
+	for (const [key, value] of Object.entries(base)) {
+		const canonical = WINDOWS_ENV_CANONICAL_KEYS.get(key.toLowerCase());
+		if (canonical === undefined) {
+			result[key] = value;
+			continue;
+		}
+		if (key === canonical || preserved.get(canonical) === undefined) preserved.set(canonical, value);
+	}
+	for (const [canonical, value] of preserved) {
+		if (value !== undefined) result[canonical] = value;
+	}
+	for (const [key, value] of Object.entries(overrides)) {
+		const canonical = WINDOWS_ENV_CANONICAL_KEYS.get(key.toLowerCase()) ?? key;
+		for (const existing of Object.keys(result)) {
+			if (existing.toLowerCase() === key.toLowerCase()) delete result[existing];
+		}
+		if (value !== undefined) result[canonical] = value;
+	}
+	return result;
+}
+
 function windowsSystemExecutable(name: "whoami.exe" | "WindowsPowerShell\\v1.0\\powershell.exe"): string {
 	try {
 		return realpathSync.native(join(WINDOWS_SYSTEM_DIRECTORY, name));
@@ -194,7 +229,7 @@ $entries=@(for($i=0;$i -lt $requests.Count;$i++) {
 	const systemRoot = dirname(dirname(windowsSystemExecutable("whoami.exe")));
 	let output: string;
 	try {
-		output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", input: JSON.stringify(requests), timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 65536, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: systemRoot } }));
+		output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", input: JSON.stringify(requests), timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 65536, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: windowsChildEnvironment(process.env, { SystemRoot: systemRoot }) }));
 	} catch { throw new WindowsOwnerValidationError(); }
 	// Invalid responses and authority failures are validated outside the retry.
 	return decodeWindowsAclProbe(output, requests.length);
@@ -218,7 +253,7 @@ function windowsOwnerSid(path: string, kind: WindowsObjectKind): string {
 	const systemRoot = dirname(dirname(windowsSystemExecutable("whoami.exe")));
 	let output: string;
 	try {
-		output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: systemRoot, GENTLE_PI_CANDIDATE_OWNER_PATH: path } }));
+		output = withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: windowsChildEnvironment(process.env, { SystemRoot: systemRoot, GENTLE_PI_CANDIDATE_OWNER_PATH: path }) }));
 	} catch {
 		throw new WindowsOwnerValidationError();
 	}
@@ -241,7 +276,7 @@ function enforcePrivateWindowsDacl(path: string, identity: WindowsAclIdentity): 
 	const sddl = `D:P(A;OICI;FA;;;${user})(A;OICI;FA;;;${WINDOWS_SYSTEM})(A;OICI;FA;;;${WINDOWS_ADMINISTRATORS})`;
 	const script = "$ErrorActionPreference='Stop';$acl=New-Object System.Security.AccessControl.DirectorySecurity;$acl.SetSecurityDescriptorSddlForm($env:GENTLE_PI_CANDIDATE_ACL_SDDL,[System.Security.AccessControl.AccessControlSections]::Access);[System.IO.Directory]::SetAccessControl($env:GENTLE_PI_CANDIDATE_ACL_PATH,$acl)";
 	const systemRoot = dirname(dirname(windowsSystemExecutable("whoami.exe")));
-	withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 16384, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, SystemRoot: systemRoot, GENTLE_PI_CANDIDATE_ACL_PATH: path, GENTLE_PI_CANDIDATE_ACL_SDDL: sddl } }));
+	withWindowsSystemProbeRetry(() => execFileSync(windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", timeout: resolveWindowsSystemProbeTimeoutMs(), maxBuffer: 16384, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: windowsChildEnvironment(process.env, { SystemRoot: systemRoot, GENTLE_PI_CANDIDATE_ACL_PATH: path, GENTLE_PI_CANDIDATE_ACL_SDDL: sddl }) }));
 	assertPrivateWindowsDacl(path, "directory", true, identity);
 }
 

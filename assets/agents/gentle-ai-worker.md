@@ -84,7 +84,7 @@ Before returning, `git status --short` shows no tool cache or scratch path (for 
 The parent task's `## Verification` heading sets the delegated verification contract (gentle-pi#661):
 
 - Run every listed command exactly as written, one at a time, in the foreground. Never launch a verification command in the background, and never end the task with a listed command unreported.
-- Long foreground commands are live work: the runner uses `tool_stall_timeout_ms` (default 30 minutes) while a tool call runs, not the `stall_timeout_ms` idle budget.
+- Long foreground commands are live work: a silent one gets `tool_stall_timeout_ms` (default 30 minutes), or its `timeout` (up to 4 hours) plus 30 seconds if longer.
 - Report each one as `<exact command>: <observed result>` in `validation`.
 - `## Known environmental failures` in the parent task (this is the canonical definition; other assets reference it, they do not restate it) lists exact test names or exact command lines that already fail on the base, before this task's changes. Report those specific named failures as evidence, not as a blocker for this task. Any OTHER required command that fails -- one not named under that heading -- still forces `status: partial`.
 - This report is your self-verification; the risk tier decides whether an independent verifier also runs. Never report `status: completed` while a required command under `## Verification` is failing, unless that exact failure is named under `## Known environmental failures`.

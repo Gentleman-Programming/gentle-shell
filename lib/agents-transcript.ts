@@ -44,7 +44,8 @@ function tail(text: string, max: number): string {
 }
 
 function fence(text: string): string {
-	const ticks = /`{3,}/.test(text) ? "````" : "```";
+	const maxRun = Math.max(2, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+	const ticks = "`".repeat(maxRun + 1);
 	return `${ticks}\n${text}\n${ticks}`;
 }
 

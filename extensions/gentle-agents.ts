@@ -467,10 +467,16 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	const now = overrides.now ?? (() => Date.now());
 	let outputDir: string | undefined;
 	let nextFrame = 0;
+	let settled = 0;
+	let activeRun = false;
+	const notices = new Set<string>();
 	const reportJobs = (): void => {
 		const running = jobs.running();
-		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending: running > 0 }) }); }
-		catch { /* A lost report only costs the drain, never the job. */ }
+		// The executor marks the job exited before closing its log. The registry
+		// owns that gap until onSettled hands the exit over to the notice set.
+		const pending = jobs.pending() > 0 || notices.size > 0 || activeRun || settled === 0;
+		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled }) }); }
+		catch { /* The runner bounds the wait even if this report is lost. */ }
 	};
 	const jobs = createJobRegistry({
 		outputDir: overrides.jobOutputDir ?? (() => (outputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
@@ -480,15 +486,26 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 			return { operations: createLocalBashOperations({ shellPath: settings.getShellPath() }), commandPrefix: settings.getShellCommandPrefix() };
 		}),
 		onSettled: (job: JobRecord) => {
+			notices.add(job.id);
 			reportJobs();
 			try { pi.sendMessage({ customType: JOB_NOTICE_TYPE, content: jobNoticeText(job), display: true, details: jobDetails(job) }, { deliverAs: "steer", triggerTurn: true }); }
-			catch { /* The notice is best-effort; the job outcome and the drain still stand. */ }
+			catch { /* Keep the notice pending: a missing turn must not look successful. */ }
 		},
 	});
 	registerBackgroundJobTools(pi, { registry: jobs, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now, onChange: reportJobs });
-	// agent_settled reports the jobs still running so the runner can drain before
-	// it requests the orderly shutdown.
-	pi.on("agent_settled", () => reportJobs());
+	// A steer can join the current run or start another one. Only consumption
+	// followed by settlement proves that the child had a turn to act on it.
+	pi.on("message_start", ({ message }) => {
+		if (message.role !== "custom" || message.customType !== JOB_NOTICE_TYPE) return;
+		const id = (message.details as { gentleJobs?: { jobId?: string } } | undefined)?.gentleJobs?.jobId;
+		if (id) notices.delete(id);
+	});
+	pi.on("agent_start", () => { activeRun = true; });
+	// Don't seed a stale idle frame on a failed attempt. Once a job is
+	// attempted, every settlement needs a matching report, even on error.
+	let attempted = false;
+	pi.on("tool_execution_start", ({ toolName }) => { if (toolName === "bash_background") attempted = true; });
+	pi.on("agent_settled", () => { activeRun = false; settled++; if (attempted || nextFrame) reportJobs(); });
 	pi.on("session_shutdown", async () => {
 		await waitForJobStop(jobs.stopAll(), overrides.schedule);
 		if (!outputDir) return;

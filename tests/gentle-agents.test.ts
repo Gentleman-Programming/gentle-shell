@@ -1765,7 +1765,7 @@ test("job_stop does not report a stopped runner or release child drain while can
 		const list = await child.tools.get("job_list")!.execute("list", {}, undefined, undefined, ctx);
 		assert.match(toolText(list), /job-1 · stopping · listener/);
 		await child.fire("agent_settled", ctx);
-		assert.equal(frames.at(-1)?.message, JSON.stringify({ running: 1, pending: true }));
+		assert.equal(frames.at(-1)?.message, JSON.stringify({ running: 1, pending: true, jobs: ["job-1 (shell)"] }));
 		const pending = await result;
 		assert.match(toolText(pending), /stop requested.*runner has not ended/i);
 		assert.equal((pending.details.gentleJobs as { status: string }).status, "stopping");
@@ -1782,12 +1782,12 @@ test("a child reports its background job state to the parent and delivers the ex
 	const { ctx } = fakeContext();
 	try {
 		await child.tools.get("bash_background")!.execute("b1", { command: "gh run watch 1 --exit-status", label: "CI" }, undefined, undefined, ctx);
-		assert.deepEqual(frames.at(-1), { id: "j1", kind: "job", message: JSON.stringify({ running: 1, pending: true }) });
+		assert.deepEqual(frames.at(-1), { id: "j1", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-1 (gh)"] }) });
 		await child.fire("agent_settled", ctx);
-		assert.deepEqual(frames.at(-1), { id: "j2", kind: "job", message: JSON.stringify({ running: 1, pending: true }) }, "settlement reports the still-running job");
+		assert.deepEqual(frames.at(-1), { id: "j2", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-1 (gh)"] }) }, "settlement reports the still-running job");
 		jobs.runs[0]!.exit(0);
 		await eventually(() => child.sent.some((entry) => entry.message.customType === "gentle-jobs.notice"), "the child delivers its own job exit notice");
-		assert.deepEqual(frames.at(-1), { id: "j3", kind: "job", message: JSON.stringify({ running: 0, pending: true }) }, "exit clears the running count but leaves the notice pending");
+		assert.deepEqual(frames.at(-1), { id: "j3", kind: "job", message: JSON.stringify({ running: 0, pending: true, jobs: ["job-1 (gh)"] }) }, "exit clears the running count but leaves the notice pending");
 		const notice = child.sent.find((entry) => entry.message.customType === "gentle-jobs.notice")!;
 		assert.deepEqual(notice.options, { deliverAs: "steer", triggerTurn: true });
 		assert.equal(notice.message.display, true);

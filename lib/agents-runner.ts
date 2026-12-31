@@ -16,7 +16,7 @@ import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
-import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId, type ChildJobState } from "./agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validJobSummaries, validChildMessage, validChildQueryId, type ChildJobState } from "./agents-messaging.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
@@ -151,6 +151,7 @@ export interface TaskRequest {
 	fallbacks?: FallbackChain;
 	sessionDir: string;
 	resumeSessionPath: string | undefined;
+	uncollectedJobs?: string[];
 	env: NodeJS.ProcessEnv;
 	// Active parent MCP tools for dynamic runtime capability expansion (#1686).
 	mcpTools?: readonly string[] | string[];
@@ -905,7 +906,9 @@ export class JsonLines {
 }
 
 export function promptText(request: TaskRequest): string {
-	return request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
+	const prompt = request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
+	if (!request.resumeSessionPath || !validJobSummaries(request.uncollectedJobs)) return prompt;
+	return `${prompt}\n\nPrevious session: output not collected for ${request.uncollectedJobs.join(", ")}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
 }
 
 export class AgentRunner {
@@ -2114,7 +2117,12 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done" });
+		const uncollectedJobs = status !== TASK_STATUS.COMPLETED ? live?.childJobState?.jobs : undefined;
+		if (uncollectedJobs) {
+			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
+			error = `${reason}: ${uncollectedJobs.join(", ")}`;
+		}
+		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done", ...(uncollectedJobs && { uncollectedJobs }) });
 		if (finished) {
 			if (live) this.checkObservationGrant(live);
 			const buffer = live?.observations;

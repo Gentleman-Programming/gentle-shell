@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AGENT_MODE, type AgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, promptText, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 
 // Settlement drain (#2266): a child that reported unfinished background jobs
@@ -223,6 +223,25 @@ test("#3947 a started job that exceeds the single deadline cannot report stale s
 	assert.equal(h.finishes[0].result, null);
 });
 
+test("#3947 timeout identifies lost jobs and a continuation warns against reusing scratch", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	const jobs = ["job-1 (pnpm)", "job-2 (shell)"];
+	child.message({ id: "j2", kind: "job", message: JSON.stringify({ running: 2, pending: true, jobs }) });
+	await tick();
+	h.fire(2_000);
+	child.exit(0);
+	await tick();
+	const task = h.finishes[0];
+	assert.equal(task.status, TASK_STATUS.TIMED_OUT);
+	assert.match(task.error!, /output not collected.*job-1 \(pnpm\), job-2 \(shell\)/);
+	assert.deepEqual(task.uncollectedJobs, jobs);
+	const resumed = promptText(request({ resumeSessionPath: "/session", uncollectedJobs: task.uncollectedJobs }));
+	assert.match(resumed, /job-1 .*job-2/);
+	assert.match(resumed, /scratch.*logs/);
+	assert.equal(promptText(request()), "Map the repo");
+});
+
 test("P-B1 one bounded drain is armed, then the ordinary SIGTERM/SIGKILL timeline follows the drain expiry", async () => {
 	const h = harness();
 	const { task, child } = await drained(h);
@@ -369,4 +388,54 @@ test("P-B9 a late report after the terminal state cannot reopen a drain or mutat
 	assert.equal(h.created(2_000).length, 1, "no window after the terminal state");
 	assert.equal(h.finishes.length, 1);
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
+});
+
+test("#3947 premature exit preserves safe identities without provisional success", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes.length, 1);
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.equal(h.finishes[0].result, null);
+	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-7 (gh)"]);
+	assert.match(h.finishes[0].error!, /output not collected.*job-7 \(gh\)/);
+});
+
+test("#3947 cancellation retains identities and rejects injected summaries", async () => {
+	const h = harness();
+	const { task, child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.message({ id: "j10", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh secret)"] }) });
+	h.runner.cancel(task.id);
+	child.exit(0);
+	await tick();
+	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-7 (gh)"]);
+	assert.match(h.finishes[0].error!, /output not collected.*job-7 \(gh\)/);
+	assert.doesNotMatch(h.finishes[0].error!, /secret/);
+});
+
+test("#3947 successful consumed settlement clears prior identities", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	child.emit({ type: "agent_settled" });
+	child.message(clear);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+	assert.equal(h.finishes[0].error, null);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+});
+
+test("#3947 continuation preserves context and refuses malformed identities", () => {
+	const original = promptText(request({ context: "Keep context" }));
+	assert.equal(promptText(request({ context: "Keep context", uncollectedJobs: ["job-1 (gh)"] })), original);
+	assert.equal(promptText(request({ context: "Keep context", resumeSessionPath: "/session", uncollectedJobs: ["job-1 (gh secret)"] })), original);
+	const prompt = promptText(request({ context: "Keep context", resumeSessionPath: "/session", uncollectedJobs: ["job-1 (gh)"] }));
+	assert.ok(prompt.startsWith(original));
+	assert.match(prompt, /output not collected for job-1 \(gh\)/);
+	assert.match(prompt, /cannot be reattached/);
 });

@@ -1553,7 +1553,7 @@ An agent whose explicit `tools` frontmatter includes `bash_background` fails bef
 
 When a child ends its turn to wait, the runner keeps the child alive through log closure and the turn that consumes the job's exit notice. They share one deadline starting at the first settlement, using the tool stall budget (`tool_stall_timeout_ms`, normally 30 minutes). More reports or turns do not extend it. The final turn supplies the result, not the earlier waiting message. An intentional job stop needs no notice turn. Task cancellation still stops the child immediately.
 
-Deadline expiry marks the task timed out; premature child exit marks it failed. Both report `output not collected`: job IPC frames carry only state, not the child's command, log, or output tail.
+Deadline expiry marks the task timed out; premature child exit marks it failed. Both report `output not collected`: the task lists up to 100 pending job IDs with known command names (otherwise `shell`) from the last report. Raw commands, arguments, labels and logs stay out of job IPC. A continuation receives this list and a warning not to reuse old job IDs or scratch paths.
 
 If the assistant fails or aborts without a fallback while job settlement is pending, the task fails immediately and shutdown requests cancellation of remaining jobs instead of waiting for another notice turn. A continuation cannot reattach to those jobs. Check for effects before retrying.
 

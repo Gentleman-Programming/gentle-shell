@@ -856,6 +856,20 @@ test("the chosen engine is the one checked, installed and dictated with, and nev
 	bridge.reset();
 });
 
+test("a take uses the engine whose install was checked, even if another is chosen meanwhile", async (t) => {
+	const check = deferred<void>();
+	let reads = 0;
+	const fixture = makeFixture({ installed: true, env: configHome(t), beforeRead: () => ++reads === 1 ? check.promise : undefined });
+	const start = call(fixture, "voice_start");
+	await settle();
+	assert.equal(reads, 1);
+	okData(await fixture.bridge.handle("voice_set_settings", { engine: { id: "tinyasr", language: "es" } }));
+	check.resolve();
+	okData(await start);
+	assert.deepEqual(fixture.sessions.map((session) => session.options.engine), [{ id: "parakeet" }]);
+	fixture.bridge.reset();
+});
+
 test("a microphone test opens the chosen one, reports its level and closes on stop", async (t) => {
 	const { runs, testMicrophone } = fakeTest();
 	const fixture = makeFixture({ installed: true, env: configHome(t), testMicrophone });

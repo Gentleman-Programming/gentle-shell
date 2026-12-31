@@ -249,13 +249,13 @@ export class DesktopVoiceBridge {
 		return (this.options.readStatus ?? readVoiceStatus)({ voiceHome, env, target, model: VOICE_ENGINE_MODELS[engine] });
 	}
 
-	private async status(): Promise<DesktopVoiceStatus> {
+	private async status(engine = readVoiceEngine({ env: this.options.env }).id): Promise<DesktopVoiceStatus> {
 		const target = this.target();
 		// A dictation only starts on a verified install, so its events, several a
 		// second, do not read it again.
-		let installed = this.session !== undefined && this.sessionEngine === readVoiceEngine({ env: this.options.env }).id;
+		let installed = this.session !== undefined && this.sessionEngine === engine;
 		if (target && !installed) {
-			const read = await this.readInstall(target);
+			const read = await this.readInstall(target, engine);
 			installed = read.model.state === "installed" && read.runtime?.state === "installed";
 		}
 		const state = this.session?.state;
@@ -348,11 +348,12 @@ export class DesktopVoiceBridge {
 		const generation = this.generation;
 		const take = this.takeSequence;
 		if (this.pendingTranscript) await this.emitChain;
-		const { installed } = await this.status();
+		// The take uses the engine checked here, even if another is chosen meanwhile.
+		const engine = readVoiceEngine({ env: this.options.env });
+		const { installed } = await this.status(engine.id);
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
 		// Another start may have claimed the microphone during the install check.
 		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
-		const engine = readVoiceEngine({ env: this.options.env });
 		if (this.warm && (!installed || !this.warm.canResume(target, engine))) {
 			void this.warm.cancel().catch(() => {});
 			this.warm = undefined;

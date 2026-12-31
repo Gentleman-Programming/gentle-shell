@@ -71,6 +71,9 @@ export const requiredPaths = [
   // The dictation worker is spawned by path, never imported, so nothing else
   // would notice it missing from the packed tarball.
   "scripts/voice-worker.cjs",
+  "scripts/voice-tinyasr.cjs",
+  "assets/voice/tinyasr.wasm",
+  "assets/voice/tinyasr.LICENSE",
   "docs/voice.md",
   "extensions/gentle-design.ts",
   "lib/gentle-design.ts",

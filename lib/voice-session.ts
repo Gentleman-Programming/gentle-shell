@@ -2,12 +2,12 @@ import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { PARAKEET_MODEL_MANIFEST, VOICE_TARGETS, voiceRuntimeManifest, type VoiceModelManifest, type VoiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
+import { VOICE_ENGINE_MODELS, VOICE_TARGETS, voiceRuntimeManifest, type VoiceEngine, type VoiceModelManifest, type VoiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
 import { readVoiceComponentStatus, resolveVoiceHome, voiceComponentPath } from "./voice-install.ts";
 
 // One dictation session (S1-S3): record from the chosen or default
 // microphone until stop,
-// then transcribe locally with the installed Parakeet model. Capture, the
+// then transcribe locally with the installed model of the chosen engine. Capture, the
 // blocking model load and the decode all run in scripts/voice-worker.cjs, a
 // separate Node process, so nothing native is ever loaded into Gentle AI.
 // Importing this module or constructing a session does no IO; only start()
@@ -126,6 +126,8 @@ export interface VoiceSessionOptions {
 	stopOnSilence?: boolean;
 	// Words the recognizer should favor, read at each take.
 	vocabulary?: () => string[];
+	// Parakeet when absent.
+	engine?: VoiceEngine;
 	// The chosen microphone's id, read at each take; the system default when absent.
 	microphone?: () => string | undefined;
 	startTimeoutMs?: number;
@@ -253,8 +255,8 @@ export class VoiceSession {
 		return this.currentState;
 	}
 
-	canResume(target: VoiceTarget): boolean {
-		return target === this.options.target && this.currentState === "finished" && !!this.child && !this.outcome;
+	canResume(target: VoiceTarget, engine = this.options.engine): boolean {
+		return target === this.options.target && JSON.stringify(engine) === JSON.stringify(this.options.engine) && this.currentState === "finished" && !!this.child && !this.outcome;
 	}
 
 	// Resolves once the microphone is recording.
@@ -361,7 +363,8 @@ export class VoiceSession {
 		const { target } = this.options;
 		if (!VOICE_TARGETS.includes(target)) throw fail("unsupported");
 		if (Number((this.options.nodeVersion ?? process.versions.node).split(".")[0]) < 22) throw fail("node-version");
-		const model = this.options.manifests?.model ?? PARAKEET_MODEL_MANIFEST;
+		const engine = this.options.engine ?? { id: "parakeet" };
+		const model = this.options.manifests?.model ?? VOICE_ENGINE_MODELS[engine.id];
 		const runtime = this.options.manifests?.runtime ?? voiceRuntimeManifest(target);
 		if (runtime.target !== target) throw fail("unsupported");
 		const voiceHome = this.options.voiceHome ?? resolveVoiceHome(this.options.env);
@@ -385,12 +388,15 @@ export class VoiceSession {
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
 			...(vocabulary.length > 0 ? { vocabulary } : {}),
 			...(microphone ? { microphone } : {}),
+			...(engine.id === "tinyasr" ? { engine } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
 			model: {
 				root: voiceComponentPath(voiceHome, "model", model),
-				files: { encoder: pick("encoder."), decoder: pick("decoder."), joiner: pick("joiner."), tokens: pick("tokens.") },
+				files: engine.id === "tinyasr"
+					? { recognizer: pick("en-es-it-pt."), vad: pick("silero_vad.") }
+					: { encoder: pick("encoder."), decoder: pick("decoder."), joiner: pick("joiner."), tokens: pick("tokens.") },
 			},
 		};
 		return { root, request };

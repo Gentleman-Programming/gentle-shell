@@ -23,7 +23,7 @@ test("the package check runs on a Node without TypeScript type stripping", async
 });
 
 test("the package check requires the voice command, its modules and the worker script", () => {
-	const voice = ["extensions/gentle-voice.ts", "lib/voice-command.ts", "lib/voice-session.ts", "lib/voice-ui.ts", "scripts/voice-worker.cjs", "docs/voice.md"];
+	const voice = ["extensions/gentle-voice.ts", "lib/voice-command.ts", "lib/voice-session.ts", "lib/voice-ui.ts", "scripts/voice-worker.cjs", "scripts/voice-tinyasr.cjs", "assets/voice/tinyasr.wasm", "docs/voice.md"];
 	for (const path of voice) assert.ok(requiredPaths.includes(path), `${path} is required`);
 	assert.deepEqual(missingRequiredPaths(root, voice), []);
 });

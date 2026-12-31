@@ -1321,3 +1321,147 @@ test("refuses a microphone request with an unusable id or unknown fields", async
 		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "invalid-request" }]);
 	}
 });
+
+// ---- TinyASR: a streaming engine in place of the segment decoder ----
+
+interface TinyAsrCall { type: string; samples?: Float32Array; language?: string; vocabulary?: string[] }
+
+function tinyAsr(t: test.TestContext, fake: FakeOptions = {}, engine: { loadError?: boolean; pushError?: boolean; onPush?: () => Promise<void>; final?: string } = {}) {
+	const calls: TinyAsrCall[] = [];
+	let inFlight = 0;
+	let files: Record<string, string> | undefined;
+	let words = 0;
+	const answer = async (call: TinyAsrCall, text: () => string) => {
+		assert.equal(++inFlight, 1, "one engine call at a time");
+		calls.push(call);
+		if (call.type === "push") await engine.onPush?.();
+		await new Promise((resolve) => setImmediate(resolve));
+		inFlight--;
+		if (engine.pushError && call.type === "push") throw new Error("trap");
+		return text();
+	};
+	const worker = harness(t, fake, {
+		loadTinyAsr: async (received: Record<string, string>) => {
+			files = received;
+			if (engine.loadError) throw new Error("bad model");
+			return {
+				open: (language: string, vocabulary?: string[]) => answer({ type: "open", language, vocabulary }, () => { words = 0; return ""; }),
+				push: (samples: Float32Array) => answer({ type: "push", samples }, () => `word${++words}`),
+				finish: () => answer({ type: "finish" }, () => engine.final ?? `final${words}.`),
+			};
+		},
+	});
+	const { encoder, decoder } = worker.paths.modelFiles;
+	const request = (overrides: Record<string, unknown> = {}) => startRequest(worker.paths, {
+		engine: { id: "tinyasr", language: "es" },
+		model: { root: worker.paths.modelRoot, files: { recognizer: encoder, vad: decoder } },
+		...overrides,
+	});
+	const pushed = () => calls.filter((call) => call.type === "push").reduce((sum, call) => sum + call.samples!.length, 0);
+	return { ...worker, calls, request, pushed, files: () => files };
+}
+
+const mono = { defaults: { sampleRate: 48000, channels: 1, sampleFormat: "f32" }, formats: ["f32"] };
+
+test("TinyASR streams every sample once while recording, shows partials and settles on stop", async (t) => {
+	const worker = tinyAsr(t, mono);
+	worker.send(worker.request({ partials: true, vocabulary: ["engram"] }));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	const [stream] = worker.streams;
+	for (let i = 0; i < 5; i++) {
+		// 1000 samples do not resample to a whole number, so the rest waits.
+		stream!.options.onData(new Float32Array(1000).fill(0.3));
+		await worker.waitFor(() => worker.pushed() === Math.floor((1000 * (i + 1)) / 3));
+	}
+	await worker.waitFor(() => worker.types().includes("partial"));
+	stream!.options.onData(new Float32Array(48000 * 3).fill(0.3));
+	worker.send({ schema: SCHEMA, type: "stop" });
+	await worker.done;
+	assert.deepEqual(worker.calls[0], { type: "open", language: "es", vocabulary: ["engram"] });
+	assert.equal(worker.calls.at(-1)!.type, "finish");
+	assert.equal(worker.calls.filter((call) => call.type !== "push").length, 2);
+	assert.equal(worker.pushed(), Math.floor((48000 * 3 + 5000) / 3));
+	assert.ok(worker.calls.every((call) => !call.samples || (call.samples.length <= 16000 && call.samples.every((sample) => Math.abs(sample - 0.3) < 1e-6))));
+	assert.match(String(worker.messages.at(-1)!.text), /^final\d+\.$/);
+	assert.deepEqual(worker.files(), { recognizer: join(worker.paths.modelRoot, "encoder.int8.onnx"), vad: join(worker.paths.modelRoot, "decoder.int8.onnx") });
+	assert.ok(!worker.loaded.some((file) => file.endsWith("non-streaming-asr.js")), "sherpa-onnx is never loaded");
+});
+
+test("TinyASR sends no partials the parent did not ask for, and capture goes on while it is busy", async (t) => {
+	let release!: () => void;
+	const busy = new Promise<void>((resolve) => { release = resolve; });
+	const worker = tinyAsr(t, mono, { onPush: () => busy });
+	worker.send(worker.request());
+	await worker.waitFor(() => worker.types().includes("recording"));
+	for (let i = 0; i < 3; i++) {
+		worker.streams[0]!.options.onData(new Float32Array(4800).fill(0.3));
+		await worker.waitFor(() => worker.calls.length === 2, "the first push");
+	}
+	worker.send({ schema: SCHEMA, type: "stop" });
+	release();
+	await worker.done;
+	assert.equal(worker.pushed(), 4800);
+	assert.deepEqual(worker.types(), ["recording", "transcribing", "result"]);
+});
+
+test("TinyASR never joins the words on both sides of dropped audio", async (t) => {
+	const worker = tinyAsr(t, mono);
+	worker.send(worker.request());
+	await worker.waitFor(() => worker.types().includes("recording"));
+	const { onData, onError } = worker.streams[0]!.options as unknown as { onData(data: Float32Array, info: { captureTimeNs: bigint }): void; onError(error: { code: string }): void };
+	onData(new Float32Array(4800).fill(0.3), { captureTimeNs: 0n });
+	onError({ code: "INPUT_OVERFLOW" });
+	onData(new Float32Array(4800).fill(0.3), { captureTimeNs: 2_000_000_000n });
+	worker.send({ schema: SCHEMA, type: "stop" });
+	await worker.done;
+	assert.deepEqual(worker.calls.map((call) => call.type), ["open", "push", "finish", "open", "push", "finish"]);
+	assert.equal(worker.messages.at(-1)!.text, "final1… final1.");
+});
+
+test("TinyASR failures end the take with a fixed code", async (t) => {
+	for (const [engine, code] of [[{ loadError: true }, "model-load"], [{ pushError: true }, "decode"]] as const) {
+		const worker = tinyAsr(t, mono, engine);
+		worker.send(worker.request());
+		await worker.waitFor(() => worker.types().includes("recording"));
+		worker.streams[0]!.options.onData(new Float32Array(4800).fill(0.3));
+		await worker.done;
+		assert.deepEqual(worker.messages.at(-1), { schema: SCHEMA, type: "error", code });
+		assert.equal(worker.streams[0]!.closes, 1);
+	}
+});
+
+test("TinyASR never starts on a model that fails verification", async (t) => {
+	const worker = tinyAsr(t, mono);
+	writeFileSync(join(worker.paths.modelRoot, "decoder.int8.onnx"), "DECODER weights");
+	worker.send(worker.request());
+	await worker.done;
+	assert.equal(worker.messages.at(-1)!.code, "model-invalid");
+	assert.equal(worker.files(), undefined);
+});
+
+test("TinyASR requests need a known engine, one supported language and its own model files", async (t) => {
+	for (const engine of [{ id: "tinyasr" }, { id: "tinyasr", language: "fr" }, { id: "other", language: "es" }, { id: "tinyasr", language: "es", extra: 1 }]) {
+		const worker = tinyAsr(t, mono);
+		worker.send(worker.request({ engine }));
+		await worker.done;
+		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "invalid-request" }], JSON.stringify(engine));
+	}
+	const worker = tinyAsr(t, mono);
+	worker.send(startRequest(worker.paths, { engine: { id: "tinyasr", language: "es" } }));
+	await worker.done;
+	assert.equal(worker.messages.at(-1)!.code, "invalid-request");
+});
+
+test("a finished Desktop take keeps the TinyASR engine for the next one", async (t) => {
+	const worker = tinyAsr(t, mono);
+	for (let take = 1; take <= 2; take++) {
+		worker.send(worker.request({ type: "start-desktop", vocabulary: [`word${take}`] }));
+		await worker.waitFor(() => worker.types().filter((type) => type === "recording").length === take);
+		worker.streams[take - 1]!.options.onData(new Float32Array(4800).fill(0.3));
+		worker.send({ schema: SCHEMA, type: "stop" });
+		await worker.waitFor(() => worker.types().filter((type) => type === "result").length === take);
+	}
+	worker.input.emit("end");
+	await worker.done;
+	assert.deepEqual(worker.calls.filter((call) => call.type === "open").map((call) => call.vocabulary), [["word1"], ["word2"]]);
+});

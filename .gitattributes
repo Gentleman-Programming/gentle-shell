@@ -19,5 +19,6 @@
 *.pdf binary
 *.zip binary
 *.gz binary
+*.wasm binary
 *.woff binary
 *.woff2 binary

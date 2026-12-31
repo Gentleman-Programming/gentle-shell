@@ -811,3 +811,36 @@ test("a microphone test that fails rejects with its code", async (t) => {
 	run.workers[0]!.say({ type: "error", code: "microphone-missing" });
 	await rejected;
 });
+
+test("a TinyASR session needs its own model, sends its request and is not resumed for another engine", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const engine = { id: "tinyasr", language: "es" } as const;
+	const missing = scripted(fixture, { engine, manifests: { runtime: fixture.manifests.runtime } });
+	await rejectsWith(missing.session.start(), "not-installed");
+	assert.equal(missing.launches.length, 0);
+
+	const model: VoiceModelManifest = { id: "test-tinyasr", revision: "test", baseUrl: "https://huggingface.co/test", files: [], redirects: [] };
+	const bodies = new Map<string, Buffer>();
+	for (const name of ["en-es-it-pt.tzf.gz", "silero_vad.onnx.gz"]) {
+		const data = Buffer.from(name);
+		bodies.set(`${model.baseUrl}/${name}`, data);
+		model.files.push({ name, size: data.length, sha256: createHash("sha256").update(data).digest("hex") });
+	}
+	await installVoiceModel({ voiceHome: fixture.voiceHome, manifest: model, fetch: async (url) => new Response(new Uint8Array(bodies.get(url)!), { status: 200 }) });
+	const run = scripted(fixture, { engine, manifests: { runtime: fixture.manifests.runtime, model } });
+	const started = run.session.startDesktop(60_000);
+	await run.until(() => run.workers.length === 1 && run.worker().received.length === 1);
+	const request = run.worker().received[0] as { engine: unknown; model: { files: Record<string, unknown> } };
+	assert.deepEqual(request.engine, engine);
+	assert.deepEqual(request.model.files, { recognizer: model.files[0], vad: model.files[1] });
+	run.worker().say({ type: "recording" });
+	await started;
+	const stopped = run.session.stop();
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "result", text: "hola", truncated: false });
+	assert.deepEqual(await stopped, { text: "hola", truncated: false });
+	assert.equal(run.session.canResume(fixture.target, engine), true);
+	assert.equal(run.session.canResume(fixture.target, { id: "parakeet" }), false);
+	assert.equal(run.session.canResume(fixture.target, { id: "tinyasr", language: "en" }), false);
+	await run.session.cancel();
+});

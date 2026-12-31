@@ -70,7 +70,7 @@ The parent resolves skill paths once a session under `## Skills to load before w
 
 ## Intent-Driven Skill Discovery
 
-For skill-shaped requests, `<available_skills>` is a discovery aid only, never overriding a concrete ask. Discovery order and intent hints: `orchestrator-skills.md`.
+For skill-shaped requests, `<available_skills>` is a discovery aid only, never overriding the ask. Discovery order and intent hints: `orchestrator-skills.md`.
 
 ## Gentle AI RDD ownership
 

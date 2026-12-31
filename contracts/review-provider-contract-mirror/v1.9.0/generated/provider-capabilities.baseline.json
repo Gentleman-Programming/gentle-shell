@@ -1,6 +1,6 @@
 {
   "schema": "gentle-pi.provider-contract-capabilities-baseline/v1",
-  "contract_semver": "1.8.0",
+  "contract_semver": "1.9.0",
   "transport_capability": "gentle-ai.provider-transport/v1",
   "mandatory_capabilities": [
     "gentle-ai.provider-transport/v1"
@@ -16,14 +16,14 @@
     {
       "runtime": "pi",
       "path": "orchestration/pi.md",
-      "sha256": "c3da02920ad49c6e6d06045af8a0856003e6f95db91f0b8652ffb7cd30a1e3dc"
+      "sha256": "6a3fe645dfffad8369d57a397edfa5a2db6bcf9aa5c8d8504a22855b1bb63b13"
     }
   ],
   "routing": [
     {
       "runtime": "pi",
       "path": "routing/pi.md",
-      "sha256": "9e38df86c6733672c5b07e3cf6727da254395c8c5d43c1c742d9eae305fc7be4"
+      "sha256": "7e69f74629cfb1c7e893a045010a3929d86fbc86b9ca4a3486e4beda45cc1b50"
     }
   ]
 }

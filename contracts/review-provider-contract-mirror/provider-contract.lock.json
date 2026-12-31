@@ -1,17 +1,17 @@
 {
   "schema": "gentle-pi.review-provider-contract-mirror-lock/v1",
   "acquisition": "field-test-local",
-  "contract_semver": "1.8.0",
+  "contract_semver": "1.9.0",
   "source": {
     "kind": "archive",
-    "archive_sha256": "540e986d42866f12a63e40ca33731f5fe88cbf16f1d655991e64b021e8a319f6"
+    "archive_sha256": "9777969a4faf684a54e5ef21c33bd5f1860caa5fc41be87817238fb77f684b70"
   },
-  "tree_sha256": "0330b14a6d783d198f785ae82b82605f218870cb004f14319db24a302210db07",
+  "tree_sha256": "58786604442fa2d5830979ac84b8ba3cde62a60ba76ca3157d0eb2293ac546b6",
   "entries": {
     "README.md": "3a655c2f19aee02636da062f0cae7a189b7e5f691c8ba8010f2ed50e5d8e8d70",
-    "manifest.json": "ea2da709a4d15c1d788cd789acbf2cd474ac7ef0c85fb74d9cf9b4d552740adc",
-    "orchestration/pi.md": "c3da02920ad49c6e6d06045af8a0856003e6f95db91f0b8652ffb7cd30a1e3dc",
-    "routing/pi.md": "9e38df86c6733672c5b07e3cf6727da254395c8c5d43c1c742d9eae305fc7be4",
+    "manifest.json": "b185abfcb14932cb3499a0b9ea208c860112f81202634779976f1710b2dfe5fd",
+    "orchestration/pi.md": "6a3fe645dfffad8369d57a397edfa5a2db6bcf9aa5c8d8504a22855b1bb63b13",
+    "routing/pi.md": "7e69f74629cfb1c7e893a045010a3929d86fbc86b9ca4a3486e4beda45cc1b50",
     "schemas/lens.schema.json": "fb4b03ef18925c0ad9e804ecea50c30037fa9cb947a7e45ffa8fe0d6693177ab",
     "schemas/refuter.schema.json": "36f8267c6c3f04600b8f1cb77df70d90858611af822cc81922efd6b3502fb646",
     "schemas/targeted-validator.schema.json": "40e397195bdfbc6782fc3090f20c5be082e4d14d2855314f99ecb8506133eddc",
@@ -20,8 +20,8 @@
     "vectors/targeted-validator.json": "7b5a5165e3a913863fb98d2ba5387811860c21333b5c37e6ed3b4e0d121cf2fa"
   },
   "generated": {
-    "generated/provider-capabilities.baseline.json": "5da9814606e8dc8ed7021bc111d30f85770aab63acb0c9c271f38adf794c8ff0",
-    "generated/provider-roles.baseline.json": "ef5451cc63e515fe2cbe8e2c34b27e4ac0b5856f22ce4234f9f2c9686a5e9e52"
+    "generated/provider-capabilities.baseline.json": "f43f1be6909da23093993cac8c1175f59b7a0dc0b87334800a55045e95da5f64",
+    "generated/provider-roles.baseline.json": "d8bed24edafcff9dbdbe96a8b72856b92fd9e03de6aa204df59593f19170a001"
   },
   "runtimes": [
     "claude-code",

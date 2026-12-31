@@ -59,6 +59,8 @@ function render(mode: (typeof MODES)[number]): string {
 test("S4: the rendered primary prompt carries the canonical decision route in both modes", () => {
 	for (const mode of MODES) {
 		const prompt = render(mode);
+		assert.ok(prompt.includes("Handle implementation details and review metadata without interrupting the user."), mode);
+		assert.ok(prompt.includes("On repeated failure, rethink and simplify before editing."), mode);
 		for (const clause of CANONICAL_ROUTE) assert.ok(prompt.includes(clause), `[${mode}] canonical S4 route is missing: ${clause}`);
 		assert.ok(!prompt.includes("ask one focused user question only for a real unresolved product decision"), `[${mode}] the retired text-only ask rule is still rendered`);
 	}

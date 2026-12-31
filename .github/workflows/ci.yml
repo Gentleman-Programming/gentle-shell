@@ -455,6 +455,8 @@ jobs:
 
       - name: Run installer suites
         shell: bash
+        env:
+          GENTLE_INSTALLER_NETWORK_TESTS: "1"
         run: |
           set +e
           node --experimental-strip-types --test --test-reporter=tap ${{ env.INSTALLER_TESTS }} | tee "$RUNNER_TEMP/installer.tap"

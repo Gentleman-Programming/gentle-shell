@@ -674,6 +674,10 @@ test("production direct-child deadline rejects valid output followed by hang (Li
 });
 
 const nativeUnavailable = process.platform !== "win32" ? "unavailable: Linux host without Windows PowerShell runner" : false;
+// Opt-in: these download the pinned Go toolchain from go.dev and Go modules from proxy.golang.org
+// into the OS temp dir, where host antivirus heuristics flag the downloaded toolchain.
+const installerNetworkTestsOptIn = process.env.GENTLE_INSTALLER_NETWORK_TESTS === "1";
+const installerNetworkTestsSkipReason = "opt-in: downloads the pinned Go toolchain from go.dev and Go modules from proxy.golang.org into the OS temp dir; host antivirus heuristics flag the downloaded toolchain";
 test("native Windows entry: spaces, Unicode, CMD metacharacters and early missing bundle stop", { skip: nativeUnavailable }, async () => {
 	const f = nativeFixture();
 	try {
@@ -2243,7 +2247,7 @@ test("native Windows: the main channel extracts its source with System32's tar.e
 // Run 38063142924: from a 179-character package root (a pnpm 11 store path) Go's asm.exe failed
 // with "The directory name is invalid." while building inside the package. The real source
 // build (network: proxy.golang.org and sum.golang.org) from a root deeper than 200 characters.
-test("native Windows: the pinned Go downloads from go.dev, verifies and runs", { skip: nativeUnavailable }, async () => {
+test("native Windows: the pinned Go downloads from go.dev, verifies and runs", { skip: nativeUnavailable || (installerNetworkTestsOptIn ? false : installerNetworkTestsSkipReason) }, async () => {
 	// The real transport: dl.google.com gzips archives unless identity is requested.
 	const root = mkdtempSync(join(tmpdir(), "gentle pinned go "));
 	try {
@@ -2258,7 +2262,7 @@ test("native Windows: the pinned Go downloads from go.dev, verifies and runs", {
 	}
 });
 
-test("native Windows: the Gentle AI source build succeeds from a package root deeper than 200 characters", { skip: nativeUnavailable }, async (t) => {
+test("native Windows: the Gentle AI source build succeeds from a package root deeper than 200 characters", { skip: nativeUnavailable || (installerNetworkTestsOptIn ? false : installerNetworkTestsSkipReason) }, async (t) => {
 	const installer = await import("../scripts/gentle-ai-installer.mjs");
 	const where = spawnSync(join(process.env.SystemRoot!, "System32", "where.exe"), ["go.exe"], { encoding: "utf8", windowsHide: true });
 	const go = where.status === 0 ? where.stdout.split(/\r?\n/)[0].trim() : "";

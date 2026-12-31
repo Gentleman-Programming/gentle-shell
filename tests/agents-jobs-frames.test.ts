@@ -84,6 +84,13 @@ test("P-A8 malformed job state is refused with no throw", () => {
 	]) assert.equal(parseChildJobState(message), undefined, message);
 });
 
+test("#3947 only bounded job identifiers and known command families cross IPC", () => {
+	for (const jobs of [["job-1 (gh secret)"], ["job-1 (private)"], Array(101).fill("job-2 (shell)")]) {
+		assert.equal(parseChildJobState(JSON.stringify({ running: 1, pending: true, jobs })), undefined);
+	}
+	assert.equal(parseChildJobState('{"running":0,"pending":false,"jobs":["job-1 (gh)"]}'), undefined);
+});
+
 test("P-A9 the bounded job state round-trips, including the documented limits", () => {
 	assert.deepEqual(parseChildJobState(state(0, false)), { running: 0, pending: false });
 	assert.deepEqual(parseChildJobState(state(25, true)), { running: 25, pending: true });

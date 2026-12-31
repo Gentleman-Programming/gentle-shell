@@ -182,20 +182,57 @@ test("P-C child job reports go over the owned IPC and the notice stays in the ch
 	const wire = ownedIpc();
 	try {
 		gentleAgents(pi.api, childEnv({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }), { childIpc: wire.ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir, now: () => 1_000 });
-		await pi.tools.get("bash_background").execute("b1", { command: "gh run watch 7 --exit-status", label: "CI" }, undefined, undefined, ctx);
-		assert.deepEqual(wire.frames.at(-1), { id: "j1", kind: "job", message: '{"running":1,"pending":true}' });
 		await pi.fire("agent_settled", ctx);
-		assert.deepEqual(wire.frames.at(-1), { id: "j2", kind: "job", message: '{"running":1,"pending":true}' });
+		assert.equal(wire.frames.length, 0, "idle fallback attempts produce no stale job reports");
+		await pi.tools.get("bash_background").execute("b1", { command: "gh run watch 7 --exit-status", label: "CI" }, undefined, undefined, ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j1", kind: "job", message: '{"running":1,"pending":true,"jobs":["job-1 (gh)"]}' });
+		await pi.fire("agent_settled", ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j2", kind: "job", message: '{"running":1,"pending":true,"jobs":["job-1 (gh)"]}' });
 		jobs.runs[0]!.exit(0);
 		await new Promise((done) => setTimeout(done, 60));
-		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":false}' });
+		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":true,"jobs":["job-1 (gh)"]}' });
 		const notice = pi.sent.at(-1)!;
 		assert.equal(notice.message.customType, "gentle-jobs.notice");
 		assert.deepEqual(notice.options, { deliverAs: "steer", triggerTurn: true });
+		await pi.fire("agent_start");
+		await pi.fire("message_start", { message: { ...notice.message, role: "custom" } });
+		assert.equal(wire.frames.length, 3, "consumption is not settlement");
+		await pi.tools.get("job_stop").execute("s1", { job_id: "job-1" }, undefined, undefined, ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j4", kind: "job", message: '{"running":0,"pending":true,"jobs":["job-1 (gh)"]}' });
+		await pi.fire("agent_settled", ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
 		// Nothing was routed to the parent model: the IPC frames carry state only.
 		assert.equal(wire.frames.every((frame) => frame.kind === "job"), true);
 		assert.equal(JSON.stringify(wire.frames).includes("gentle-jobs.notice"), false);
 	} finally { jobs.cleanup(); }
+});
+
+test("#4120 settlement during log closure keeps the pending job until its notice is consumed", async () => {
+	const pi = fakePi();
+	const jobs = fakeJobShell();
+	const wire = ownedIpc();
+	const delivered = Promise.withResolvers<void>();
+	const send = pi.api.sendMessage;
+	pi.api.sendMessage = (message: unknown, options: unknown) => {
+		send(message, options);
+		delivered.resolve();
+	};
+	try {
+		gentleAgents(pi.api, childEnv({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }), { childIpc: wire.ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+		await pi.tools.get("bash_background").execute("b1", { command: "private-command" }, undefined, undefined, ctx);
+		jobs.runs[0]!.exit(0);
+		// Run the executor's completion microtask, but not the log's I/O callback.
+		await Promise.resolve();
+		await pi.fire("agent_settled", ctx);
+		assert.equal(pi.sent.length, 0);
+		assert.deepEqual(wire.frames.at(-1), { id: "j2", kind: "job", message: '{"running":0,"pending":true,"jobs":["job-1 (shell)"]}' });
+		await delivered.promise;
+		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":true,"jobs":["job-1 (shell)"]}' });
+		await pi.fire("message_start", { message: { ...pi.sent[0]!.message, role: "custom" } });
+		await pi.fire("agent_settled", ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":2}' });
+		assert.doesNotMatch(JSON.stringify(wire.frames), /private-command/);
+	} finally { await pi.fire("session_shutdown", ctx); jobs.cleanup(); }
 });
 
 test("P-C a child job_list only sees its own session's jobs", async () => {

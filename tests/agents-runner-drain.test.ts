@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AGENT_MODE, type AgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, promptText, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 
 // Settlement drain (#2266): a child that reported unfinished background jobs
@@ -15,7 +15,7 @@ const request = (overrides: Partial<TaskRequest> = {}): TaskRequest => ({ agent:
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const job = (id: string, running: number, pending: boolean) => ({ id, kind: "job", message: JSON.stringify({ running, pending }) });
 
-function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number } = {}) {
+function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number; toolStallTimeoutMs?: number } = {}) {
 	const children: FakeChild[] = [];
 	const timers: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
 	const finishes: TaskRecord[] = [];
@@ -27,7 +27,7 @@ function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number }
 		pi: { command: "pi", args: [] },
 	};
 	const store = new TaskStore();
-	const runner = new AgentRunner(store, { maxConcurrency: 2, stallTimeoutMs: 600_000, cleanupTimeoutMs: options.cleanupTimeoutMs ?? 3_000, drainTimeoutMs: options.drainTimeoutMs ?? 2_000 }, deps, {
+	const runner = new AgentRunner(store, { maxConcurrency: 2, stallTimeoutMs: 600_000, cleanupTimeoutMs: options.cleanupTimeoutMs ?? 3_000, drainTimeoutMs: options.toolStallTimeoutMs ? undefined : options.drainTimeoutMs ?? 2_000, toolStallTimeoutMs: options.toolStallTimeoutMs }, deps, {
 		askUser: async () => ({ cancelled: true }),
 		onFinish: (task) => finishes.push(task),
 		onNotification: (_task, message) => { notifications.push(message); },
@@ -48,6 +48,199 @@ async function drained(h: ReturnType<typeof harness>) {
 	await tick();
 	return { task, child };
 }
+
+const started = (child: FakeChild) => {
+	child.emit({ type: "tool_execution_start", toolName: "bash_background", toolCallId: "b1" });
+	child.emit({ type: "tool_execution_end", toolName: "bash_background", toolCallId: "b1", isError: false });
+};
+const clear = { id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":2}' };
+
+for (const first of ["ipc", "rpc"]) {
+	test(`#3947 waits for the notice turn's settlement and reports its result (${first} first)`, async () => {
+		const h = harness({ toolStallTimeoutMs: 1_800_000 });
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		started(child);
+		if (first === "ipc") child.message(job("j1", 1, true));
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(child.child.stdin.writableEnded, false);
+		assert.deepEqual(h.timers.filter(t => !t.cancelled).map(t => t.ms), [1_800_000]);
+		if (first === "rpc") child.message(job("j1", 1, true));
+		child.message(job("j2", 0, true));
+		if (first === "ipc") child.message(clear);
+		await tick();
+		assert.equal(child.child.stdin.writableEnded, false);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "CI passed" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		if (first === "rpc") {
+			assert.equal(child.child.stdin.writableEnded, false);
+			child.message(clear);
+		}
+		assert.equal(child.child.stdin.writableEnded, true);
+		child.exit(0);
+		await tick();
+		assert.equal(h.finishes.length, 1);
+		assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+		assert.equal(h.finishes[0].result, "CI passed");
+		assert.equal(h.store.get(task.id)?.error, null);
+	});
+}
+
+for (const ordering of ["idle", "early", "late"]) {
+	test(`#4120 fallback respects IPC-only job ordering: ${ordering}`, async () => {
+		const pending = ordering !== "idle";
+		const h = harness();
+		const task = h.runner.run(request({ model: { provider: "drain", id: ordering }, fallbacks: [{ model: "backup/second" }] }));
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.store.get(task.id)?.model, "backup/second");
+		if (ordering === "early") child.message(job("j1", 1, true));
+		if (pending) child.message({ id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "fallback result" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.created(2_000).length, pending ? 1 : 0);
+		assert.equal(child.child.stdin.writableEnded, !pending);
+		if (ordering === "late") child.message(job("j3", 1, true));
+		if (pending) child.message(clear);
+		assert.equal(child.child.stdin.writableEnded, true);
+		child.exit(0);
+		await tick();
+		assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+		assert.equal(h.finishes[0].result, "fallback result");
+	});
+}
+
+test("#3947 two notice turns share one deadline and only the final matching clear publishes a result", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const settle = async (text: string) => {
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+	};
+	child.message(job("j1", 2, true));
+	await settle("waiting on two checks");
+	const deadline = h.pending(2_000)[0];
+	assert.ok(deadline);
+	child.message(job("j2", 1, true));
+	await settle("first check passed");
+	child.message({ id: "j3", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, false);
+	assert.equal(h.store.get(task.id)?.result, null);
+	await settle("both checks passed");
+	assert.equal(h.created(2_000).length, 1);
+	assert.equal(h.pending(2_000)[0], deadline);
+	assert.equal(child.child.stdin.writableEnded, false);
+	assert.equal(h.store.get(task.id)?.result, null);
+	child.message({ id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
+	assert.equal(deadline.cancelled, true);
+	assert.equal(child.child.stdin.writableEnded, true);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes.length, 1);
+	assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+	assert.equal(h.finishes[0].result, "both checks passed");
+});
+
+test("#3947 an interrupted notice turn cannot release the previous settlement", async () => {
+	const h = harness();
+	const { task, child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "r1" });
+	await tick();
+	assert.equal(h.runner.interrupt(task.id, "report now"), "interrupted");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled" });
+	child.message(clear);
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, false);
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "updated" }] }] });
+	child.emit({ type: "agent_settled" });
+	child.message({ id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, true);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].result, "updated");
+});
+
+test("#3947 a notice settlement missing its report cannot reuse a waiting response", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.message(clear);
+	child.emit({ type: "agent_settled" });
+	await tick();
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.match(h.finishes[0].error!, /without a final report/);
+	assert.equal(h.finishes[0].result, null);
+});
+
+test("#3947 a failed notice turn cannot settle on an earlier success", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "notice failed" }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	child.message(clear);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.match(h.finishes[0].error!, /notice failed/);
+	assert.match(h.finishes[0].error!, /remaining background jobs.*output not collected/);
+});
+
+test("#3947 a started job that exceeds the single deadline cannot report stale success", async () => {
+	const h = harness();
+	h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	started(child);
+	child.message(job("j1", 1, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	h.fire(2_000);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.TIMED_OUT);
+	assert.match(h.finishes[0].error!, /background job/);
+	assert.match(h.finishes[0].error!, /output not collected/);
+	assert.equal(h.finishes[0].result, null);
+});
+
+test("#3947 timeout identifies lost jobs and a continuation warns against reusing scratch", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	const jobs = ["job-1 (pnpm)", "job-2 (shell)"];
+	child.message({ id: "j2", kind: "job", message: JSON.stringify({ running: 2, pending: true, jobs }) });
+	await tick();
+	h.fire(2_000);
+	child.exit(0);
+	await tick();
+	const task = h.finishes[0];
+	assert.equal(task.status, TASK_STATUS.TIMED_OUT);
+	assert.match(task.error!, /output not collected.*job-1 \(pnpm\), job-2 \(shell\)/);
+	assert.deepEqual(task.uncollectedJobs, jobs);
+	const resumed = promptText(request({ resumeSessionPath: "/session", uncollectedJobs: task.uncollectedJobs }));
+	assert.match(resumed, /job-1 .*job-2/);
+	assert.match(resumed, /scratch.*logs/);
+	assert.equal(promptText(request()), "Map the repo");
+});
 
 test("P-B1 one bounded drain is armed, then the ordinary SIGTERM/SIGKILL timeline follows the drain expiry", async () => {
 	const h = harness();
@@ -73,8 +266,9 @@ test("P-B1 one bounded drain is armed, then the ordinary SIGTERM/SIGKILL timelin
 	child.exit(0);
 	await tick();
 	assert.equal(h.finishes.length, 1);
-	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
-	assert.equal(h.store.get(task.id)?.error, null);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.TIMED_OUT);
+	assert.match(h.store.get(task.id)?.error!, /background job/);
+	assert.equal(h.store.get(task.id)?.result, null);
 });
 
 test("P-B2 a report with nothing left ends the drain early, and only one finish follows", async () => {
@@ -154,14 +348,18 @@ test("P-B6 an invalid job report is refused and cannot open or end a drain", asy
 	}
 });
 
-test("P-B7 a child exit mid-drain settles once, with the status the settlement already produced", async () => {
+test("P-B7 a child exit mid-drain fails once without publishing the provisional report", async () => {
 	const h = harness();
 	const { task, child } = await drained(h);
 	assert.ok(h.pending(2_000).length === 1);
+	child.child.stderr.emit("data", "child diagnostic");
 	child.exit(0);
 	await tick();
 	assert.equal(h.finishes.length, 1, "exactly one finish");
-	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+	assert.match(h.store.get(task.id)?.error!, /background job/);
+	assert.equal(h.store.get(task.id)?.error, "pi exited with code 0 before background job settlement; output not collected; stderr: child diagnostic");
+	assert.equal(h.store.get(task.id)?.result, null);
 	assert.equal(h.pending(2_000).length, 0, "no drain timer is left behind to fire later");
 	assert.equal(h.created(2_000).length, 1);
 	const after = h.timers.length;
@@ -190,4 +388,54 @@ test("P-B9 a late report after the terminal state cannot reopen a drain or mutat
 	assert.equal(h.created(2_000).length, 1, "no window after the terminal state");
 	assert.equal(h.finishes.length, 1);
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
+});
+
+test("#3947 premature exit preserves safe identities without provisional success", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes.length, 1);
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.equal(h.finishes[0].result, null);
+	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-7 (gh)"]);
+	assert.match(h.finishes[0].error!, /output not collected.*job-7 \(gh\)/);
+});
+
+test("#3947 cancellation retains identities and rejects injected summaries", async () => {
+	const h = harness();
+	const { task, child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.message({ id: "j10", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh secret)"] }) });
+	h.runner.cancel(task.id);
+	child.exit(0);
+	await tick();
+	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-7 (gh)"]);
+	assert.match(h.finishes[0].error!, /output not collected.*job-7 \(gh\)/);
+	assert.doesNotMatch(h.finishes[0].error!, /secret/);
+});
+
+test("#3947 successful consumed settlement clears prior identities", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message({ id: "j9", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-7 (gh)"] }) });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	child.emit({ type: "agent_settled" });
+	child.message(clear);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+	assert.equal(h.finishes[0].error, null);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+});
+
+test("#3947 continuation preserves context and refuses malformed identities", () => {
+	const original = promptText(request({ context: "Keep context" }));
+	assert.equal(promptText(request({ context: "Keep context", uncollectedJobs: ["job-1 (gh)"] })), original);
+	assert.equal(promptText(request({ context: "Keep context", resumeSessionPath: "/session", uncollectedJobs: ["job-1 (gh secret)"] })), original);
+	const prompt = promptText(request({ context: "Keep context", resumeSessionPath: "/session", uncollectedJobs: ["job-1 (gh)"] }));
+	assert.ok(prompt.startsWith(original));
+	assert.match(prompt, /output not collected for job-1 \(gh\)/);
+	assert.match(prompt, /cannot be reattached/);
 });

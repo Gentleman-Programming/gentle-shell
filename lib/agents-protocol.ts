@@ -173,6 +173,7 @@ export interface TaskRecord {
 	thinking: string | undefined;
 	sessionPath: string | null;
 	error: string | null;
+	uncollectedJobs?: string[];
 	result: string | null;
 	lastStep: string;
 	lastActivityAt: number;

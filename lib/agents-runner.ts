@@ -16,7 +16,7 @@ import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
-import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validJobSummaries, validChildMessage, validChildQueryId, type ChildJobState } from "./agents-messaging.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
@@ -151,6 +151,7 @@ export interface TaskRequest {
 	fallbacks?: FallbackChain;
 	sessionDir: string;
 	resumeSessionPath: string | undefined;
+	uncollectedJobs?: string[];
 	env: NodeJS.ProcessEnv;
 	// Active parent MCP tools for dynamic runtime capability expansion (#1686).
 	mcpTools?: readonly string[] | string[];
@@ -267,9 +268,12 @@ interface LiveTask {
 	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
 	/** The child's last reported background-job state, if any (#2266). */
-	childJobState?: { running: number; pending: boolean };
+	childJobState?: ChildJobState;
+	jobStarted?: boolean;
+	settlements?: number;
+	runFailed?: boolean;
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
-	drain?: { status: TaskRecord["status"]; error: string | null; cancel: () => void };
+	drain?: { settled: number; status: TaskRecord["status"]; error: string | null; result: string | null; cancel: () => void };
 	quarantined: boolean;
 	nextId: number;
 	ipcClosed: boolean;
@@ -319,8 +323,8 @@ const GROUP_CONFIRM_MS = 25;
 const GROUP_CONFIRM_DEADLINE_MS = 1_000;
 const QUARANTINE_PROBE_MS = 1_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
-// One bounded drain window for a child's own background jobs at settlement (#2266).
-export const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+// Fallback for callers without a configured tool budget.
+export const DEFAULT_DRAIN_TIMEOUT_MS = 30 * 60_000;
 const QUERY_REJECTION_ERRORS = new Set([
 	"invalid child IPC frame",
 	"invalid child IPC correlation",
@@ -902,7 +906,9 @@ export class JsonLines {
 }
 
 export function promptText(request: TaskRequest): string {
-	return request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
+	const prompt = request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
+	if (!request.resumeSessionPath || !validJobSummaries(request.uncollectedJobs)) return prompt;
+	return `${prompt}\n\nPrevious session: output not collected for ${request.uncollectedJobs.join(", ")}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
 }
 
 export class AgentRunner {
@@ -1435,6 +1441,7 @@ export class AgentRunner {
 	// A finished tool call returns the task to idle silence.
 	private armStall(id: string, live: LiveTask): void {
 		live.cancelStall();
+		if (live.drain) return; // The fixed job deadline replaces the idle watchdog.
 		const tool = live.inFlightTools.values().next().value?.name;
 		const base = tool === undefined ? this.limits.stallTimeoutMs : Math.max(this.limits.toolStallTimeoutMs ?? this.limits.stallTimeoutMs, this.limits.stallTimeoutMs);
 		const now = this.deps.now();
@@ -1606,7 +1613,7 @@ export class AgentRunner {
 			// Ack before the report can open a drain that closes IPC.
 			this.acknowledge(live, parsed.frame.id, true);
 			live.childJobState = state;
-			if (live.drain && state.running === 0 && !state.pending) this.beginSettle(id, live);
+			if (live.drain && live.drain.settled === live.settlements && this.jobsCleared(live)) this.beginSettle(id, live);
 			return;
 		}
 		let query: PendingQuery | undefined;
@@ -1771,11 +1778,14 @@ export class AgentRunner {
 				}
 				continue; // Separate from store persistence, UI totals and notifications.
 			}
+			// Count even interrupted runs to stay aligned with the child extension.
+			if (event.type === TASK_EVENT.AGENT_SETTLED) live.settlements = (live.settlements ?? 0) + 1;
 			// The run an urgent message aborted ends without ending the task (S19).
 			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
 			if (event.type === TASK_EVENT.AGENT_END) {
 				live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+				live.runFailed = event.outcome === "error" || event.outcome === "aborted";
 				live.loginOnly = event.loginOnly;
 			}
 			rpc.stage = "apply";
@@ -1786,6 +1796,8 @@ export class AgentRunner {
 				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
 			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
+				// RPC can reach settlement before the first job IPC report.
+				if (event.name === "bash_background" && request.agent.tools.includes(event.name)) live.jobStarted = true;
 				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
 				const tool = { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" };
 				live.inFlightTools.set(event.callId, tool);
@@ -1865,24 +1877,37 @@ export class AgentRunner {
 		}
 	}
 
-	/**
-	 * Settles a task, but when the child still reports running background jobs
-	 * (#2266) it grants one bounded drain window first so the jobs can finish;
-	 * the drain ends early when the child reports nothing left.
-	 */
-	private settleOrDrain(id: string, status: TaskRecord["status"], error: string | null, live: LiveTask): void {
-		if (live.drain || live.terminal) return;
+	private jobsCleared(live: LiveTask): boolean {
 		const state = live.childJobState;
-		// No child job work, or the child already reports none: settle as before.
-		if (!state || (state.running === 0 && !state.pending)) {
+		if (!state) return !live.jobStarted;
+		if (state.running || state.pending) return false;
+		// A clear can overtake stdout. Match it to the corresponding RPC
+		// settlement, never an earlier "waiting" response.
+		return state.settled === undefined ? !live.jobStarted : state.settled === live.settlements;
+	}
+
+	private settleOrDrain(id: string, status: TaskRecord["status"], error: string | null, live: LiveTask): void {
+		if (live.terminal) return;
+		if (this.jobsCleared(live)) {
 			this.settleOrderly(id, status, error);
 			return;
 		}
-		// One bounded extension: the child keeps running its jobs, and the drain
-		// ends early on a report with nothing left. A late report cannot re-open it.
-		const cancel = this.deps.schedule(() => this.beginSettle(id, live), this.limits.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
-		live.drain = { status, error, cancel };
-		if (this.store.get(id)?.status === TASK_STATUS.RUNNING) this.store.update(id, { lastStep: "draining background jobs" });
+		if (live.runFailed) {
+			this.settleOrderly(id, TASK_STATUS.FAILED, `${error ?? "assistant run failed"}; shutting down remaining background jobs; output not collected`);
+			return;
+		}
+		// Update the provisional outcome without extending the original deadline.
+		const budget = this.limits.drainTimeoutMs ?? Math.max(this.limits.stallTimeoutMs, this.limits.toolStallTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
+		const cancel = live.drain?.cancel ?? this.deps.schedule(() => {
+			if (!live.drain || this.live.get(id) !== live) return;
+			this.store.update(id, { result: null });
+			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline; output not collected");
+		}, budget);
+		const task = this.store.get(id);
+		live.drain = { settled: live.settlements ?? 0, status, error, cancel, result: task?.result ?? null };
+		// The next settlement must supply its own outcome. Keep this one private
+		// until a matching IPC clear confirms that it was the final run.
+		if (task?.status === TASK_STATUS.RUNNING) this.store.update(id, { lastStep: "draining background jobs", result: null, error: null });
 	}
 
 	private beginSettle(id: string, live: LiveTask): void {
@@ -1890,6 +1915,7 @@ export class AgentRunner {
 		if (!drain || this.live.get(id) !== live) return;
 		live.drain = undefined;
 		drain.cancel();
+		this.store.update(id, { result: drain.result });
 		this.settleOrderly(id, drain.status, drain.error);
 	}
 
@@ -2046,10 +2072,11 @@ export class AgentRunner {
 		if (!live) return;
 		live.childExit = code;
 		live.childExitSignal = signal ?? null;
-		// A child that exits mid-drain still settles on the run agent_settled already
-		// produced; the ordinary orderly shutdown then owns the exit.
-		if (live.drain) this.beginSettle(id, live);
 		const exitDesc = formatChildExit(code, signal);
+		if (live.drain) {
+			this.store.update(id, { result: null });
+			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement; output not collected${this.stderrSuffix(live)}`);
+		}
 		if (this.groupExists(live)) {
 			if (!live.terminal) this.requestStop(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before agent_settled${this.stderrSuffix(live)}`);
 			else if (live.quarantined) live.cancelGrace = this.deps.schedule(() => this.awaitQuarantinedGroup(id, live), QUARANTINE_PROBE_MS);
@@ -2090,7 +2117,12 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done" });
+		const uncollectedJobs = status !== TASK_STATUS.COMPLETED ? live?.childJobState?.jobs : undefined;
+		if (uncollectedJobs) {
+			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
+			error = `${reason}: ${uncollectedJobs.join(", ")}`;
+		}
+		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done", ...(uncollectedJobs && { uncollectedJobs }) });
 		if (finished) {
 			if (live) this.checkObservationGrant(live);
 			const buffer = live?.observations;

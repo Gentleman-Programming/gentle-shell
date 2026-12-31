@@ -108,15 +108,19 @@ function isWindowsSid(value: string): boolean {
 }
 
 export function validatePrivateWindowsDacl(dacl: string, user: string, protectedDacl: boolean, localAdministratorSid?: string): void {
+	const aces = [...dacl.matchAll(/\(([^()]*)\)/g)].map((match) => match[1]!.split(";"));
+	// Structural pass first, using the same ACE extraction the semantic loop below uses: a
+	// non-six-field ACE reports ace-shape even when the DACL is also unprotected or an earlier
+	// ACE fails a semantic check. Diagnostic precedence only — callers that classify repairs
+	// treat every WindowsDaclValidationError alike, so no classification outcome changes.
+	for (const ace of aces) if (ace.length !== 6) throw new WindowsDaclValidationError("ace-shape");
 	if (protectedDacl && !dacl.startsWith("D:P")) throw new WindowsDaclValidationError("protection");
 	const trustees = new Map([[user.toUpperCase(), "user"], [WINDOWS_SYSTEM, "system"], ["SY", "system"], [WINDOWS_ADMINISTRATORS, "administrators"], ["BA", "administrators"]]);
 	if (isWindowsSid(user) && localAdministratorSid !== undefined && isWindowsSid(localAdministratorSid) && user.toUpperCase() === localAdministratorSid.toUpperCase()) trustees.set("LA", "user");
-	const aces = [...dacl.matchAll(/\(([^()]*)\)/g)].map((match) => match[1]!.split(";"));
 	const expectedFlags = protectedDacl ? "OICI" : "ID";
 	const granted = new Set<string>();
 	for (const ace of aces) {
 		const trustee = trustees.get(ace[5]?.toUpperCase() ?? "");
-		if (ace.length !== 6) throw new WindowsDaclValidationError("ace-shape");
 		if (ace[0] !== "A") throw new WindowsDaclValidationError("ace-type");
 		if (ace[1] !== expectedFlags) throw new WindowsDaclValidationError("ace-flags");
 		if (ace[2] !== "FA") throw new WindowsDaclValidationError("ace-rights");
@@ -250,6 +254,27 @@ function privateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl
 	assertPrivateWindowsDacl(path, kind, protectedDacl, windowsIdentity);
 }
 
+function isStructurallyValidWindowsDacl(dacl: string): boolean {
+	if (!dacl.startsWith("D:")) return false;
+	let index = 2;
+	// SDDL emits DACL control flags in canonical order: P, AR, AI.
+	for (const flag of ["P", "AR", "AI"]) {
+		if (dacl.startsWith(flag, index)) index += flag.length;
+	}
+	while (index < dacl.length) {
+		if (dacl[index] !== "(") return false;
+		let depth = 0;
+		do {
+			const character = dacl[index++];
+			if (character === "(") depth++;
+			else if (character === ")") depth--;
+			if (depth < 0) return false;
+		} while (index < dacl.length && depth > 0);
+		if (depth !== 0) return false;
+	}
+	return true;
+}
+
 function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false): WindowsAclIdentity | undefined {
 	const boundary = [commonDir, join(commonDir, "gentle-ai"), join(commonDir, "gentle-ai", "candidate-views")];
 	if (testingWindowsAclAuthority !== undefined) {
@@ -258,18 +283,30 @@ function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false
 	}
 	if (!enforce) return assertWindowsAclObservations(boundary.map(path => ({ path, kind: "directory", protectedDacl: true })));
 	// Take the identity from the same probe that later reads owners and DACLs
-	// back, so enforcement never compares two different identity sources. The
-	// DACLs are not validated yet: this boundary is about to rewrite them.
+	// back, so enforcement never compares two different identity sources, and
+	// classify every fresh DACL before any setter runs (see below).
 	const snapshot = windowsAclProbe(boundary.map(path => ({ path, kind: "directory" })));
 	const identity = { user: snapshot.user, localAdministrator: snapshot.localAdministrator };
 	for (const entry of snapshot.entries) validatePrivateWindowsOwner(entry.owner, identity.user);
-	// #3676: rewriting an inheritable DACL makes Windows re-propagate it through every descendant
+	// #3676/#3580: rewriting an inheritable DACL makes Windows re-propagate it through every descendant
 	// (the whole Git common directory), which times out on large repositories. A DACL this probe
-	// already read back as exactly private is the state enforcement would write, so it is kept.
+	// already read back as exactly private is the state enforcement would write, so it is kept and the
+	// setter never runs for it. A well-formed DACL that fails the exact rules is repaired below (with
+	// fresh post-write validation inside enforcePrivateWindowsDacl) — including an "ace-shape"
+	// validation failure (an ACE that is not six fields), which is well-formed SDDL enforcement
+	// exists to repair. Only a structurally malformed DACL observation — a string that cannot parse
+	// as an SDDL DACL of canonical control flags (P, AR, AI) followed by balanced parenthesized ACE
+	// groups at any depth (e.g. nested conditional ACEs), or a non-validation error — fails here,
+	// before any boundary is rewritten.
+	const repairs: string[] = [];
 	for (const entry of snapshot.entries) {
-		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); continue; } catch { /* Not private yet: enforce it below. */ }
-		enforcePrivateWindowsDacl(boundary[entry.index]!, identity);
+		if (!isStructurallyValidWindowsDacl(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
+		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); } catch (error) {
+			if (!(error instanceof WindowsDaclValidationError)) throw error;
+			repairs.push(boundary[entry.index]!);
+		}
 	}
+	for (const path of repairs) enforcePrivateWindowsDacl(path, identity);
 	return identity;
 }
 

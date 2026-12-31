@@ -161,6 +161,22 @@ test("private candidate owner reports bounded Windows DACL mismatch reasons", ()
 	}
 });
 
+test("private candidate owner reports ace-shape before protection or semantic mismatch reasons", () => {
+	const aceShape = (error: unknown) => error instanceof WindowsDaclValidationError && error.reason === "ace-shape" && error.message === "Windows DACL validation failed: ace-shape";
+	// Unprotected five-field ACE: structural field count outranks the protection check (was "protection").
+	assert.throws(() => validatePrivateWindowsDacl("D:(A;OICI;FA;;SY)", "S-1-5-21-1", true), aceShape);
+	// Protected DACL whose first ACE fails semantically (ace-flags) and a later ACE is five-field:
+	// the separate structural pass still reports ace-shape first (was "ace-flags").
+	assert.throws(() => validatePrivateWindowsDacl("D:P(A;OI;FA;;;S-1-5-21-1)(A;OICI;FA;;SY)(A;OICI;FA;;;BA)", "S-1-5-21-1", true), aceShape);
+	// Protected DACL with valid ACEs before the five-field ACE: ace-shape (already the reason today).
+	assert.throws(() => validatePrivateWindowsDacl("D:P(A;OICI;FA;;;S-1-5-21-1)(A;OICI;FA;;SY)(A;OICI;FA;;;BA)", "S-1-5-21-1", true), aceShape);
+	// All-six-field inputs keep today's reasons: protection and semantic checks are unchanged.
+	assert.throws(() => validatePrivateWindowsDacl("D:(A;OICI;FA;;;S-1-5-21-1)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "S-1-5-21-1", true),
+		(error: unknown) => error instanceof WindowsDaclValidationError && error.reason === "protection");
+	assert.throws(() => validatePrivateWindowsDacl("D:P(A;OI;FA;;;S-1-5-21-1)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "S-1-5-21-1", true),
+		(error: unknown) => error instanceof WindowsDaclValidationError && error.reason === "ace-flags");
+});
+
 test("private candidate owner reports bounded Windows DACL mismatch reasons for trustees", () => {
 	const dacl = "D:P(A;OICI;FA;;;S-1-5-21-1)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 	for (const [trustee, classification] of [["OW", "OW"], ["CO", "CO"], ["BU", "BU"], ["AU", "AU"], ["WD", "WD"], ["LA", "LA"], ["S-1-5-21-999-888-777-666", "sid"], ["unknown", "other"], ["", "missing"]] as const) {

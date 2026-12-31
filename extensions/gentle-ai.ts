@@ -12224,7 +12224,12 @@ async function executeReviewControllerOperationImpl(
 				"Operation: RECOVER",
 				`Provider-selected disposition: ${status.actionDisposition}`,
 				...(escalated
-					? ["Native derives its own binding; actor/reason/maintainer authorization omitted."]
+					? [
+						"Native derives its own binding; actor/reason/maintainer authorization omitted.",
+						`Predecessor lineage: ${String(input.predecessorLineage)}`,
+						`Predecessor revision: ${String(input.expectedPredecessorRevision)}`,
+						`Target identity: ${status.targetIdentity}`,
+					]
 					: ["Exact published authorization binding:", recoverAuthorization!]),
 				`The native command creates one auditable successor authority (${String(input.successorLineage)}) for this exact predecessor and target identity; the predecessor stays untouched.`,
 			].join("\n"),

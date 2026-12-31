@@ -681,7 +681,29 @@ test("escalated RECOVER commits without actor/reason and forwards no maintainer 
 	assert.equal("maintainerAuthorization" in requests[0]!, false);
 	assert.equal(prompts.length, 1);
 	assert.doesNotMatch(prompts[0]!, /^actor=/m);
+	assert.doesNotMatch(prompts[0]!, /review-recovery-authorization/);
 	assert.match(prompts[0]!, /derives its own/);
+	const promptLines = prompts[0]!.split("\n");
+	assert.ok(promptLines.includes("Predecessor lineage: predecessor"), "escalated confirmation must show the predecessor lineage");
+	assert.ok(promptLines.includes("Predecessor revision: revision-1"), "escalated confirmation must show the predecessor revision");
+	assert.ok(promptLines.includes(`Target identity: ${SHA}`), "escalated confirmation must show the target identity");
+});
+
+test("non-escalated RECOVER confirmation still shows the published authorization binding", async () => {
+	const prompts: string[] = [];
+	const native = {
+		targetStatus: async () => recoveryStatus(),
+		recover: async () => ({ record: { schema: "gentle-ai.review-recovery/v1", lineage: "successor" } }),
+	} as unknown as import("../lib/native-review-cli.ts").NativeReviewCli;
+	const recording = { ...interactiveContext(true), ui: { confirm: async (_title: string, body: string) => { prompts.push(body); return true; } } } as unknown as ExtensionContext;
+	const input = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor", disposition: "invalidated", actor: "maintainer", reason: "recover authority" };
+	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(input) }, process.cwd(), native, undefined, undefined, recording);
+	assert.equal(result.mutation_outcome, "committed");
+	assert.equal(prompts.length, 1);
+	assert.match(prompts[0]!, /^Exact published authorization binding:$/m);
+	assert.ok(prompts[0]!.includes("gentle-ai.review-recovery-authorization/v1\npredecessor_lineage=predecessor\npredecessor_revision=revision-1\ntarget_identity="));
+	assert.match(prompts[0]!, /^actor=maintainer$/m);
+	assert.match(prompts[0]!, /^reason=recover authority$/m);
 });
 
 test("escalated RECOVER strips caller actor/reason instead of forwarding them (#3635)", async () => {

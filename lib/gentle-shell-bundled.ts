@@ -343,11 +343,26 @@ export type EngramProbe = { kind: "refused" } | { kind: "unknown" } | { kind: "l
 // see it verified before Pi starts, or memory is disabled for that launch.
 export type EngramStartup = { policy: "allow" | "disabled"; notice?: string; url?: string; spawn?: true };
 
-// Without an invalid policy or an explicit Engram selection, the default
-// endpoint may be probed; an explicit selection is never contacted.
+// The explicit selections that block probing the default endpoint. A
+// persisted ENGRAM_URL naming exactly that endpoint (#3740) is the one
+// exception: the probe only ever contacts the default endpoint, so exempting
+// it adds no implicit contact beyond the endpoint Shell probes anyway, and
+// /compatibility evidence still decides reuse. Every other explicit
+// selection still blocks, and is named in the disabled notice.
+function blockingEngramSelections(env: Env): string[] {
+	return ENGRAM_SELECTIONS.filter((key) => Boolean(env[key]?.trim()) && !(key === "ENGRAM_URL" && env.ENGRAM_URL === ENGRAM_DEFAULT_URL));
+}
+
+function engramSelectionNotice(blocking: string[]): string {
+	const names = blocking.join(", ");
+	return `Engram memory disabled because ${names} ${blocking.length === 1 ? "is" : "are"} set in the environment; unset ${names} to let Shell manage the endpoint, then restart Shell. Shell rechecks on every launch and remains usable without memory.`;
+}
+
+// Without an invalid policy or a blocking explicit Engram selection, the
+// default endpoint may be probed; any other explicit selection is never contacted.
 export function engramProbeAllowed(env: Env): boolean {
 	const policy = env.ENGRAM_STARTUP_POLICY;
-	return (policy === undefined || policy === "allow") && !ENGRAM_SELECTIONS.some((key) => Boolean(env[key]?.trim()));
+	return (policy === undefined || policy === "allow") && blockingEngramSelections(env).length === 0;
 }
 
 // Evidence only: never run an executable, open SQLite or infer compatibility
@@ -357,7 +372,13 @@ export function engramProbeAllowed(env: Env): boolean {
 // (`userVersion`) shows a newer schema than that core's. A listener that does
 // not verify is never replaced. A server version only selects the wording.
 export function classifyEngramStartup(input: { env: Env; endpoint: EngramProbe; core: boolean; coreVersion: string; userVersion?: number }): EngramStartup {
-	if (!engramProbeAllowed(input.env)) return { policy: "disabled", notice: ENGRAM_RECOVERY_NOTICE };
+	if (!engramProbeAllowed(input.env)) {
+		const policy = input.env.ENGRAM_STARTUP_POLICY;
+		const blocking = blockingEngramSelections(input.env);
+		const notice = (policy === undefined || policy === "allow") && blocking.length > 0 ? engramSelectionNotice(blocking) : ENGRAM_RECOVERY_NOTICE;
+		return { policy: "disabled", notice };
+	}
+
 	const endpoint = input.endpoint;
 	if (endpoint.kind === "listening" && endpoint.compatible) return { policy: "allow", url: ENGRAM_DEFAULT_URL };
 	if (endpoint.kind === "refused") {

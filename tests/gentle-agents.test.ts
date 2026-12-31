@@ -6082,6 +6082,159 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
+for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only", "verify-read", "confirm-read", "retry-read", "advanced", "advanced-on-retry"] as const) {
+	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
+		const { pi, fire, tools } = fakePi();
+		const profile = liveProfile(`history-race-${scenario}`);
+		const dir = historyDir(home, profile);
+		const running: TaskRecord = { id: "race", agent: "explore", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: "owner", status: TASK_STATUS.RUNNING, createdAt: 1, startedAt: 1, endedAt: null, model: "m", thinking: undefined, sessionPath: null, error: null, result: null, lastStep: "working", lastActivityAt: 1, turns: 0, toolCalls: 0, tokens: 0, cost: 0 };
+		await saveTask(dir, running, emptyThread());
+		const done = { ...running, status: TASK_STATUS.COMPLETED, endedAt: 10, result: "final" };
+		const thread = applyTaskEvent(emptyThread(), { type: TASK_EVENT.TEXT, text: "final" });
+		let store: TaskStore | undefined;
+		let completion: Promise<void> | undefined;
+		const get = TaskStore.prototype.get;
+		t.mock.method(TaskStore.prototype, "get", function (this: TaskStore, id: string) {
+			// Resume has read the running snapshot and is checking for live tasks.
+			if (id === running.id && !store) {
+				store = this;
+				if (scenario === "completed") completion = saveTask(dir, done, thread);
+				if (scenario === "advanced") completion = saveTask(dir, running, thread);
+			}
+			return get.call(this, id);
+		});
+		gentleAgents(pi, {}, { ...deps().deps, agentHome: profile });
+		const { ctx } = fakeContext();
+		ctx.sessionManager.getSessionId = () => running.parentSessionId;
+		const active = scenario === "replaced" ? fakeContext().ctx : ctx;
+		active.sessionManager.getSessionId = () => running.parentSessionId;
+		const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+		const write = fs.writeFile;
+		const target = join(dir, "race.json");
+		let intercepted = false;
+		const read = fs.readFile;
+		let readFailures = 0;
+		let confirmed = false;
+		const retryable = scenario === "read-only" || scenario === "advanced-on-retry" || scenario.endsWith("-read");
+		const outage = t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+			if (args[0] === target && store) {
+				if (scenario === "verify-read" || (intercepted && scenario === "confirm-read") || (confirmed && scenario === "retry-read")) {
+					readFailures++;
+					throw Object.assign(new Error("temporary read failure"), { code: "EIO" });
+				}
+				if (intercepted) confirmed = true;
+			}
+			return read(...args);
+		});
+		const fault = t.mock.method(fs, "writeFile", async (...args: Parameters<typeof write>) => {
+			if (completion || !String(args[0]).startsWith(`${target}.`)) return write(...args);
+			// The reconciliation owns the queue now. Change the activation before
+			// rename or simulate a separate process updating the file during I/O.
+			await write(...args);
+			if (scenario === "replaced") {
+				await fire("session_start", active, { reason: "new" });
+				intercepted = true;
+				return;
+			}
+			if (scenario === "missing") rmSync(target);
+			else if (scenario === "write-failed") writeFileSync(target, JSON.stringify({ task: done, thread }));
+			intercepted = true;
+			throw new Error("interrupted write");
+		});
+		syncBuiltinESMExports();
+		try {
+			await fire("session_start", ctx, { reason: "resume" });
+			const list = await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
+			if (retryable || scenario === "advanced") {
+				assert.match(toolText(list), /race.*recovery pending/i);
+				const status = await tools.get("subagent_status")!.execute("status", { task_id: running.id }, undefined, undefined, ctx);
+				assert.match(toolText(status), /recovery pending/i);
+			}
+			await completion;
+		} finally {
+			fault.mock.restore();
+			outage.mock.restore();
+			syncBuiltinESMExports();
+		}
+		const disk = await loadStoredTask(dir, running.id);
+		assert.ok(store, "store captured");
+		assert.deepEqual(readdirSync(dir).filter(name => name.endsWith(".tmp")), []);
+		if (scenario === "completed" || scenario === "advanced") assert.ok(completion);
+		else if (scenario !== "verify-read") assert.ok(intercepted, "reconciliation reached the queued write");
+		if (scenario.endsWith("-read")) assert.ok(readFailures > 0, "read fault reached");
+		if (scenario === "completed" || scenario === "write-failed") {
+			assert.equal(disk?.task.status, TASK_STATUS.COMPLETED);
+			assert.equal(disk?.task.result, "final");
+			assert.equal(disk?.task.endedAt, 10);
+			assert.equal(disk?.task.error, null);
+			assert.deepEqual(disk?.thread.items, thread.items);
+			assert.equal(store.get(running.id)?.result, "final");
+			assert.deepEqual(store.thread(running.id).items, thread.items);
+		} else {
+			assert.equal(disk?.task.status, scenario === "missing" ? undefined : TASK_STATUS.RUNNING);
+			assert.equal(store.get(running.id), undefined);
+			if (scenario === "advanced") {
+				assert.deepEqual(disk?.thread.items, thread.items);
+				await saveTask(dir, done, thread);
+				const list = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
+				assert.doesNotMatch(toolText(list), /recovery pending/i);
+				assert.equal(store.get(running.id)?.result, "final");
+			}
+			if (scenario === "advanced-on-retry") {
+				await saveTask(dir, running, thread);
+				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
+				assert.match(toolText(retry), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.RUNNING);
+				assert.equal(store.get(running.id), undefined);
+				await saveTask(dir, done, thread);
+				const status = await tools.get("subagent_status")!.execute("status", { task_id: running.id }, undefined, undefined, ctx);
+				assert.doesNotMatch(toolText(status), /recovery pending/i);
+				assert.equal(store.get(running.id)?.result, "final");
+			} else if (retryable) {
+				// Even an unchanged file can still belong to an independent writer.
+				const check = await tools.get("subagent_list_tasks")!.execute("check", {}, undefined, undefined, ctx);
+				assert.match(toolText(check), /recovery pending/i);
+				const status = await tools.get("subagent_status")!.execute("check-id", { task_id: running.id }, undefined, undefined, ctx);
+				assert.match(toolText(status), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.RUNNING);
+				assert.equal(store.get(running.id), undefined);
+				await fire("session_start", ctx, { reason: "resume" });
+				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
+				assert.match(toolText(retry), /interrupted/);
+				assert.doesNotMatch(toolText(retry), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.FAILED);
+			}
+		}
+		await fire("session_shutdown", active);
+	});
+}
+
+test("history reconciliation reports an unreadable first lookup without claiming session ownership", async (t) => {
+	const { pi, fire, tools } = fakePi();
+	const profile = liveProfile("history-first-lookup");
+	gentleAgents(pi, {}, { ...deps().deps, agentHome: profile });
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx, { reason: "new" });
+	const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+	const read = fs.readFile;
+	const fault = t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+		if (args[0] === join(historyDir(home, profile), "probe.json")) throw Object.assign(new Error("private"), { code: "EIO" });
+		return read(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		const status = await tools.get("subagent_status")!.execute("status", { task_id: "probe" }, undefined, undefined, ctx);
+		assert.match(toolText(status), /cannot read task history/i);
+		assert.doesNotMatch(toolText(status), /private|no task/i);
+		const list = await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
+		assert.doesNotMatch(toolText(list), /probe/);
+	} finally {
+		fault.mock.restore();
+		syncBuiltinESMExports();
+		await fire("session_shutdown", ctx);
+	}
+});
+
 test("a resumed session reconciles an interrupted task before publishing restored history (#1741)", async (t) => {
 	const { pi, fire } = fakePi();
 	const harness = deps();

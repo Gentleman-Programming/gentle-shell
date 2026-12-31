@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { emptyThread, isFinished, type TaskRecord, type TaskThread } from "./agents-protocol.ts";
 
 // Gentle Agents history: one JSON file per finished task, written by the
@@ -50,39 +51,83 @@ function parseStored(text: string): StoredTask | undefined {
 // stale launch record land after the terminal one (#1741).
 const pendingWrites = new Map<string, Promise<void>>();
 
-export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Promise<void> {
-	let target: string;
-	try {
-		target = fileFor(dir, task.id);
-	} catch (error) {
-		return Promise.reject(error);
-	}
+function enqueue<T>(target: string, operation: () => Promise<T>): Promise<T> {
 	const previous = pendingWrites.get(target) ?? Promise.resolve();
-	const write = previous.catch(() => {}).then(() => writeTask(dir, target, task, thread));
-	const settled = write.catch(() => {});
+	const write = previous.then(operation);
+	const settled = write.then(() => {}, () => {});
 	pendingWrites.set(target, settled);
 	void settled.then(() => { if (pendingWrites.get(target) === settled) pendingWrites.delete(target); });
 	return write;
 }
 
-async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
+export async function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Promise<void> {
+	const target = fileFor(dir, task.id);
+	return enqueue(target, () => writeTask(dir, target, task, thread));
+}
+
+// Check inside the same process-local queue as launch and completion saves.
+// A later read outside the queue could still miss an already queued completion.
+export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | "pending" | "advanced" | undefined> {
+	const target = fileFor(dir, snapshot.task.id);
+	return enqueue(target, async () => {
+		if (!owns()) return undefined;
+		const readCurrent = async () => {
+			const record = await readRecoveryTask(dir, snapshot.task.id);
+			if (!owns()) return undefined;
+			if (record === "unreadable") return "pending" as const;
+			return record && record.task.id === snapshot.task.id &&
+				record.task.parentSessionId === snapshot.task.parentSessionId && record.task.createdAt === snapshot.task.createdAt
+				? record : undefined;
+		};
+		const current = await readCurrent();
+		if (!current || current === "pending") return current;
+		if (isFinished(current.task.status)) return current;
+		if (!isDeepStrictEqual(current, snapshot)) return "advanced";
+		try {
+			await writeTask(dir, target, interrupted, snapshot.thread, owns);
+		} catch {
+			// Never publish a synthetic failure that did not reach disk.
+			const latest = await readCurrent();
+			if (latest === "pending") return latest;
+			if (latest && isFinished(latest.task.status)) return latest;
+			if (!latest) return undefined;
+			return isDeepStrictEqual(latest, snapshot) ? "pending" : "advanced";
+		}
+		return owns() ? { task: interrupted, thread: snapshot.thread } : undefined;
+	});
+}
+
+async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread, owns?: () => boolean): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 	// Older readers ignore workspace bindings. Keep their result view usable
 	// without exposing a continuation they cannot validate.
 	const stored = task.confirmedWorkspace === undefined ? { task, thread }
 		: { task: { ...task, sessionPath: null }, thread, confirmedSessionPath: task.sessionPath };
-	await writeFile(temp, JSON.stringify(stored), "utf8");
-	await rename(temp, target);
+	let published = false;
+	try {
+		await writeFile(temp, JSON.stringify(stored), "utf8");
+		if (owns && !owns()) return;
+		await rename(temp, target);
+		published = true;
+	} finally {
+		if (!published) await rm(temp, { force: true }).catch(() => {});
+	}
+}
+
+// Recovery must distinguish a removed file from a temporary loss of access.
+export async function readRecoveryTask(dir: string, id: string): Promise<StoredTask | "unreadable" | undefined> {
+	if (!SAFE_ID.test(id)) return undefined;
+	try {
+		return parseStored(await readFile(fileFor(dir, id), "utf8")) ?? "unreadable";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : "unreadable";
+	}
 }
 
 export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {
-	if (!SAFE_ID.test(id)) return undefined;
-	try {
-		return parseStored(await readFile(fileFor(dir, id), "utf8"));
-	} catch {
-		return undefined;
-	}
+	const record = await readRecoveryTask(dir, id);
+	return record === "unreadable" ? undefined : record;
 }
 
 async function listFiles(dir: string): Promise<string[]> {

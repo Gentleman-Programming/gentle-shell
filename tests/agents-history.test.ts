@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask } from "../lib/agents-history.ts";
+import { historyDir, loadHistory, loadStoredTask, pruneHistory, reconcileInterrupted, saveTask } from "../lib/agents-history.ts";
 import { applyTaskEvent, emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 
 // Gentle Agents history: JSON per task, async, lazy, pruned by count.
@@ -98,6 +98,22 @@ test("pruneHistory preserves in-flight unfinished tasks regardless of history ca
 	assert.ok(remaining.some((entry) => entry.task.id === "inflight"), "in-flight task is preserved");
 	assert.ok(remaining.some((entry) => entry.task.id === "c2"), "newest completed task is preserved");
 	assert.ok(!remaining.some((entry) => entry.task.id === "c1"), "older completed task is pruned");
+});
+
+test("reconciliation skips a newer running snapshot and its thread", async () => {
+	const folder = join(root, "newer-progress");
+	const running = { ...task("race", 1), status: TASK_STATUS.RUNNING, endedAt: null, result: null };
+	await saveTask(folder, running, emptyThread());
+	const snapshot = await loadStoredTask(folder, running.id);
+	assert.ok(snapshot);
+	const progress = applyTaskEvent(emptyThread(), { type: TASK_EVENT.TEXT, text: "still working" });
+	const write = saveTask(folder, running, progress);
+	const result = await reconcileInterrupted(folder, snapshot, { ...running, status: TASK_STATUS.FAILED }, () => true);
+	await write;
+	assert.equal(result, "advanced");
+	const disk = await loadStoredTask(folder, running.id);
+	assert.equal(disk?.task.status, TASK_STATUS.RUNNING);
+	assert.deepEqual(disk?.thread.items, progress.items);
 });
 
 test("concurrent saves of one task land on disk in call order, so a later terminal write always wins", async () => {

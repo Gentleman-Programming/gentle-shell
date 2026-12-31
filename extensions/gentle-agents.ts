@@ -56,7 +56,7 @@ import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveS
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
+import { historyDir, loadHistory, readRecoveryTask, pruneHistory, reconcileInterrupted, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -865,6 +865,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const restoredTaskIds = new Set<string>();
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
+	let historyActivation = 0;
+	const pendingRecovery = new Map<string, number>();
+	const recoveryNotice = (id: string) => `Task ${id}: history recovery pending. Check again for a final result. If the writer stopped, check storage access and resume the session to retry recovery.`;
+	const unreadableHistory = () => text("Error: cannot read task history. Check storage access and retry by ID.", { error: "history unavailable" });
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
 	// The session that owns the Agents widget, so a click on an agent row opens its /gentle:agents view.
@@ -2500,7 +2504,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// when the parent process was abruptly terminated (kill -9, host reboot,
 	// OOM). When loaded into a new process where it has no live runner, it is
 	// reconciled into a terminal failed state and updated on disk (#1741).
-	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
+	const reconcileStored = async (stored: StoredTask, owns: () => boolean): Promise<StoredTask | undefined> => {
 		if (isFinished(stored.task.status)) return stored;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
@@ -2509,20 +2513,43 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
-		try { await saveTask(tasksDir, reconciledTask, stored.thread); } catch { /* best effort */ }
-		return { task: reconciledTask, thread: stored.thread };
+		try {
+			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, () => owns() && !pendingRecovery.has(stored.task.id));
+			if (result !== "pending" && result !== "advanced") return result;
+			if (owns()) {
+				const first = pendingRecovery.size === 0;
+				pendingRecovery.set(stored.task.id, stored.task.createdAt);
+				if (first) ui?.notify(recoveryNotice(stored.task.id), "warning");
+			}
+			return undefined;
+		}
+		catch { return undefined; }
 	};
 
 	// Tasks from earlier sessions come back from disk on demand.
-	const resolveTask = async (id: string): Promise<TaskRecord | undefined> => {
+	const resolveTask = async (id: string): Promise<TaskRecord | "unreadable" | undefined> => {
 		const live = store.get(id);
 		if (live && !restoredTaskIds.has(id)) return live;
-		const stored = await loadStoredTask(tasksDir, id);
+		const activation = historyActivation;
+		const owns = () => activation === historyActivation && !ownedTaskIds.has(id);
+		const stored = await readRecoveryTask(tasksDir, id);
+		if (!owns()) return undefined;
+		const pending = pendingRecovery.get(id);
+		if (stored === "unreadable") return pending !== undefined ? undefined : live ?? "unreadable";
+		if (pending !== undefined && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pending)) {
+			pendingRecovery.delete(id);
+			return undefined;
+		}
 		if (stored) {
-			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
+			if (stored.task.id !== id) return undefined;
+			// Even unchanged history cannot prove a different writer has stopped.
+			// A pending lookup may observe completion, never author an interruption.
+			if (!isFinished(stored.task.status) && (pending !== undefined || stored.task.parentSessionId !== activeSessionId())) {
 				return undefined;
 			}
-			const reconciled = await reconcileStored(stored);
+			const reconciled = await reconcileStored(stored, () => owns() && stored.task.parentSessionId === activeSessionId());
+			if (!reconciled || !owns()) return undefined;
+			pendingRecovery.delete(id);
 			restoredTaskIds.add(reconciled.task.id);
 			store.restore(reconciled.task, reconciled.thread);
 			store.update(reconciled.task.id, reconciled.task);
@@ -2534,6 +2561,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A guessed id ("1") leads back to real ids instead of a dead end, so the
 	// parent retries the same call rather than re-summarizing it (gentle-shell#1713).
 	const unknownTask = (id: unknown, ctx: ExtensionContext | undefined) => {
+		if (pendingRecovery.has(String(id)) && ctx?.sessionManager === sessions) return text(recoveryNotice(String(id)), { error: "history recovery pending" });
 		const recent = [...store.list(ctx?.sessionManager?.getSessionId() ?? "")].sort((a, b) => b.createdAt - a.createdAt).slice(0, 5);
 		const hint = recent.length ? ` Recent task ids: ${recent.map((task) => `${task.id} (${task.agent})`).join(", ")}.` : "";
 		return text(`Error: no task ${String(id)}.${hint}`, { error: "unknown task" });
@@ -2547,6 +2575,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// non-cancellable (ownedTaskIds never gained the id either way) and is
 	// skipped if the id is somehow already live.
 	const restoreSessionHistory = async (ctx: ExtensionContext, sessionId: string): Promise<void> => {
+		const activation = historyActivation;
+		const current = () => activation === historyActivation && ctx.sessionManager.getSessionId() === sessionId;
 		let history: Awaited<ReturnType<typeof loadHistory>>;
 		try {
 			history = await loadHistory(tasksDir);
@@ -2558,13 +2588,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		try {
 			// The session may have moved on while disk was read; a stale restore
 			// must never land in the wrong session's store.
-			if (ctx.sessionManager.getSessionId() !== sessionId) return;
+			if (!current()) return;
 			// An in-flight record has no live runner here, so it is reconciled
 			// before the widget or store can show it as still running (#1741).
 			const own = history.filter(({ task }) => task.parentSessionId === sessionId && !store.get(task.id));
-			const reconciled = await Promise.all(own.map(reconcileStored));
-			if (ctx.sessionManager.getSessionId() !== sessionId) return;
-			for (const { task, thread } of reconciled) {
+			const reconciled = await Promise.all(own.map(entry => reconcileStored(entry, () => current() && !store.get(entry.task.id))));
+			if (!current()) return;
+			for (const entry of reconciled) {
+				if (!entry) continue;
+				const { task, thread } = entry;
 				if (store.restore(task, thread)) restoredTaskIds.add(task.id);
 			}
 		} catch { /* Partial history is acceptable; the live session keeps running. */ }
@@ -3798,11 +3830,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	tool("status", "Report the status of one subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
+		if (task === "unreadable") return unreadableHistory();
 		return task ? text(describeTask(task, liveTaskLines(task, true)), taskDetails(task)) : unknownTask(params.task_id, ctx);
 	});
 
 	tool("result", "Return the final answer of a finished subagent task, or its current state if it is still running.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
+		if (task === "unreadable") return unreadableHistory();
 		if (!task) return unknownTask(params.task_id, ctx);
 		// The parent just pulled a finished result; its pending completion must
 		// never be replayed on top of it.
@@ -3814,8 +3848,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	tool("list_tasks", "List the subagent tasks of this session, newest first.", { properties: {} }, async (_params, ctx) => {
+		const activation = historyActivation;
 		await sessionRestoration;
 		const sessionId = ctx.sessionManager.getSessionId() ?? "";
+		for (const id of [...pendingRecovery.keys()]) {
+			if (activation !== historyActivation || ctx.sessionManager !== sessions) break;
+			await resolveTask(id);
+		}
 		const tasks = store.list(sessionId);
 		for (const task of tasks) {
 			if (!isFinished(task.status) && restoredTaskIds.has(task.id)) {
@@ -3823,7 +3862,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		}
 		const reconciledTasks = store.list(sessionId);
-		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false))).join("\n"));
+		const lines = reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false)));
+		if (activation === historyActivation && ctx.sessionManager === sessions) {
+			for (const id of pendingRecovery.keys()) lines.push(recoveryNotice(id));
+		}
+		return text(lines.length ? lines.join("\n") : "No subagent tasks in this session.");
 	});
 
 	tool("reply", "Reply once to a child query; a late reply arrives as a message.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
@@ -3867,6 +3910,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
 			const previous = await resolveTask(String(params.task_id));
+			if (previous === "unreadable") return unreadableHistory();
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
 			if (!isFinished(previous.status) || !previous.sessionPath) return text(`Error: task ${previous.id} cannot be continued yet (${previous.status}).`, { error: "not continuable" });
@@ -4060,6 +4104,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		publishActivityPrompt();
 	});
 	pi.on("session_start", async (event, ctx) => {
+		const activation = ++historyActivation;
+		pendingRecovery.clear();
 		shuttingDown = false;
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
@@ -4092,7 +4138,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Row clicks open synchronously, so load the view before exposing the TUI widget.
 		if (ctx.hasUI && ctx.mode === "tui" && !agentsView) {
 			agentsView = await import("../lib/agents-view.ts");
-			if (shuttingDown || worktrees !== registry) return;
+			if (activation !== historyActivation || shuttingDown || worktrees !== registry) return;
 		}
 		showWidget(ctx);
 		emitHerdrTasks(activeSessionId());
@@ -4152,6 +4198,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		historyActivation++;
+		pendingRecovery.clear();
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
 		syncIntercomTool();

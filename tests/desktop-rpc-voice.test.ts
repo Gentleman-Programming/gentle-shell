@@ -842,6 +842,17 @@ test("the chosen engine is the one checked, installed and dictated with, and nev
 	await take();
 	assert.deepEqual(sessions.map((session) => session.options.engine), [{ id: "parakeet" }, { id: "tinyasr", language: "es" }, { id: "parakeet" }]);
 	assert.equal(sessions[1]!.cancels, 1);
+
+	// A recording proves only its own engine's install.
+	tinyInstalled = false;
+	okData(await ask("voice_start"));
+	await settle();
+	assert.equal(okData(await ask("voice_status")).installed, true);
+	okData(await ask("voice_set_settings", { engine: { id: "tinyasr", language: "es" } }));
+	assert.deepEqual([okData(await ask("voice_status")).installed, okData(await ask("voice_status")).recording], [false, true]);
+	okData(await ask("voice_install"));
+	await settle();
+	assert.equal(okData(await ask("voice_status")).installed, true);
 	bridge.reset();
 });
 

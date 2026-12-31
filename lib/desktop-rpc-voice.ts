@@ -170,6 +170,8 @@ export class DesktopVoiceBridge {
 	private generation = 0;
 	private takeSequence = 0;
 	private session: VoiceSession | undefined;
+	/** The engine of the last take; a live session proves that its model is installed. */
+	private sessionEngine: VoiceEngine["id"] | undefined;
 	private warm: VoiceSession | undefined;
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
@@ -251,7 +253,7 @@ export class DesktopVoiceBridge {
 		const target = this.target();
 		// A dictation only starts on a verified install, so its events, several a
 		// second, do not read it again.
-		let installed = this.session !== undefined;
+		let installed = this.session !== undefined && this.sessionEngine === readVoiceEngine({ env: this.options.env }).id;
 		if (target && !installed) {
 			const read = await this.readInstall(target);
 			installed = read.model.state === "installed" && read.runtime?.state === "installed";
@@ -392,6 +394,7 @@ export class DesktopVoiceBridge {
 			},
 		});
 		this.session = session;
+		this.sessionEngine = engine.id;
 		this.warm = undefined;
 		this.takeSequence += 1;
 		this.stopping = false;

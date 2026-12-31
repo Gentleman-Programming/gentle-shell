@@ -341,7 +341,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const pending = (runtimeMissing ? runtimeBytes(target) : 0) + (modelMissing ? voiceModelBytes(engine.id) : 0);
 		const download = `Download voice dictation (about ${megabytes(pending)})`;
 		const ready = !runtimeMissing && !modelMissing;
-		if (ready) installed = { target, platform: platform.platform };
+		if (ready) installed = { target, platform: platform.platform, engine: engine.id };
 		else if (installed !== "checking") installed = undefined;
 		// Enable is offered only once voice is installed; Disable whenever it is on.
 		const pushToTalk = readToggle();
@@ -414,7 +414,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		else {
 			// Push-to-talk is turned on by a successful download (assumption in
 			// the task document); the menu turns it off again.
-			installed = { target: plan.target, platform: plan.platform };
+			installed = { target: plan.target, platform: plan.platform, engine: plan.engine };
 			let enabled = false;
 			try {
 				if (run.generation === generation) {
@@ -469,8 +469,9 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	}
 	let armed: Armed | undefined;
 	// Learned at the first hold or from the command: a target once voice is
-	// known to be installed, "checking" while the lazy check runs.
-	let installed: { target: VoiceTarget; platform: string } | "checking" | undefined;
+	// known to be installed, "checking" while the lazy check runs. It counts only
+	// for its engine, which the desktop app or another session can change.
+	let installed: { target: VoiceTarget; platform: string; engine: VoiceEngine["id"] } | "checking" | undefined;
 
 	const readToggle = (): boolean => {
 		try {
@@ -518,26 +519,28 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	// meanwhile. A missing install disarms push-to-talk until it is re-enabled.
 	const checkInstalled = async (current: Armed): Promise<void> => {
 		const checkGeneration = generation;
-		let found: { target: VoiceTarget; platform: string } | undefined;
+		const engine = readEngine().id;
+		let found: typeof installed;
 		try {
 			const platform = probe();
 			const diagnosis = diagnoseVoicePlatform(platform);
 			if (diagnosis.support !== "unsupported" && diagnosis.target) {
 				const status = await readStatus(diagnosis.target);
-				if (status.runtime?.state === "installed" && status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform };
+				if (status.runtime?.state === "installed" && status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform, engine };
 			}
 		} catch {
 			/* an unreadable install counts as not installed */
 		}
-		if (installed === "checking") installed = found;
-		if (checkGeneration !== generation || armed !== current || found) return;
+		const changed = readEngine().id !== engine;
+		if (installed === "checking") installed = changed ? undefined : found;
+		if (checkGeneration !== generation || armed !== current || found || changed) return;
 		disarm();
 		current.ctx.ui.notify("Push-to-talk is paused: voice dictation is not installed. Run /gentle:voice to download it.", "warning");
 	};
 
 	const startHold = (current: Armed): boolean => {
 		if (armed !== current || active) return false;
-		if (installed === undefined) {
+		if (installed === undefined || (installed !== "checking" && installed.engine !== readEngine().id)) {
 			installed = "checking";
 			void checkInstalled(current);
 			return false;

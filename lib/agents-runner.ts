@@ -905,10 +905,20 @@ export class JsonLines {
 	}
 }
 
+// An empty list records a settlement loss without identities. Never relax
+// the stricter IPC validator or trust malformed summaries from task history.
+function continuationJobs(request: TaskRequest): string[] | undefined {
+	const jobs = request.uncollectedJobs;
+	if (!request.resumeSessionPath || !Array.isArray(jobs)) return undefined;
+	return jobs.length === 0 || validJobSummaries(jobs) ? jobs : undefined;
+}
+
 export function promptText(request: TaskRequest): string {
 	const prompt = request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
-	if (!request.resumeSessionPath || !validJobSummaries(request.uncollectedJobs)) return prompt;
-	return `${prompt}\n\nPrevious session: output not collected for ${request.uncollectedJobs.join(", ")}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
+	const jobs = continuationJobs(request);
+	if (!jobs) return prompt;
+	const detail = jobs.length ? `for ${jobs.join(", ")}` : "for background work (job IDs unavailable)";
+	return `${prompt}\n\nPrevious session: output not collected ${detail}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
 }
 
 export class AgentRunner {
@@ -938,6 +948,7 @@ export class AgentRunner {
 	private createTask(request: TaskRequest): TaskRecord {
 		const now = this.deps.now();
 		this.counter += 1;
+		const inherited = continuationJobs(request);
 		const task: TaskRecord = {
 			id: `${now.toString(36)}-${this.counter.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 			agent: request.agent.name,
@@ -957,6 +968,7 @@ export class AgentRunner {
 			...(request.modelSource === undefined ? {} : { modelSource: request.modelSource }),
 			thinking: request.thinking,
 			sessionPath: request.resumeSessionPath ?? null,
+			...(inherited && { uncollectedJobs: [...inherited] }),
 			error: null,
 			result: null,
 			lastStep: "queued",
@@ -1311,7 +1323,12 @@ export class AgentRunner {
 			if (!request.prepareResponseObservations) this.checkObservationGrant(live);
 		}
 		this.live.set(id, live);
-		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
+		// Until launch, queued cancellation must preserve the undelivered warning.
+		// The prompt reads the request; the running record now tracks only new losses.
+		this.store.update(id, {
+			status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting",
+			...(request.uncollectedJobs && { uncollectedJobs: undefined }),
+		});
 		if (missing.length) {
 			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
 		}
@@ -2117,8 +2134,9 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		const uncollectedJobs = status !== TASK_STATUS.COMPLETED ? live?.childJobState?.jobs : undefined;
-		if (uncollectedJobs) {
+		const uncollectedJobs = live && status !== TASK_STATUS.COMPLETED && !this.jobsCleared(live)
+			? live.childJobState?.jobs ?? [] : undefined;
+		if (uncollectedJobs?.length) {
 			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
 			error = `${reason}: ${uncollectedJobs.join(", ")}`;
 		}

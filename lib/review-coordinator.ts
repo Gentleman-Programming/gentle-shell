@@ -79,15 +79,50 @@ const NON_BLOCKING_FINDING_OPTIONAL = ["lens", "location"] as const;
 const NON_BLOCKING_FINDING_FIELDS = ["id", "lens", "location", "severity", "disposition"] as const;
 export const NON_BLOCKING_FINDINGS_MAX_BYTES = 16 * 1024;
 
-/**
- * The run's nested provider record without the raw `non_blocking_findings`
- * (L19): the bounded top-level keys are the only copy. Nothing else changes.
- */
-function withoutRawNonBlockingFindings(result: Body): Body {
-	const nested = result.result;
-	if (nested === null || typeof nested !== "object" || Array.isArray(nested) || !Object.hasOwn(nested, "non_blocking_findings")) return result;
-	const { non_blocking_findings: _raw, ...rest } = nested as Body;
+// Keep only the bounded projection of new findings in the run result.
+function withoutRawFindings(result: Body): Body {
+	const nested = record(result.result);
+	const { non_blocking_findings: _raw, ...rest } = nested;
+	const escalation = record(nested.escalation);
+	if (Object.hasOwn(escalation, "findings")) {
+		const { findings: _findings, ...metadata } = escalation;
+		rest.escalation = metadata;
+	} else if (!Object.hasOwn(nested, "non_blocking_findings")) return result;
 	return { ...result, result: rest };
+}
+
+function boundedFindingList(findings: Body[], fields: readonly string[]) {
+	// The list is bounded too (L19): findings are listed in provider order until
+	// the next one would bring the list past NON_BLOCKING_FINDINGS_MAX_BYTES of
+	// JSON; the rest are only counted. Claims are bounded over the listed ones.
+	const listed: Body[] = [];
+	let listBytes = 2;
+	for (const finding of findings) {
+		const entry = Object.fromEntries(fields.filter((key) => Object.hasOwn(finding, key)).map((key) => [key, finding[key]]));
+		const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + (listed.length === 0 ? 0 : 1);
+		if (listBytes + entryBytes > NON_BLOCKING_FINDINGS_MAX_BYTES) break;
+		listBytes += entryBytes;
+		listed.push(entry);
+	}
+	const omittedCount = findings.length - listed.length;
+	const entries = findings.slice(0, listed.length);
+	const bounded = boundedFindingClaims(entries.map((finding) => finding.id as string), entries as { id: string; claim: string }[]);
+	return { listed, omittedCount, bounded };
+}
+
+// STATUS and capture have already passed the strict escalation decoder.
+// Only use capture text for the same diagnostic on the bound stop.
+function escalationFindingKeys(status: Body, captured: Body): Body {
+	const escalation = record(status.escalation);
+	const findings = escalation.findings ?? (escalation.cause === captured.cause
+		&& JSON.stringify(escalation.finding_ids) === JSON.stringify(captured.finding_ids) ? captured.findings : undefined);
+	if (!Array.isArray(findings) || !findings.length) return {};
+	const { listed, omittedCount, bounded } = boundedFindingList(findings, [...CORRECTION_FINDING_REQUIRED, ...CORRECTION_FINDING_OPTIONAL, "proof_refs"]);
+	return { escalation_findings: listed,
+		...(omittedCount === 0 ? {} : { escalation_findings_omitted_count: omittedCount }),
+		...(bounded === undefined ? {} : { escalation_finding_claims: bounded.claims,
+			...(bounded.truncated.length === 0 ? {} : { escalation_finding_claims_truncated: bounded.truncated }),
+			...(bounded.omitted.length === 0 ? {} : { escalation_finding_claims_omitted: bounded.omitted }) }) };
 }
 
 /**
@@ -106,21 +141,7 @@ function nonBlockingFindingKeys(status: unknown): Body {
 	if (!findings.every((finding) => plain(finding) && NON_BLOCKING_FINDING_REQUIRED.every((key) => Object.hasOwn(finding, key) && nonempty(finding[key]))
 		&& Object.hasOwn(finding, "claim") && typeof finding.claim === "string"
 		&& NON_BLOCKING_FINDING_OPTIONAL.every((key) => !Object.hasOwn(finding, key) || nonempty(finding[key])))) return {};
-	// The list is bounded too (L19): findings are listed in provider order until
-	// the next one would bring the list past NON_BLOCKING_FINDINGS_MAX_BYTES of
-	// JSON; the rest are only counted. Claims are bounded over the listed ones.
-	const listed: Body[] = [];
-	let listBytes = 2;
-	for (const finding of findings as Body[]) {
-		const entry = Object.fromEntries(NON_BLOCKING_FINDING_FIELDS.filter((key) => Object.hasOwn(finding, key)).map((key) => [key, finding[key]]));
-		const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + (listed.length === 0 ? 0 : 1);
-		if (listBytes + entryBytes > NON_BLOCKING_FINDINGS_MAX_BYTES) break;
-		listBytes += entryBytes;
-		listed.push(entry);
-	}
-	const omittedCount = findings.length - listed.length;
-	const entries = (findings as Body[]).slice(0, listed.length);
-	const bounded = boundedFindingClaims(entries.map((finding) => finding.id as string), entries as { id: string; claim: string }[]);
+	const { listed, omittedCount, bounded } = boundedFindingList(findings as Body[], NON_BLOCKING_FINDING_FIELDS);
 	// Statement text shares the per-claim UTF-8 cap; the host marks a cut prefix explicitly.
 	const statement = withinUtf8Bytes(value.statement, REVIEW_FINDING_CLAIM_MAX_BYTES);
 	return { non_blocking_findings: { statement, findings: listed,
@@ -144,8 +165,13 @@ export interface ReviewCoordinatorInput {
 	escalate?: AgentRiskEscalation;
 }
 
+export interface ReviewSuccessorBinding {
+	lineageId: string;
+	targetIdentity: string;
+}
+
 export interface ReviewCoordinatorDeps {
-	invoke(tool: ReviewCoordinatorTool, parameters: Body): Promise<Body>;
+	invoke(tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding): Promise<Body>;
 	/**
 	 * True to continue past an informational reviewer-run forecast: after the
 	 * host displayed all of it, or when the host has no display and the forecast
@@ -211,6 +237,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  let correctionKeys: Body = {};
  // The provider's non-blocking findings of the STATUS that stopped the run on
  // a correction request or a stop (escalated). Never routed on.
+ let lastClosure: Body = {};
  let nonBlockingKeys: Body = {};
  // That closure's capture envelope, kept unread for cancelled only while the
  // retained closure carries advisory_findings.
@@ -221,10 +248,10 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  const acknowledged = (body: Body) => body.outcome === "native-approved-acknowledgement-completed"
   && body.status === "closed" && body.authority === "burned";
  /** Record facade timing and evidence without changing routing or native authority. */
- const invoke = async (tool: ReviewCoordinatorTool, parameters: Body) => {
+ const invoke = async (tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding) => {
   checkCancelled();
   const start = now();
-  const result = await deps.invoke(tool, { ...workspace, ...parameters });
+  const result = await deps.invoke(tool, { ...workspace, ...parameters }, successor);
   if (result.outcome === "reviewer-model-run-forecast") forecasts.push(structuredClone(result));
   if (tool !== "gentle_review" && result.outcome !== "reviewer-model-run-forecast") {
    // Informational snapshots only: never route or total SDK cost from these.
@@ -250,7 +277,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  // caller resumes the run with these plus the chosen untracked selection, so
  // START keeps the requested lenses and request context.
  const { untrackedScope: _scope, intendedUntracked: _paths, ...resumeInput } = structuredClone(input);
- const finish = (outcome: string, result: Body) => ({ schema: "gentle-pi.review-coordinator-experiment/v1", outcome, result: withoutRawNonBlockingFindings(result), forecasts, reviewer_runs: reviewerRuns,
+ const finish = (outcome: string, result: Body) => ({ schema: "gentle-pi.review-coordinator-experiment/v1", outcome, result: withoutRawFindings(result), forecasts, reviewer_runs: reviewerRuns,
   ...(closureFindings !== undefined ? { advisory_findings: closureFindings.value } : {}),
    ...(closureValidatorEvidence !== undefined ? { targeted_validator_evidence: closureValidatorEvidence.value } : {}),
   ...(closureFindings !== undefined && closureClaims !== undefined ? { advisory_finding_claims: closureClaims.value, ...closureClaimMarks } : {}),
@@ -291,20 +318,34 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   if (transition.kind === "stop") {
    // Read for relay only, after the routing decision above.
    nonBlockingKeys = nonBlockingFindingKeys(native);
-   return finish("stopped", details);
+   return { ...finish("stopped", details), ...escalationFindingKeys(native, record(lastClosure.escalation)) };
   }
   if (transition.kind === "execute") {
    const operation = record(transition.execute).operation;
    if (operation === "review.start") {
-    if (started || lineage !== undefined) return finish("blocked", details);
+    if (started) return finish("blocked", details);
+    let successor: ReviewSuccessorBinding | undefined;
+    if (lineage !== undefined) {
+     // Only a bound resume can offer a distinct provider-owned successor.
+     const binding = record(record(transition.execute).binding);
+     if (lineage !== input.lineageId || details.requested_lineage_id !== lineage || native.action !== "start"
+      || native.applicability !== "unrelated" || native.authority !== undefined || !nonempty(binding.lineage_id)
+      || binding.lineage_id === lineage || !nonempty(native.target_identity) || binding.target_identity !== native.target_identity
+      || input.lenses !== undefined || input.escalate !== undefined || input.untrackedScope !== undefined) return finish("blocked", details);
+     successor = { lineageId: binding.lineage_id, targetIdentity: native.target_identity };
+    }
     started = true;
-    details = await invoke("gentle_review", { operation: "start", input: JSON.stringify({ mode: "ordinary", ...selector,
+    details = await invoke("gentle_review", { operation: "start", ...(lineage === undefined ? {} : { lineageId: lineage }), input: JSON.stringify({ mode: "ordinary", ...selector,
      ...(input.requestContextPath === undefined ? {} : { requestContextPath: input.requestContextPath }),
      ...(input.escalate === undefined ? {} : { escalate: input.escalate }),
-     ...(input.lenses === undefined ? {} : { lenses: input.lenses, lensesReason: input.lensesReason }) }) });
+     ...(input.lenses === undefined ? {} : { lenses: input.lenses, lensesReason: input.lensesReason }) }) }, successor);
     if (details.outcome === "native-review-consent-required") return finish("consent-required", details);
     const issued = record(details.result).lineage_id;
     if (!nonempty(issued)) return finish("blocked", details);
+    if (successor !== undefined) {
+     const next = record(record(details.result).next_transition);
+     if (issued !== successor.lineageId || next.kind !== "execute" || record(next.execute).operation !== "review.status") return finish("blocked", details);
+    }
     lineage = issued;
    } else if (operation === "review.acknowledge-approved") {
     if (lineage === undefined || target === undefined) return finish("blocked", details);
@@ -379,6 +420,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   if (Object.hasOwn(capture, "closure")) {
    // Read only these keys' presence and value; closure state and variants stay unread.
    const closure = record(capture.closure);
+   lastClosure = closure;
    closureFindings = Object.hasOwn(closure, "advisory_findings") ? { value: structuredClone(closure.advisory_findings) } : undefined;
     closureValidatorEvidence = Object.hasOwn(closure, "targeted_validator_evidence") ? { value: structuredClone(closure.targeted_validator_evidence) } : undefined;
    // Relayed only as a plain object of strings; any other shape is dropped.

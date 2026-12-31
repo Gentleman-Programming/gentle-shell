@@ -15,8 +15,9 @@
 // is local, then repo, then no pin — and "no pin" is exactly today's behaviour, so
 // an unreadable, invalid, or stale layer is skipped instead of aborting a launch.
 //
-// The orchestrator is deliberately out of scope: `profileRoleEntries` drops the
-// reserved orchestrator key, so a pin never moves the orchestrator model.
+// The orchestrator is out of scope here: `profileRoleEntries` drops the reserved
+// orchestrator key from launch routing. A session's own start applies the resolved
+// profile's orchestrator separately (`session_start` in extensions/gentle-ai.ts).
 //
 // `evaluateProfilePin` is the single precedence rule. The launch resolver below and
 // the `/gentle:profiles` panel both go through it, so the layer a launch uses and the

@@ -12,7 +12,8 @@ import type { IntercomPeer } from "./intercom-peers.ts";
 import { connectPinned } from "./serve-tls.ts";
 
 export type RemoteIntercomSendResult =
-	| { status: "admitted" }
+	/** `messageId` is the id the peer gave the message, null from a peer too old to give one. */
+	| { status: "admitted"; messageId: string | null }
 	| { status: "inactive" }
 	| { status: "invalid-message" }
 	| { status: "full" }
@@ -29,6 +30,8 @@ export interface RemoteIntercomSendInput {
 	/** The activation id the peer listed, never a session name. */
 	to: string;
 	text: string;
+	/** The sending session's own activation id, while linked machines can reach it, so the peer can answer it. */
+	senderActivationId?: string;
 	/** How long each silent phase of this send may last; the default is `INTERCOM_SEND_TIMEOUT_MS`. */
 	timeoutMs?: number;
 	/** How long the whole send may last; the default is `INTERCOM_SEND_DEADLINE_MS`. */
@@ -206,10 +209,18 @@ function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | und
  * The request body of a send, or `undefined` when it exceeds the bridge's body bound;
  * a caller checks it before asking for consent.
  */
-export function intercomSendBody(to: string, text: string): string | undefined {
-	// `to` and `text` travel as JSON: this is exactly what the bridge's body bound measures.
-	const body = JSON.stringify({ to, text });
+export function intercomSendBody(to: string, text: string, senderActivationId?: string): string | undefined {
+	// The fields travel as JSON: this is exactly what the bridge's body bound measures.
+	const body = JSON.stringify({ to, text, senderActivationId });
 	return Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes ? undefined : body;
+}
+
+/** The message id in a 202 body, checked at this trust boundary. */
+function admittedId(body: string): string | null {
+	try {
+		const { messageId } = JSON.parse(body) as { messageId?: unknown };
+		return typeof messageId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(messageId) ? messageId : null;
+	} catch { return null; }
 }
 
 /**
@@ -222,7 +233,7 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 	const { peer, to, text } = input;
 	// The bridge's own rule; it answers 400 for a bad destination, which maps to `invalid-message` below.
 	if (!isIntercomActivationId(to)) return { status: "invalid-message" };
-	const body = intercomSendBody(to, text);
+	const body = intercomSendBody(to, text, input.senderActivationId);
 	if (body === undefined) return { status: "too-large" };
 	const answer = await requestPeer(peer, {
 		method: "POST", path: INTERCOM_ROUTES.send, body, answerBytes: INTERCOM_LIMITS.bodyBytes,
@@ -232,7 +243,7 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 	const status = answer.statusCode;
 
 	switch (status) {
-		case 202: return { status: "admitted" };
+		case 202: return { status: "admitted", messageId: admittedId(answer.body) };
 		case 400: return { status: "invalid-message" };
 		case 404: return { status: "inactive" };
 		case 401:

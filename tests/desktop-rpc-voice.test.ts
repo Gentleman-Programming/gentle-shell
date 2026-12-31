@@ -8,9 +8,11 @@ import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import {
 	DESKTOP_VOICE_EVENT,
 	DESKTOP_VOICE_METHODS,
+	DESKTOP_VOICE_MICROPHONE_EVENT,
 	INVALID_VOICE_PARAMS,
 	VOICE_UNAVAILABLE,
 	DesktopVoiceBridge,
+	type DesktopVoiceBridgeOptions,
 	type DesktopVoiceStatus,
 	type DesktopVoiceUpdate,
 } from "../lib/desktop-rpc-voice.ts";
@@ -99,6 +101,7 @@ interface Fixture {
 	setInstalled(value: boolean): void;
 	installGate: ReturnType<typeof deferred<void>>;
 	failInstall: { value: boolean };
+	statusReads(): number;
 }
 
 function makeFixture(options: {
@@ -106,12 +109,16 @@ function makeFixture(options: {
 	platform?: string;
 	arch?: string;
 	maxRecordingMinutes?: number;
-	failStartWith?: "no-input-device" | "capture";
+	failStartWith?: "no-input-device" | "capture" | "microphone-missing";
 	startGate?: Promise<void>;
 	beforeRead?: () => Promise<void> | undefined;
 	modelCleanup?: Promise<void>;
+	env?: NodeJS.ProcessEnv;
+	listMicrophones?: DesktopVoiceBridgeOptions["listMicrophones"];
+	testMicrophone?: DesktopVoiceBridgeOptions["testMicrophone"];
 } = {}): Fixture {
 	let installed = options.installed ?? false;
+	let statusReads = 0;
 	const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
 	const sessions: FakeSession[] = [];
 	const installCalls: string[] = [];
@@ -121,6 +128,9 @@ function makeFixture(options: {
 	const bridge = new DesktopVoiceBridge({
 		probe: () => ({ platform: options.platform ?? "win32", arch: options.arch ?? "x64" }),
 		voiceHome: "/voice",
+		env: options.env,
+		listMicrophones: options.listMicrophones ?? (async () => []),
+		testMicrophone: options.testMicrophone,
 		createSession: (sessionOptions) => {
 			const session = new FakeSession(sessionOptions);
 			if (options.startGate) session.startResult = options.startGate;
@@ -129,6 +139,7 @@ function makeFixture(options: {
 			return session as unknown as VoiceSession;
 		},
 		readStatus: async () => {
+			statusReads++;
 			if (options.beforeRead) await options.beforeRead();
 			return {
 				voiceHome: "/voice",
@@ -154,7 +165,7 @@ function makeFixture(options: {
 	});
 	bridge.attach({} as ExtensionContext);
 	bridge.wire((event, data) => emitted.push({ event, data }));
-	return { bridge, emitted, sessions, installCalls, setInstalled: (value) => { installed = value; }, installGate, failInstall };
+	return { bridge, emitted, sessions, installCalls, setInstalled: (value) => { installed = value; }, installGate, failInstall, statusReads: () => statusReads };
 }
 
 function okData(outcome: DesktopRpcOutcome | undefined): Record<string, unknown> {
@@ -647,6 +658,26 @@ test("live partials travel one-shot in voice_update and clear on stop", async ()
 	assert.equal(updates(fixture).at(-1)!.partial, undefined);
 });
 
+test("the voice level travels one-shot while recording, without reading the install again", async () => {
+	const fixture = makeFixture({ installed: true });
+	await call(fixture, "voice_start");
+	await settle();
+	const reads = fixture.statusReads();
+	const { onLevel } = fixture.sessions[0]!.options;
+	onLevel?.(6);
+	await settle();
+	onLevel?.(0);
+	await settle();
+	assert.deepEqual(updates(fixture).flatMap((update) => update.level ?? []), [6, 0]);
+	assert.ok(updates(fixture).every((update) => update.installed));
+	assert.equal(fixture.statusReads(), reads);
+	await call(fixture, "voice_stop");
+	onLevel?.(9);
+	await settle();
+	assert.equal(updates(fixture).at(-1)!.level, undefined);
+	fixture.bridge.reset();
+});
+
 test("concurrent starts and a cancelled final cannot clobber the next take", async () => {
 	const fixture = makeFixture({ installed: true });
 	const [first, duplicate] = await Promise.all([call(fixture, "voice_start"), call(fixture, "voice_start")]);
@@ -684,4 +715,137 @@ test("successive Desktop takes reuse the session until reset and deliver distinc
 	assert.equal(fixture.sessions.length, 1);
 	fixture.bridge.reset();
 	assert.equal(fixture.sessions[0]!.cancels, 1);
+});
+
+// ---- Dictation settings (S14): microphone, vocabulary and the microphone test ----
+
+const MICROPHONES = [{ id: "headset", name: "Headset", default: true }, { id: "webcam", name: "Webcam", default: false }];
+
+function configHome(t: { after(fn: () => void): void }): NodeJS.ProcessEnv {
+	const home = mkdtempSync(join(tmpdir(), "voice-bridge-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	return { GENTLE_PI_CONFIG_HOME: home };
+}
+
+const microphoneUpdates = (fixture: Fixture) => fixture.emitted.filter((entry) => entry.event === DESKTOP_VOICE_MICROPHONE_EVENT).map((entry) => entry.data);
+
+/** A microphone test the case opens, feeds and ends by hand. */
+function fakeTest() {
+	const runs: Array<{ options: Parameters<NonNullable<DesktopVoiceBridgeOptions["testMicrophone"]>>[0]; stops: number; end: ReturnType<typeof deferred<void>> }> = [];
+	const testMicrophone: NonNullable<DesktopVoiceBridgeOptions["testMicrophone"]> = (options) => {
+		const run = { options, stops: 0, end: deferred<void>() };
+		runs.push(run);
+		return { done: run.end.promise, stop: () => { run.stops++; run.end.resolve(); } };
+	};
+	return { runs, testMicrophone };
+}
+
+test("voice_settings answers at once and the microphones follow in an event", async (t) => {
+	const listing = deferred<typeof MICROPHONES>();
+	const fixture = makeFixture({ installed: true, env: configHome(t), listMicrophones: () => listing.promise });
+	assert.deepEqual(okData(await call(fixture, "voice_settings")), { installed: true, microphone: null, microphones: null, vocabulary: [], vocabulary_limit: 100 });
+	assert.deepEqual(microphoneUpdates(fixture), []);
+	listing.resolve(MICROPHONES);
+	await settle();
+	assert.deepEqual(microphoneUpdates(fixture), [{ microphones: MICROPHONES, testing: false, level: 0, error: null }]);
+	assert.deepEqual(okData(await call(fixture, "voice_settings")).microphones, MICROPHONES);
+});
+
+test("a failed listing is reported by code and leaves the settings usable", async (t) => {
+	const fixture = makeFixture({ installed: true, env: configHome(t), listMicrophones: () => Promise.reject(new Error("private detail")) });
+	okData(await call(fixture, "voice_settings"));
+	await settle();
+	assert.deepEqual(microphoneUpdates(fixture), [{ microphones: null, testing: false, level: 0, error: "microphones_failed" }]);
+});
+
+test("without an install the settings answer and no microphone is listed or tested", async (t) => {
+	let listings = 0;
+	const { runs, testMicrophone } = fakeTest();
+	const fixture = makeFixture({ env: configHome(t), testMicrophone, listMicrophones: async () => { listings++; return []; } });
+	assert.equal(okData(await call(fixture, "voice_settings")).installed, false);
+	assert.equal(errorCode(await call(fixture, "voice_test_start")), "not_installed");
+	assert.equal(listings + runs.length, 0);
+});
+
+test("voice_set_settings saves one setting, answers with the saved ones and dictation uses them", async (t) => {
+	const fixture = makeFixture({ installed: true, env: configHome(t) });
+	const set = (params: Record<string, unknown>) => fixture.bridge.handle("voice_set_settings", params);
+	okData(await set({ vocabulary: ["engram", "Vetácora"] }));
+	const saved = okData(await set({ microphone: { id: "webcam", name: "Webcam" } }));
+	assert.deepEqual(saved.vocabulary, ["engram", "Vetácora"]);
+	assert.deepEqual(saved.microphone, { id: "webcam", name: "Webcam" });
+	okData(await call(fixture, "voice_start"));
+	const { options } = fixture.sessions[0]!;
+	assert.equal(options.microphone?.(), "webcam");
+	assert.deepEqual(options.vocabulary?.(), ["engram", "Vetácora"]);
+	assert.equal(okData(await set({ microphone: null })).microphone, null);
+	assert.equal(options.microphone?.(), undefined);
+	fixture.bridge.reset();
+});
+
+test("voice_set_settings refuses anything it cannot save as asked", async (t) => {
+	const fixture = makeFixture({ installed: true, env: configHome(t) });
+	for (const params of [{}, { other: 1 }, { vocabulary: "engram" }, { vocabulary: ["a/b"] }, { vocabulary: [" engram"] }, { vocabulary: ["engram", "engram"] }, { vocabulary: Array.from({ length: 101 }, (_, i) => `w${i}`) }, { microphone: "webcam" }, { microphone: { id: "", name: "x" } }, { vocabulary: [], microphone: null }]) {
+		assert.equal(errorCode(await fixture.bridge.handle("voice_set_settings", params)), INVALID_VOICE_PARAMS.code, JSON.stringify(params));
+	}
+	assert.deepEqual(okData(await call(fixture, "voice_settings")).vocabulary, []);
+});
+
+test("a microphone test opens the chosen one, reports its level and closes on stop", async (t) => {
+	const { runs, testMicrophone } = fakeTest();
+	const fixture = makeFixture({ installed: true, env: configHome(t), testMicrophone });
+	okData(await fixture.bridge.handle("voice_set_settings", { microphone: { id: "webcam", name: "Webcam" } }));
+	assert.deepEqual(okData(await call(fixture, "voice_test_start")), { ok: true });
+	assert.equal(runs[0]!.options.microphone, "webcam");
+	assert.deepEqual(microphoneUpdates(fixture), [], "not testing until the microphone is open");
+	runs[0]!.options.onOpen();
+	runs[0]!.options.onLevel(7);
+	okData(await call(fixture, "voice_test_stop"));
+	await settle();
+	assert.deepEqual(microphoneUpdates(fixture).map(({ testing, level }) => [testing, level]), [[true, 0], [true, 7], [false, 0]]);
+	assert.equal(runs[0]!.stops, 1);
+	okData(await call(fixture, "voice_test_stop"));
+});
+
+test("a microphone test that cannot open reports why", async (t) => {
+	const cases = [["microphone-missing", "microphone_missing"], ["no-input-device", "no_microphone"], ["capture", "capture_failed"]] as const;
+	for (const [code, wire] of cases) {
+		const { runs, testMicrophone } = fakeTest();
+		const fixture = makeFixture({ installed: true, env: configHome(t), testMicrophone });
+		okData(await call(fixture, "voice_test_start"));
+		runs[0]!.end.reject(new VoiceSessionError(code));
+		await settle();
+		assert.deepEqual(microphoneUpdates(fixture), [{ microphones: null, testing: false, level: 0, error: wire }]);
+	}
+});
+
+test("a test and a dictation never share the microphone", async (t) => {
+	const { runs, testMicrophone } = fakeTest();
+	const fixture = makeFixture({ installed: true, env: configHome(t), testMicrophone });
+	okData(await call(fixture, "voice_test_start"));
+	runs[0]!.options.onOpen();
+	okData(await call(fixture, "voice_test_start"));
+	assert.equal(runs.length, 1, "a second start keeps the running test");
+	okData(await call(fixture, "voice_start"));
+	assert.equal(runs[0]!.stops, 1);
+	assert.equal(errorCode(await call(fixture, "voice_test_start")), "already_recording");
+	fixture.bridge.reset();
+});
+
+test("a session reset closes a running microphone test", async (t) => {
+	const { runs, testMicrophone } = fakeTest();
+	const fixture = makeFixture({ installed: true, env: configHome(t), testMicrophone });
+	okData(await call(fixture, "voice_test_start"));
+	fixture.bridge.reset();
+	assert.equal(runs[0]!.stops, 1);
+	runs[0]!.options.onLevel(5);
+	await settle();
+	assert.deepEqual(microphoneUpdates(fixture).map(({ testing, level }) => [testing, level]), [[false, 0]]);
+});
+
+test("dictation with a chosen microphone that is gone says so", async () => {
+	const fixture = makeFixture({ installed: true, failStartWith: "microphone-missing" });
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	assert.equal((await statusOf(fixture)).error, "microphone_missing");
 });

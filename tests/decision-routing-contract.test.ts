@@ -59,6 +59,8 @@ function render(mode: (typeof MODES)[number]): string {
 test("S4: the rendered primary prompt carries the canonical decision route in both modes", () => {
 	for (const mode of MODES) {
 		const prompt = render(mode);
+		assert.ok(prompt.includes("Handle implementation details and review metadata without interrupting the user."), mode);
+		assert.ok(prompt.includes("On repeated failure, rethink and simplify before editing."), mode);
 		for (const clause of CANONICAL_ROUTE) assert.ok(prompt.includes(clause), `[${mode}] canonical S4 route is missing: ${clause}`);
 		assert.ok(!prompt.includes("ask one focused user question only for a real unresolved product decision"), `[${mode}] the retired text-only ask rule is still rendered`);
 	}
@@ -224,9 +226,12 @@ test("S4: the choice offers its own-answer entry by default and consent relays m
 // ask_user_choice re-pinned (was e34ac3c1…e113e55) when its description and
 // allowCustomResponse/options schema descriptions moved to the opt-out
 // "Type your answer" free-text default; the schema shape is unchanged.
+// Both re-pinned (were 04bf2c86…2d467373 and 3252d437…5e76eb22) when each question
+// gained the optional `context` object for the desktop feed; nothing else changed:
+// without that property both declarations still hash to the previous values.
 const DECLARATION_DIGESTS = {
-	ask_user_choice: "04bf2c8668de894abeb055c6fa96444861acb7adc521ba0e84c2298b2d467373",
-	ask_user_question: "3252d437f1da7cc2836dfc061c1dd9a70c018837c2b481b0be1fee5c5e76eb22",
+	ask_user_choice: "a07cc5286f5337b221bf4314fe5a8f1d8796b4b64629eab4c72c5b815ff07461",
+	ask_user_question: "b76c14b4eb1def04888df3d22b84029b0b13f7373e05b89a5c7d2011f8f06e55",
 } as const;
 
 function declarationDigest(tool: Declaration): string {

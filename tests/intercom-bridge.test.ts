@@ -156,8 +156,11 @@ test("a send queues the exact text once and the acknowledgement reports queue st
 	const text = "  Please rebase #3664\n";
 	const answer = await send(bridge, peer, "act-1", text);
 	assert.equal(answer.status, 202);
-	assert.deepEqual(answer.body, { status: "admitted" });
-	assert.deepEqual(drain("act-1"), [text]);
+	assert.match(answer.body.messageId, /^[0-9a-f-]{36}$/, "the message's id, created here on admission");
+	assert.deepEqual(answer.body, { status: "admitted", messageId: answer.body.messageId });
+	assert.notEqual((await send(bridge, peer, "act-1", text)).body.messageId, answer.body.messageId, "the same text again is another message");
+	assert.equal("messageId" in (await send(bridge, peer, "gone", text)).body, false, "a refused message has none");
+	assert.deepEqual(drain("act-1"), [text, text]);
 	assert.deepEqual(drain("act-1"), []);
 });
 

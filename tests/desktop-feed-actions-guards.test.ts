@@ -24,7 +24,7 @@ import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA } from "../li
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { QuestionnaireView, type QuestionnaireResult } from "../lib/questionnaire/questionnaire-view.ts";
 
-// T7 verifier findings (odd/tasks/herdr-desktop.md L15): the inbox refuses
+// T7 verifier findings: the inbox refuses
 // what is not a private regular file and never reprocesses it, the outbox never
 // writes through a link, the sweep never removes a live session's folders, a
 // permission escalation dropped while the agent (or its jobs and subagents)
@@ -435,7 +435,7 @@ test("S2: an escalation from an idle session runs through the owner once", async
 	assert.deepEqual(h.setModes, ["super-yolo"]);
 	assert.equal(h.snapshot().permission!.mode, "super-yolo");
 	assert.equal(h.prompts.length, 1, "the human confirmed it in the session UI");
-	assert.match(h.prompts[0]!, /Gentle Shell Desktop/);
+	assert.match(h.prompts[0]!, /A desktop client asks/);
 	assert.match(h.prompts[0]!, /super-yolo/);
 	const lower = await h.act("set_permission_mode", { mode: "normal" });
 	assert.equal(lower.ok, true);
@@ -485,6 +485,7 @@ const consentEnvelope = JSON.parse(readFileSync(join(process.cwd(), "tests", "fi
 const relayedArgs = (value: (choice: { answer: string; invocation: string }) => string) => ({
 	question: consentEnvelope.headline,
 	options: consentEnvelope.choices.map((choice) => ({ label: choice.label, description: choice.effect, value: value(choice) })),
+	allowCustomResponse: false,
 });
 test("S3: a provider consent relayed through ask_user_choice is answerable from the desktop", async (t) => {
 	const h = sessionHarness(t);
@@ -509,7 +510,7 @@ test("S3: a consent relayed by its own tokens or invocations takes the desktop's
 	}
 	// An ordinary question keeps its clickable answer.
 	const ordinary = questionShape("ask_user_choice", "c", { question: "Which name?", options: [{ label: "A", description: "a", value: "a" }, { label: "B", description: "b", value: "b" }] })!;
-	assert.deepEqual(answerKeys(ordinary, { option: 1 }), { keys: ["up", "up", "down", "enter"] });
+	assert.deepEqual(answerKeys(ordinary, { option: 1 }), { keys: ["up", "up", "up", "down", "enter"] });
 });
 
 // ---- Verifier regressions (350f066c6 re-verify) ----
@@ -584,5 +585,5 @@ test("S5: an ordinary question in a later turn stays clickable", async (t) => {
 	await h.flush();
 	assert.equal(h.snapshot().pendingQuestion!.terminalOnly, false);
 	const answer = await h.act("answer_question", { toolCallId: "ask-2", option: 1 });
-	assert.deepEqual(answer.data, { toolCallId: "ask-2", keys: ["up", "up", "down", "enter"] });
+	assert.deepEqual(answer.data, { toolCallId: "ask-2", keys: ["up", "up", "up", "down", "enter"] });
 });

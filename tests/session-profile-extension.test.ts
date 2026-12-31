@@ -505,6 +505,20 @@ test("U3 Enter composes append, exact publication and existing live controls wit
  assert.equal(f.authCalls(), 1, "empty profile does not switch model");
 });
 
+test("Use in this session says when the profile sets no agent models (#2304)", async (t) => {
+ const f = await fixture(t);
+ const note = /This profile sets no agent models: each agent uses the model in its own definition, or else the default model\./;
+ for (const name of ["empty", "live"] as const) {
+  await f.enter(name);
+  assert.equal(f.binding()?.name, name);
+  assert.equal(f.notices.at(-1)?.severity, "info");
+  assert.match(f.notices.at(-1)?.text ?? "", note);
+ }
+ await f.enter("team");
+ assert.equal(f.binding()?.name, "team");
+ assert.doesNotMatch(f.notices.at(-1)?.text ?? "", note);
+});
+
 for (const failure of ["before-append", "EISDIR"] as const)
  test(`U3 failed Enter ${failure} adopts nothing and applies no live effects`, async (t) => {
   const f = await fixture(t);
@@ -970,6 +984,24 @@ for (const layer of ["local", "repo", "global"] as const)
   assert.equal(f.authCalls(), 1, "reload must not reapply the startup orchestrator");
   assert.equal(f.family().length, 1, "A3 S2: a reload is not the session's own start");
   assert.deepEqual(f.protectedBytes(), before);
+ });
+
+for (const layer of ["local", "repo", "global"] as const)
+ test(`#4035 --model wins over the ${layer} profile's orchestrator at own start; roles keep the profile`, async (t) => {
+  const argv = process.argv;
+  t.after(() => { process.argv = argv; });
+  process.argv = [...argv.slice(0, 2), "--model", "openai/gpt-4o"];
+  const f = await fixture(t, false, false, layer === "global" ? "live" : "team", {
+   env: {}, routing: { worker: { model: "openai/gpt-5.2", thinking: "low" } }, ...(layer === "global" ? {} : { layer }),
+  });
+  assert.equal(f.runtime.session.model?.id, "gpt-4o");
+  assert.equal(f.runtime.session.thinkingLevel, "off");
+  assert.equal(f.authCalls(), 0);
+  // The startup state is still the full profile, so launches route by it.
+  assert.deepEqual(readFrozenInheritedProfile(f.manager.getSessionId())?.profile?.modelProfiles, { worker: { model: "openai/gpt-5.2", thinking: "low" } });
+  assert.deepEqual(data(f.family()[0]), { kind: "bind", origin: layer, name: "live", modelProfiles: f.profiles.live });
+  assert.ok(f.notices.some((n) => n.text === 'el Gentleman started with profile "live".\n--model was given, so this session keeps that model instead of the profile\'s orchestrator.'), JSON.stringify(f.notices));
+  f.settingsUnchanged();
  });
 
 for (const active of [undefined, "team"] as const)

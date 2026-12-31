@@ -97,7 +97,7 @@ test("trimmed review surface keeps the security and authority invariants", () =>
 	assert.match(family, /Review outcomes never authorize delivery/);
 	// Provider-issued opaque values are authoritative; never invent tokens.
 	assert.match(controller, /native-input-required.*never.*invent/is);
-	assert.match(controller, /Pi v3 use consent\.consentBinding.*otherwise use top-level consent_binding.*Pi-minted.*never a lineage id/);
+	assert.match(controller, /Use the returned consent_binding: Pi-minted, never a lineage id/);
 	// Ambiguous output handling is declared, not improvised.
 	assert.match(
 		controller,
@@ -106,8 +106,9 @@ test("trimmed review surface keeps the security and authority invariants", () =>
 	// RESET/RECOVER stay destructive and authorization-gated.
 	assert.match(controller, /RESET or RECOVER only after explicit user authorization/is);
 	assert.match(controller, /destructive/is);
-	// Host consent is host-owned; permission is never created from prose or arguments.
-	assert.match(controller, /never create host permission from tool arguments|host-owned/is);
+	// Only START's consent envelope is granted by the host; every other decision stays with the human.
+	assert.match(controller, /START runs the review without asking the user/);
+	assert.match(controller, /It answers nothing else: RESET, RECOVER, ABANDON, maintenance authorizations and exact-token decisions still need the human/);
 	// Correction-budget units stay named (diff lines vs logical budget).
 	assert.match(controller, /diff lines/);
 	assert.match(controller, /logical correction/);

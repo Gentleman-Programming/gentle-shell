@@ -20,6 +20,8 @@ export interface GentleAiRenderState {
 	 * call (which pi never marks as started) still shows its outcome. */
 	finished?: boolean;
 	failed?: boolean;
+	/** The result only told that the command moved to the background, where it still runs. */
+	moved?: boolean;
 	/** Wall-clock ms of the first LIVE non-terminal observation — replays never
 	 * stamp a start — and of the terminal freeze, so a replayed row still shows
 	 * the true call duration. */
@@ -49,6 +51,7 @@ export interface GentleAiRenderContext {
 const LIFECYCLE_STATUS = {
 	PREPARING: "preparing",
 	RUNNING: "running",
+	MOVED: "in background",
 	COMPLETED: "completed",
 	FAILED: "failed",
 } as const;
@@ -58,6 +61,7 @@ type LifecycleStatus = (typeof LIFECYCLE_STATUS)[keyof typeof LIFECYCLE_STATUS];
 const STATUS_TONE: Record<LifecycleStatus, CardTone> = {
 	[LIFECYCLE_STATUS.PREPARING]: CARD_TONE.WARNING,
 	[LIFECYCLE_STATUS.RUNNING]: CARD_TONE.WARNING,
+	[LIFECYCLE_STATUS.MOVED]: CARD_TONE.WARNING,
 	[LIFECYCLE_STATUS.COMPLETED]: CARD_TONE.SUCCESS,
 	[LIFECYCLE_STATUS.FAILED]: CARD_TONE.ERROR,
 };
@@ -90,6 +94,14 @@ export function getGentleAiRenderState(state: unknown): GentleAiRenderState | un
 	if (existing && typeof existing === "object" && !Array.isArray(existing)) return existing as GentleAiRenderState;
 	return (rowState.gentleAiRender = {} as GentleAiRenderState);
 }
+
+/** The job a `bash` moved to the background runs as, from its result's details. */
+export function movedJobId(result: { details?: unknown } | undefined): string | undefined {
+	const id = (result?.details as { gentleJobs?: { jobId?: unknown } } | undefined)?.gentleJobs?.jobId;
+	return typeof id === "string" ? sanitizeTerminalText(id) : undefined;
+}
+
+export const movedJobText = (id: string): string => `running in the background as ${id}`;
 
 // The call row: the top rule, with the expand key at its right end once the
 // tool finished, and the command when expanded. pi renders the result
@@ -262,10 +274,16 @@ export function renderGentleAiResult(
 	context?: GentleAiRenderContext,
 ): GentleAiResultCard {
 	const textItems = result.content.flatMap((content) => (content.type === "text" ? [sanitizeTerminalText(content.text)] : []));
-	const text = textItems.some((item) => item.length > 0) ? textItems.join("\n") : "";
 	const isError = context?.isError ?? options.isError ?? false;
-	const tone = isError ? CARD_TONE.ERROR : options.isPartial ? CARD_TONE.WARNING : CARD_TONE.SUCCESS;
+	const movedJob = isError ? undefined : movedJobId(result);
+	const text = movedJob && options.expanded !== true ? movedJobText(movedJob) : textItems.some((item) => item.length > 0) ? textItems.join("\n") : "";
+	const tone = isError ? CARD_TONE.ERROR : options.isPartial || movedJob ? CARD_TONE.WARNING : CARD_TONE.SUCCESS;
 	const state = getGentleAiRenderState(context?.state);
+	if (state && movedJob) {
+		state.moved = true;
+		// The call row, drawn first, took the move for the end.
+		state.endedAt = undefined;
+	}
 	// The frozen duration rides the closing rule, right-aligned.
 	let elapsed: string | undefined;
 	if (state?.startedAt !== undefined && state.endedAt !== undefined) elapsed = formatElapsed(state.endedAt - state.startedAt);
@@ -309,7 +327,7 @@ export function renderGentleAiLifecycleCall(
 	const status: LifecycleStatus = failed
 		? LIFECYCLE_STATUS.FAILED
 		: finished
-			? LIFECYCLE_STATUS.COMPLETED
+			? state?.moved === true ? LIFECYCLE_STATUS.MOVED : LIFECYCLE_STATUS.COMPLETED
 			: context?.argsComplete === false
 				? LIFECYCLE_STATUS.PREPARING
 				: LIFECYCLE_STATUS.RUNNING;

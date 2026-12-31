@@ -25,6 +25,12 @@ const noun = (job: JobRecord) => (job.kind === "monitor" ? "Monitor" : "Backgrou
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const JOB_WAIT_TEXT = "Continue independent in-scope work now; end the turn to wait only when none remains.";
 
+/** Model-facing result of a foreground `bash` the user moved to the background. */
+export function movedToBackgroundText(job: JobRecord, canStop: boolean): string {
+	const output = job.logIncomplete === undefined ? "including everything printed so far" : `without part of what was printed before the move (${job.logIncomplete})`;
+	return `The user moved this command to the background. It has not finished: it keeps running in the background as ${job.id}, and its timeout no longer applies.\nOutput, ${output}: ${job.outputPath}\nIts exit notice is pushed automatically, once. Do not run the command again. ${JOB_WAIT_TEXT} Resume dependent work on the exit notice.${canStop ? " Stop it with job_stop." : ""}`;
+}
+
 /** What changed on the registry, so a listener can ignore a no-op stop. */
 export type BackgroundJobsChange =
 	| { kind: "start"; job: JobRecord }
@@ -47,7 +53,7 @@ export function jobNoticeText(job: JobRecord): string {
 	const lines = [`${noun(job)} ${quoted(job)} ${outcome}${duration}${events}.`, `Command: ${job.command}`];
 	if (job.tail.length > 0) lines.push("Last output:", ...job.tail);
 	else lines.push("No output.");
-	lines.push(`Full output: ${job.outputPath} (read it with the read tool if you need more).`);
+	lines.push(`${job.logIncomplete === undefined ? "Full output" : `Incomplete output (${job.logIncomplete})`}: ${job.outputPath} (read it with the read tool if you need more).`);
 	const failed = job.status === "failed" || (job.status === "exited" && job.exitCode !== 0);
 	// A human stop is an explicit limit on this job, never an obstacle to work around.
 	lines.push(job.status === "stopped"
@@ -79,7 +85,7 @@ export function monitorStoppedText(job: JobRecord, reason: MonitorStopReason): s
 function listLine(job: JobRecord, now: number, stopping: boolean): string {
 	const ended = job.endedAt ?? now;
 	const status = `${job.kind === "monitor" ? "monitor " : ""}${stopping ? "stopping" : job.status === "exited" ? `exited ${job.exitCode ?? "?"}` : job.status}`;
-	return `${job.id} · ${status} · ${job.label} · ${formatJobDuration(ended - job.startedAt)} · ${job.outputPath}`;
+	return `${job.id} · ${status} · ${job.label} · ${formatJobDuration(ended - job.startedAt)} · ${job.outputPath}${job.logIncomplete === undefined ? "" : ` (incomplete: ${job.logIncomplete})`}`;
 }
 
 type ToolText = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };

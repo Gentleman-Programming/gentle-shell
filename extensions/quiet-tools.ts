@@ -16,7 +16,7 @@ import { GentleAiElapsedTimingLedger } from "../lib/gentle-ai-elapsed-store.ts";
 import { quietToolsEnabled } from "../lib/quiet-tools-config.ts";
 import { registerCompactCodemode } from "../lib/codemode-renderer.ts";
 import { offerBuiltinCodemodeOptOut, type BuiltinCodemodeOptOutOptions } from "../lib/builtin-codemode-optout.ts";
-import { getGentleAiRenderState, renderGentleAiLifecycleCall, renderGentleAiResult, type GentleAiRenderContext } from "../lib/gentle-ai-renderer.ts";
+import { getGentleAiRenderState, movedJobId, movedJobText, renderGentleAiLifecycleCall, renderGentleAiResult, type GentleAiRenderContext } from "../lib/gentle-ai-renderer.ts";
 import {
 	CARD_TONE, CardFrame, cardAwaitingResult, cardBottom, cardInnerWidth, cardLine, cardRunningLine, cardTopRows, floatRows, markCardResult,
 	type CardRowContext, type CardTheme,
@@ -551,11 +551,14 @@ class ToolCardTop implements Component {
 		// Bash headings also read the live Card content preference. Neither input
 		// should invalidate unrelated cards or make a settled heading track a clock.
 		const minimal = this.followsCardContent && cardContent() === CARD_CONTENT.MINIMAL;
-		const revision = (running ? 1 : 0) | (minimal ? 2 : 0);
-		return this.rows.render(target, revision, () => floatRows(this.tone, this.theme, target, (inner) => ({
-			head: cardTopRows({ title: this.header(inner), glyph: this.glyph, body: [], tone: this.tone }, this.theme, inner, this.hint),
-			body: running ? [cardRunningLine(this.tone, this.theme, inner)] : undefined,
-			bottom: running ? cardBottom(this.tone, this.theme, inner) : undefined,
+		// The result, built after this call, tells that a command moved to the background.
+		const moved = this.tone === CARD_TONE.SUCCESS && getGentleAiRenderState(this.row?.state)?.moved === true;
+		const tone = moved ? CARD_TONE.WARNING : this.tone;
+		const revision = (running ? 1 : 0) | (minimal ? 2 : 0) | (moved ? 4 : 0);
+		return this.rows.render(target, revision, () => floatRows(tone, this.theme, target, (inner) => ({
+			head: cardTopRows({ title: this.header(inner), glyph: this.glyph, body: [], tone }, this.theme, inner, this.hint),
+			body: running ? [cardRunningLine(tone, this.theme, inner)] : undefined,
+			bottom: running ? cardBottom(tone, this.theme, inner) : undefined,
 		})));
 	}
 
@@ -709,8 +712,12 @@ export function createQuietToolRenderer(
 			if (directResult) {
 				return renderGentleAiResult(safeResult, { expanded: options.expanded, isPartial: options.isPartial, isError }, theme, renderContext ? withElapsedTiming(renderContext as GentleAiRenderContext) : undefined);
 			}
-			const resultTone = toolTone(options.isPartial === true, isError);
+			const movedJob = isError ? undefined : movedJobId(result);
+			const movedState = movedJob ? getGentleAiRenderState(renderContext?.state) : undefined;
+			if (movedState) movedState.moved = true;
+			const resultTone = toolTone(options.isPartial === true || movedJob !== undefined, isError);
 			const carded = (component: () => Component, cacheable = options.isPartial !== true): Component => new ToolCardBody(component, resultTone, theme, cacheable);
+			if (movedJob && !options.expanded) return carded(() => new BoundedRows([{ text: theme.fg("muted", movedJobText(movedJob)), rows: 1 }]));
 			// Under the minimal Card content preference, every quiet tool draws
 			// the command alone while collapsed; the expand key still reveals
 			// the full result. Failures keep their bounded error tail so a red
@@ -772,6 +779,24 @@ function registerQuietTool(pi: ExtensionAPI, toolName: RegisteredToolName, resol
 	});
 }
 
+type ResultRenderer = Pick<ToolDefinition<any, any, any>, "renderResult">;
+
+/** Pi's own bash card, except that a command moved to the background is not drawn as one that finished. */
+function withMovedResult(native: ResultRenderer | undefined): ResultRenderer | undefined {
+	const renderResult = native?.renderResult;
+	if (!renderResult) return native;
+	return {
+		...native,
+		renderResult(result, options, theme, context) {
+			const id = context?.isError ? undefined : movedJobId(result);
+			if (!id) return renderResult.call(native, result, options, theme, context);
+			// Pi stops the card's clock while it draws a final result.
+			renderResult.call(native, result, options, theme, { ...context, lastComponent: undefined });
+			return new Text(options.expanded ? safeText(extractTextContent(sanitizedResult(result))) : theme.fg("warning", movedJobText(id)), 0, 0);
+		},
+	};
+}
+
 export default function quietTools(
 	pi: ExtensionAPI,
 	resolveOverride: GentleAiDevBinaryOverrideResolver = () => resolveGentleAiDevBinaryOverride(),
@@ -793,12 +818,12 @@ export default function quietTools(
 	});
 	// Only bash calls that render as gentle-ai cards carry a durable duration;
 	// every other quiet tool keeps its plain renderer and writes no entries.
-	const recordGentleTiming = (event: { toolCallId: string; toolName: string; args?: unknown }, endedAt?: number): void => {
+	const recordGentleTiming = (event: { toolCallId: string; toolName: string; args?: unknown; result?: { details?: unknown } }, endedAt?: number): void => {
 		const ledger = elapsedTiming;
 		if (!ledger || event.toolName !== "bash" || !isGentleAiDirectCommand(event.args as Record<string, unknown> | undefined, createGentleAiCommandArguments(resolveQuietToolsDevBinaryPath(resolveOverride)))) return;
 		try {
 			if (endedAt === undefined) ledger.recordStart(event.toolCallId, Date.now());
-			else ledger.recordEnd(event.toolCallId, endedAt);
+			else if (!movedJobId(event.result)) ledger.recordEnd(event.toolCallId, endedAt); // A command moved to the background has not ended.
 		} catch { /* Timing persistence is best-effort and never breaks the tool event. */ }
 	};
 	pi.on("tool_execution_start", (event) => recordGentleTiming(event));
@@ -816,7 +841,9 @@ export default function quietTools(
 	const host = pi as typeof pi & { registerToolRenderer?: (resolver: (toolName: string, next: () => unknown) => unknown) => void };
 	if (typeof host.registerToolRenderer === "function") {
 		host.registerToolRenderer((toolName, next) =>
-			toolName === "bash" && cardContent() === CARD_CONTENT.MINIMAL ? createQuietToolRenderer("bash", resolveOverride, () => elapsedTiming) : next());
+			toolName !== "bash" ? next()
+				: cardContent() === CARD_CONTENT.MINIMAL ? createQuietToolRenderer("bash", resolveOverride, () => elapsedTiming)
+				: withMovedResult(next() as ResultRenderer | undefined));
 	}
 	return registerCompactCodemode(pi);
 }

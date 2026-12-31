@@ -414,7 +414,7 @@ gh run watch 12345 --exit-status                           # CI finished
 until curl -sf localhost:3000/health; do sleep 1; done     # server is up
 ```
 
-- Jobs run through Pi's own Bash execution: your configured `shellPath` and `shellCommandPrefix`, a process group per job, and process-tree kill. `bash_background` is a separate tool; native `bash` is unchanged.
+- Jobs run through Pi's own Bash execution: your configured `shellPath` and `shellCommandPrefix`, a process group per job, and process-tree kill. `bash_background` is a separate tool; `bash` still waits for its command, and `/gentle:to-background` turns a running one into a job.
 - The exit notice uses the same delivery as background subagent results: it is steered into a running turn at the next turn boundary, or stored and wakes an idle session. The agent reads the result and continues the authorized work that depended on the job; a non-zero exit is an obstacle to diagnose, not the end of the task. A job the agent stops with `job_stop` sends no notice; one you stop from `/gentle:jobs` is reported to the agent as stopped by the user.
 - stdout and stderr go to a temp file (`gentle-jobs-*/job-N.log`), never into the context; the agent reads it with `read` when it needs more than the tail. The tail keeps the last 20 lines, each capped at its newest 2,000 characters, and the log directory is removed when the session shuts down.
 - `bash_background` passes through the same command confirmation, YOLO waiver, and child safety guards as `bash`.

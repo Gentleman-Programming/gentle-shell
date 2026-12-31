@@ -86,11 +86,12 @@ export async function commitSliceReport(cwd: string, git: Git = runGit): Promise
 
 /**
  * tool_result patch for a successful parent `git commit`: the slice line appended, structured content kept.
- * Only foreground `bash`: a background job's result arrives before its commit exists.
+ * Only foreground `bash`: the result of a background job, or of a command moved to one, arrives before its commit exists.
  */
-export async function commitSliceToolResult(event: Pick<ToolResultEvent, "toolName" | "input" | "isError" | "content" | "structuredContent">, cwd: string, git: Git = runGit): Promise<ToolResultEventResult | undefined> {
+export async function commitSliceToolResult(event: Pick<ToolResultEvent, "toolName" | "input" | "isError" | "content" | "structuredContent"> & { details?: unknown }, cwd: string, git: Git = runGit): Promise<ToolResultEventResult | undefined> {
 	const command = (event.input as { command?: unknown } | undefined)?.command;
 	if (event.toolName !== "bash" || event.isError !== false || typeof command !== "string" || !isGitCommitCommand(command)) return undefined;
+	if ((event.details as { gentleJobs?: unknown } | undefined)?.gentleJobs) return undefined;
 	const report = await commitSliceReport(commitTargetDirectory(command, cwd), git);
 	if (!report) return undefined;
 	return {

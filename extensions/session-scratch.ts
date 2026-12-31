@@ -416,6 +416,8 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 			pending.delete(event.toolCallId);
 			const command = (event.input as { command?: unknown } | undefined)?.command;
 			if (event.toolName !== "bash" || event.isError !== false || typeof command !== "string") return undefined;
+			// Moved to the background: the clone is not there yet.
+			if ((event.details as { gentleJobs?: unknown } | undefined)?.gentleJobs) return undefined;
 			try { await capture(targets, command); } catch { /* Capture never changes a tool result. */ }
 			return undefined;
 		});

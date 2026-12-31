@@ -12,7 +12,7 @@
 // (`createLocalBashOperations`), so the configured shell, the command
 // transport, process groups, and process-tree kill match native Bash.
 
-import { createWriteStream } from "node:fs";
+import { createWriteStream, openSync } from "node:fs";
 import { join } from "node:path";
 
 /** The background sibling of Pi's native `bash` tool. */
@@ -97,6 +97,7 @@ export function createOutputTail() {
 export interface JobExecOperations {
 	exec(command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal }): Promise<{ exitCode: number | null }>;
 }
+type JobExec = (options: { onData: (data: Buffer) => void; signal: AbortSignal }) => Promise<{ exitCode: number | null }>;
 
 export type JobStatus = "running" | "exited" | "stopped" | "failed";
 /** A command reports its exit; a monitor also reports each output line. */
@@ -112,6 +113,8 @@ export interface JobRecord {
 	readonly cwd: string;
 	readonly ownerSessionId: string;
 	readonly outputPath: string;
+	/** Taken-over command only: why part of its output is not in the log. */
+	logIncomplete?: string;
 	readonly startedAt: number;
 	status: JobStatus;
 	exitCode?: number | null;
@@ -135,6 +138,8 @@ export interface JobStartRequest {
 	kind?: JobKind;
 	/** Called with each complete output line, and the last partial one at exit. */
 	onLine?: (line: string) => void;
+	/** Takes over a command that is already running instead of starting `command`. */
+	adopt?: { startedAt: number; exec: JobExec };
 }
 
 export interface JobRegistryDeps {
@@ -168,11 +173,16 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 
 	const running = () => [...jobs.values()].filter((job) => job.status === "running").length;
 
+	const shellExec = ({ command, cwd }: JobStartRequest): JobExec => {
+		const { operations, commandPrefix } = deps.shell(cwd);
+		return (options) => operations.exec(commandPrefix ? `${commandPrefix}\n${command}` : command, cwd, options);
+	};
+
 	const start = (request: JobStartRequest): JobRecord => {
 		if (running() >= MAX_RUNNING_JOBS) {
 			throw new Error(`${MAX_RUNNING_JOBS} background jobs are already running; stop one with job_stop first.`);
 		}
-		const { operations, commandPrefix } = deps.shell(request.cwd);
+		const exec = request.adopt?.exec ?? shellExec(request);
 		const id = `job-${++counter}`;
 		const explicitLabel = request.label?.trim() || undefined;
 		const job: JobRecord = {
@@ -184,19 +194,20 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			cwd: request.cwd,
 			ownerSessionId: request.ownerSessionId,
 			outputPath: join(deps.outputDir(), `${id}.log`),
-			startedAt: deps.now(),
+			startedAt: request.adopt?.startedAt ?? deps.now(),
 			status: "running",
 			tail: [],
 		};
-		const output = createWriteStream(job.outputPath);
-		output.on("error", () => { /* A lost log must not crash the session; the tail survives. */ });
+		// A command taken over already has output that only the log can keep, so it needs one: this throws without it.
+		const output = createWriteStream(job.outputPath, request.adopt ? { fd: openSync(job.outputPath, "w") } : undefined);
+		const noteLogError = () => { if (request.adopt && output.errored) job.logIncomplete ??= output.errored.message; };
+		output.on("error", noteLogError); // A lost log must not crash the session; the tail survives.
 		const tail = createOutputTail();
 		// Streaming decode keeps a multibyte character split across chunks intact.
 		const decoder = new TextDecoder("utf-8");
 		const abort = new AbortController();
 		jobs.set(id, job);
 		aborts.set(id, abort);
-		const execCommand = commandPrefix ? `${commandPrefix}\n${request.command}` : request.command;
 		let linePartial = "";
 		const emitLines = (text: string, end: boolean) => {
 			if (!request.onLine) return;
@@ -235,8 +246,9 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			}
 			aborts.delete(id);
 			await new Promise<void>((resolve) => output.end(resolve));
+			noteLogError(); // The error event of a last failed write can come later than this.
 		};
-		const run = operations.exec(execCommand, request.cwd, { onData, signal: abort.signal }).then(
+		const run = exec({ onData, signal: abort.signal }).then(
 			({ exitCode }) => finish(() => {
 				job.status = "exited";
 				job.exitCode = exitCode;

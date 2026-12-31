@@ -3,12 +3,13 @@ import test from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initTheme, keyHint } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, initTheme, keyHint } from "@earendil-works/pi-coding-agent";
 import { imageFallback, visibleWidth } from "@earendil-works/pi-tui";
 import { cardBody, cardHint, cardTitle, cardTone } from "./gentle-card-text.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
+import { jobDetails } from "../lib/background-jobs-tools.ts";
 import { formatToolCall } from "../lib/tool-call-title.ts";
 import piPretty from "../extensions/pi-pretty.ts";
 import productionQuietTools, {
@@ -1694,6 +1695,67 @@ test("minimal command-only cards keep the bounded error tail of failed calls", (
 		assert.match(rendered, /error two\nerror three\nerror four/, `${toolName}: a failed call says why while collapsed`);
 		assert.doesNotMatch(rendered, /to expand/);
 	}
+});
+
+const movedResult = () => textResult("The user moved this command to the background.\nStop it with job_stop.", jobDetails({
+	id: "job-7", kind: "command", label: "build", command: "build", cwd: "/repo", ownerSessionId: "s1", outputPath: "/tmp/job-7.log", startedAt: 0, status: "running", tail: [],
+}));
+
+test("the card of a moved command says in one line that it runs in the background, without the success tone", (t) => {
+	const bash = registeredQuietTools().get("bash");
+	const args = { command: "npm run build" };
+	const context = (overrides: Record<string, unknown> = {}) => routineRenderContext({ args, executionStarted: true, isPartial: false, state: {}, ...overrides });
+	for (const level of [CARD_CONTENT.MINIMAL, CARD_CONTENT.DEFAULT]) {
+		useCardContent(t, level);
+		const rows = piToolRow(bash, args, movedResult(), context(), 100);
+		assert.equal(rows.length, 3, rows.join("\n"));
+		assert.match(rows[1]!, /^│ running in the background as job-7 +│$/);
+		const painted = piToolRow(bash, args, movedResult(), context(), 100, statusTheme).join("\n");
+		assert.match(painted, /<warning>╭/);
+		assert.match(painted, /<warning>╰/);
+		assert.doesNotMatch(painted, /<success>/);
+		assert.match(piToolRow(bash, args, movedResult(), context({ expanded: true }), 100).join("\n"), /Stop it with job_stop\./);
+	}
+	const ordinary = piToolRow(bash, args, textResult("done"), context(), 100, statusTheme).join("\n");
+	assert.match(ordinary, /<success>╭/);
+	assert.doesNotMatch(ordinary, /<warning>|background/);
+});
+
+test("with the default Card content, Pi's own bash card does not show a moved command as finished", (t) => {
+	useCardContent(t, CARD_CONTENT.DEFAULT);
+	const { pi } = createPi();
+	let resolve!: (toolName: string, next: () => unknown) => any;
+	Object.assign(pi, { getSettings: () => ({}), registerToolRenderer: (resolver: typeof resolve) => { resolve = resolver; } });
+	withEnv({ GENTLE_PI_QUIET_TOOLS: undefined }, () => productionQuietTools(pi as any, () => undefined));
+	const native = createBashToolDefinition("/repo");
+	const bash = resolve("bash", () => native);
+	const args = { command: "npm run build" };
+	const draw = (tool: any, result: ReturnType<typeof textResult>, expanded: boolean, state: Record<string, unknown> = {}) => tool.renderResult(result, { expanded, isPartial: false }, passthroughTheme,
+		routineRenderContext({ args, executionStarted: true, isPartial: false, expanded, durationMs: 5000, state })).render(100).map(stripAnsi).join("\n");
+	const state: Record<string, unknown> = { startedAt: 1, interval: setInterval(() => {}, 60_000) };
+	t.after(() => clearInterval(state.interval as NodeJS.Timeout | undefined));
+	assert.equal(draw(bash, movedResult(), false, state).trim(), "running in the background as job-7");
+	assert.equal(state.interval, undefined, "Pi's clock stops");
+	assert.match(draw(bash, movedResult(), true), /Stop it with job_stop\./);
+	assert.doesNotMatch(draw(bash, movedResult(), true), /Took/);
+	assert.equal(draw(bash, textResult("done"), false), draw(native, textResult("done"), false), "an ordinary command keeps Pi's card");
+	assert.equal(resolve("bash", () => undefined), undefined);
+});
+
+test("a moved Gentle AI command keeps no end time, and an ordinary one still does", () => {
+	const { pi, hooks } = createPi();
+	const appended: Array<{ toolCallId: string; endedAt?: number }> = [];
+	Object.assign(pi, { appendEntry: (_type: string, data: { toolCallId: string; endedAt?: number }) => appended.push(data), getSettings: () => ({}) });
+	withEnv({ GENTLE_PI_QUIET_TOOLS: undefined }, () => productionQuietTools(pi as any, () => undefined));
+	const ctx = { sessionManager: { getEntries: () => appended.map((data) => ({ type: "custom", customType: "gentle-ai-elapsed-timing/v1", data })) } };
+	const emit = (name: string, event: object) => { for (const hook of hooks.get(name)!) hook(event, ctx); };
+	emit("session_start", {});
+	const args = { command: "gentle-ai review start" };
+	for (const [toolCallId, result] of [["moved", movedResult()], ["ordinary", textResult("{}")]] as const) {
+		emit("tool_execution_start", { toolCallId, toolName: "bash", args });
+		emit("tool_execution_end", { toolCallId, toolName: "bash", args, result, isError: false });
+	}
+	assert.deepEqual(appended.map(({ toolCallId, endedAt }) => [toolCallId, endedAt !== undefined]), [["moved", false], ["ordinary", false], ["ordinary", true]]);
 });
 
 test("every quiet tool card shows only the command while collapsed and stays expandable", (t) => {

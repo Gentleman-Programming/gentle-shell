@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
+import { TINYASR_LANGUAGES, type TinyAsrLanguage, type VoiceEngine } from "./voice-artifacts.ts";
 
 // Persisted voice preferences live in the Gentle AI config home, not inside
 // the voice directory, so reading them touches no voice install. Each setting
@@ -22,6 +23,7 @@ interface VoicePreferences {
 	maxRecordingMinutes?: number;
 	vocabulary?: string[];
 	microphone?: VoiceMicrophoneChoice;
+	engine?: VoiceEngine;
 }
 
 /** The microphone to record from. Its name is kept to show it while it is unplugged. */
@@ -39,6 +41,13 @@ export function usableMicrophone(value: unknown): VoiceMicrophoneChoice | undefi
 	return [id, name].every((text) => typeof text === "string" && MICROPHONE_TEXT.test(text)) ? { id: id as string, name: name as string } : undefined;
 }
 
+export function usableEngine(value: unknown): VoiceEngine | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const { id, language } = value as Record<string, unknown>;
+	if (id === "parakeet") return { id };
+	return id === "tinyasr" && TINYASR_LANGUAGES.includes(language as TinyAsrLanguage) ? { id, language: language as TinyAsrLanguage } : undefined;
+}
+
 /** Words the recognizer should favor. The worker refuses anything else. */
 export const VOICE_VOCABULARY_LIMIT = 100;
 const VOCABULARY_WORD = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'+#_-]{0,39}$/u;
@@ -53,7 +62,7 @@ function parseVoicePreferences(raw: string): VoicePreferences | undefined {
 	try {
 		const value: unknown = JSON.parse(raw);
 		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-		const { schema, pushToTalk, maxRecordingMinutes, vocabulary, microphone, ...unknownFields } = value as Record<string, unknown>;
+		const { schema, pushToTalk, maxRecordingMinutes, vocabulary, microphone, engine, ...unknownFields } = value as Record<string, unknown>;
 		if (schema !== VOICE_SETTINGS_SCHEMA || Object.keys(unknownFields).length !== 0) return undefined;
 		return {
 			pushToTalk: typeof pushToTalk === "boolean" ? pushToTalk : undefined,
@@ -62,6 +71,7 @@ function parseVoicePreferences(raw: string): VoicePreferences | undefined {
 				: undefined,
 			vocabulary: usableVocabulary(vocabulary),
 			microphone: usableMicrophone(microphone),
+			engine: usableEngine(engine),
 		};
 	} catch { return undefined; }
 }
@@ -94,6 +104,10 @@ export function readVoiceMicrophone(options: VoiceSettingsOptions = {}): VoiceMi
 	return readVoicePreferences(options)?.microphone;
 }
 
+export function readVoiceEngine(options: VoiceSettingsOptions = {}): VoiceEngine {
+	return readVoicePreferences(options)?.engine ?? { id: "parakeet" };
+}
+
 export function writeVoicePushToTalk(enabled: boolean, options: VoiceSettingsOptions = {}): string {
 	return updateVoiceSettings({ pushToTalk: enabled }, options);
 }
@@ -108,11 +122,11 @@ export function updateVoiceSettings(changes: VoicePreferences, options: VoiceSet
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
 	}
-	const { pushToTalk = false, maxRecordingMinutes, vocabulary, microphone } = { ...(raw === undefined ? undefined : parseVoicePreferences(raw)), ...changes };
+	const { pushToTalk = false, maxRecordingMinutes, vocabulary, microphone, engine } = { ...(raw === undefined ? undefined : parseVoicePreferences(raw)), ...changes };
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	mkdirSync(home, { recursive: true });
 	try {
-		writeFileSync(temporary, `${JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk, maxRecordingMinutes, vocabulary: vocabulary?.length ? vocabulary : undefined, microphone })}\n`, { flag: "wx", mode: 0o600 });
+		writeFileSync(temporary, `${JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk, maxRecordingMinutes, vocabulary: vocabulary?.length ? vocabulary : undefined, microphone, engine: engine?.id === "parakeet" ? undefined : engine })}\n`, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, path);
 	} finally {
 		try { unlinkSync(temporary); } catch { /* Rename consumed the temporary file. */ }

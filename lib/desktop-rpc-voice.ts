@@ -15,8 +15,8 @@ import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInst
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
 import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
 import { listVoiceMicrophones, testVoiceMicrophone, type VoiceMicrophone, type VoiceMicrophoneTest } from "./voice-microphone.ts";
-import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoiceVocabulary, updateVoiceSettings, usableMicrophone, usableVocabulary, VOICE_VOCABULARY_LIMIT, type VoiceMicrophoneChoice, type VoiceSettingsOptions } from "./voice-settings.ts";
-import type { VoiceTarget } from "./voice-artifacts.ts";
+import { readVoiceEngine, readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoiceVocabulary, updateVoiceSettings, usableEngine, usableMicrophone, usableVocabulary, VOICE_VOCABULARY_LIMIT, type VoiceMicrophoneChoice, type VoiceSettingsOptions } from "./voice-settings.ts";
+import { TINYASR_LANGUAGES, VOICE_ENGINE_MODELS, voiceModelBytes, type VoiceEngine, type VoiceTarget } from "./voice-artifacts.ts";
 
 export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel", "voice_settings", "voice_set_settings", "voice_test_start", "voice_test_stop"] as const;
 export const DESKTOP_VOICE_EVENT = "voice_update";
@@ -55,6 +55,17 @@ export interface DesktopVoiceUpdate extends DesktopVoiceStatus {
 	level?: number;
 }
 
+/** A speech engine the app can offer. */
+export interface DesktopVoiceEngine {
+	id: VoiceEngine["id"];
+	/** The model is installed; the shared runtime may still be missing. */
+	model_installed: boolean;
+	/** The model's download. */
+	download_bytes: number;
+	/** One of these must be chosen; null when the engine detects the language. */
+	languages: readonly string[] | null;
+}
+
 /** The `voice_settings` answer, and that of `voice_set_settings`. */
 export interface DesktopVoiceSettings {
 	installed: boolean;
@@ -64,6 +75,9 @@ export interface DesktopVoiceSettings {
 	microphones: VoiceMicrophone[] | null;
 	vocabulary: string[];
 	vocabulary_limit: number;
+	/** The chosen engine: `installed`, `voice_status` and `voice_install` are about it. */
+	engine: VoiceEngine;
+	engines: DesktopVoiceEngine[];
 }
 
 /** The `voice_microphone` event: the microphones and the running test. */
@@ -227,13 +241,19 @@ export class DesktopVoiceBridge {
 		return diagnoseVoicePlatform((this.options.probe ?? readVoicePlatformProbe)()).target;
 	}
 
+	/** The install status of the chosen engine, or of another one. */
+	private readInstall(target: VoiceTarget | undefined, engine = readVoiceEngine({ env: this.options.env }).id) {
+		const { voiceHome, env } = this.options;
+		return (this.options.readStatus ?? readVoiceStatus)({ voiceHome, env, target, model: VOICE_ENGINE_MODELS[engine] });
+	}
+
 	private async status(): Promise<DesktopVoiceStatus> {
 		const target = this.target();
 		// A dictation only starts on a verified install, so its events, several a
 		// second, do not read it again.
 		let installed = this.session !== undefined;
 		if (target && !installed) {
-			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
+			const read = await this.readInstall(target);
 			installed = read.model.state === "installed" && read.runtime?.state === "installed";
 		}
 		const state = this.session?.state;
@@ -291,9 +311,10 @@ export class DesktopVoiceBridge {
 			}
 		};
 		const common = { voiceHome: this.options.voiceHome, env: this.options.env, onProgress };
+		const manifest = VOICE_ENGINE_MODELS[readVoiceEngine({ env: this.options.env }).id];
 		const task = (async () => {
 			await (this.options.installRuntime ?? installVoiceRuntime)({ ...common, target });
-			await (this.options.installModel ?? installVoiceModel)(common);
+			await (this.options.installModel ?? installVoiceModel)({ ...common, manifest });
 		})();
 		this.installTask = task;
 		if (take === this.takeSequence) this.lastError = null;
@@ -329,7 +350,8 @@ export class DesktopVoiceBridge {
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
 		// Another start may have claimed the microphone during the install check.
 		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
-		if (this.warm && (!installed || !this.warm.canResume(target))) {
+		const engine = readVoiceEngine({ env: this.options.env });
+		if (this.warm && (!installed || !this.warm.canResume(target, engine))) {
 			void this.warm.cancel().catch(() => {});
 			this.warm = undefined;
 		}
@@ -343,6 +365,7 @@ export class DesktopVoiceBridge {
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
 			stopOnSilence: true,
+			engine,
 			vocabulary: () => readVoiceVocabulary({ env: this.options.env }),
 			microphone: () => readVoiceMicrophone({ env: this.options.env })?.id,
 			onPartial: (text) => {
@@ -454,15 +477,24 @@ export class DesktopVoiceBridge {
 	}
 
 	private async readSettings(): Promise<DesktopVoiceSettings> {
-		const { env, voiceHome } = this.options;
+		const { env } = this.options;
 		const target = this.target();
-		const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome, env, target });
+		const engine = readVoiceEngine({ env });
+		const read = await this.readInstall(target, engine.id);
+		const engines = await Promise.all((["parakeet", "tinyasr"] as const).map(async (id): Promise<DesktopVoiceEngine> => ({
+			id,
+			model_installed: (id === engine.id ? read : await this.readInstall(target, id)).model.state === "installed",
+			download_bytes: voiceModelBytes(id),
+			languages: id === "tinyasr" ? TINYASR_LANGUAGES : null,
+		})));
 		return {
 			installed: target !== undefined && read.model.state === "installed" && read.runtime?.state === "installed",
 			microphone: readVoiceMicrophone({ env }) ?? null,
 			microphones: this.microphones,
 			vocabulary: readVoiceVocabulary({ env }),
 			vocabulary_limit: VOICE_VOCABULARY_LIMIT,
+			engine,
+			engines,
 		};
 	}
 
@@ -470,13 +502,18 @@ export class DesktopVoiceBridge {
 	private async setSettings(params: Record<string, unknown>): Promise<DesktopRpcOutcome> {
 		const invalid: DesktopRpcOutcome = { ok: false, error: INVALID_VOICE_PARAMS };
 		if (Object.keys(params).length !== 1) return invalid;
-		const { vocabulary, microphone } = params;
-		if (Array.isArray(vocabulary)) {
+		const { vocabulary, microphone, engine } = params;
+		const chosenEngine = usableEngine(engine);
+		if (engine !== undefined) {
+			// The running download and its progress belong to the current engine.
+			if (this.installTask) return { ok: false, error: VOICE_ERRORS.already_installing };
+			if (!chosenEngine || Object.keys(engine as object).length !== Object.keys(chosenEngine).length) return invalid;
+		} else if (Array.isArray(vocabulary)) {
 			if (JSON.stringify(usableVocabulary(vocabulary) ?? []) !== JSON.stringify(vocabulary)) return invalid;
 		} else if (microphone === undefined || (microphone !== null && !usableMicrophone(microphone))) return invalid;
 		const { env } = this.options;
 		try {
-			updateVoiceSettings(Array.isArray(vocabulary) ? { vocabulary: vocabulary as string[] } : { microphone: usableMicrophone(microphone) }, { env });
+			updateVoiceSettings(chosenEngine ? { engine: chosenEngine } : Array.isArray(vocabulary) ? { vocabulary: vocabulary as string[] } : { microphone: usableMicrophone(microphone) }, { env });
 		} catch {
 			return { ok: false, error: VOICE_ERRORS.settings_failed };
 		}

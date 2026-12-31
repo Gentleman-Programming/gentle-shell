@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
-	CARD_STYLE, CARD_TONE, cardAwaitingResult, cardRunningLine, cardStyle, cardTopRows, headingFits, markCardResult, panelExtraRows, panelHeaderRow, renderCard, setCardStyle,
+	CARD_STYLE, CARD_TONE, cardAwaitingResult, cardRunningLine, cardStyle, cardTopRows, cardTopTitleRoom, headingFits, markCardResult, panelExtraRows, panelHeaderRow, renderCard, setCardStyle,
 	type Card, type CardStyle, type CardTone,
 } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
@@ -158,6 +158,36 @@ test("tool heading continuation reserves configured hint columns before ANSI and
 		assert.ok(lines.every((line) => visibleWidth(line) <= width));
 		assert.ok(!lines.some((line) => stripAnsi(line).includes("configured key")));
 	}
+});
+
+test("cardTopRows keeps a hint only while twelve heading columns remain, then hands the heading the whole room", () => {
+	const value = card({ title: "bash $ git status --short --branch", subtitle: undefined, body: [] });
+	const hint = "ctrl+o to expand";
+	const bodyRow = (width: number, text: string): string => `│ ${text}${" ".repeat(width - 4 - text.length)} │`;
+	// 38 columns leave exactly twelve beside the hint: it stays.
+	const kept = cardTopRows(value, plainTheme, 38, hint).map(stripAnsi);
+	assert.deepEqual(kept, ["╭─ ✿ bash $ git ─── ctrl+o to expand ╮", bodyRow(38, "status"), bodyRow(38, "--short"), bodyRow(38, "--branch")]);
+	// One column fewer and the hint would leave eleven: the heading takes its room.
+	const dropped = cardTopRows(value, plainTheme, 37, hint).map(stripAnsi);
+	assert.deepEqual(dropped, ["╭─ ✿ bash $ git status --short ─────╮", bodyRow(37, "--branch")]);
+	assert.ok(kept.every((line) => visibleWidth(line) === 38));
+	assert.ok(dropped.every((line) => visibleWidth(line) === 37));
+});
+
+test("cardTopTitleRoom hands a heading the rule's columns outside its chrome, glyph, subtitle and the hint it keeps", () => {
+	const hint = "ctrl+o to expand";
+	// A kept hint costs its sixteen columns and the two around it; twelve heading columns are the least it may leave.
+	assert.deepEqual(cardTopTitleRoom("$", 80, hint), { room: 54, hint });
+	assert.deepEqual(cardTopTitleRoom("$", 38, hint), { room: 12, hint }, "twelve heading columns still keep the hint");
+	assert.deepEqual(cardTopTitleRoom("$", 37, hint), { room: 29, hint: undefined }, "one column fewer and the heading takes the hint's columns too");
+	assert.deepEqual(cardTopTitleRoom("$", 20, hint), { room: 12, hint: undefined });
+	// Six columns of chrome around the glyph and its space; the default glyph is one column wide.
+	assert.deepEqual(cardTopTitleRoom("$", 20), { room: 12, hint: undefined });
+	assert.deepEqual(cardTopTitleRoom(undefined, 20, hint), { room: 12, hint: undefined }, "the default glyph");
+	assert.deepEqual(cardTopTitleRoom("🌹︎", 20, hint), { room: 11, hint: undefined }, "a two-column glyph costs the heading one column");
+	assert.deepEqual(cardTopTitleRoom("$", 40, hint, "2 running"), { room: 20, hint: undefined }, "a subtitle and its three separator columns come off first");
+	assert.deepEqual(cardTopTitleRoom("$", 20.9, hint), { room: 12, hint: undefined }, "a fractional width budgets its whole columns");
+	assert.deepEqual(cardTopTitleRoom("$", 7, hint), { room: 1, hint: undefined }, "the room never drops below one column");
 });
 
 test("tool previews share the frame with a configurable physical-row budget", () => {

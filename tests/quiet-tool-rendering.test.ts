@@ -1873,3 +1873,30 @@ test("a minimal bash title clips complete graphemes, so a two-column emoji glyph
 		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
 	}
 });
+
+test("a minimal bash title clips variation-selector and joined emoji as single glyphs, with an ASCII control", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// `❤️` is `❤` plus U+FE0F, `👨‍👩‍👧` joins three emoji with ZWJ, `👍🏽` carries a
+	// skin-tone modifier and `🇦🇷` pairs two regional indicators: several codepoints
+	// that render as one two-column glyph, so a scan that measures codepoints
+	// splits the cluster, drops its selector or overflows the row. The ASCII row
+	// is the control: one column per glyph, the same clip.
+	const cases = [
+		[10, "printf ❤️abcdef", "printf ❤️…"],
+		[11, "printf ❤️abcdef", "printf ❤️a…"],
+		[15, "printf ❤️abcdef", "printf ❤️abcdef"],
+		[10, "echo ❤️abcdefghij", "echo ❤️ab…"],
+		[10, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧…"],
+		[11, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧a…"],
+		[10, "printf 👍🏽abcdef", "printf 👍🏽…"],
+		[11, "printf 👍🏽abcdef", "printf 👍🏽a…"],
+		[10, "printf 🇦🇷abcdef", "printf 🇦🇷…"],
+		[11, "printf 🇦🇷abcdef", "printf 🇦🇷a…"],
+		[12, "printf abcdefghij", "printf abcd…"],
+	] as const;
+	for (const [width, command, title] of cases) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title "${command}" without splitting a glyph`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});

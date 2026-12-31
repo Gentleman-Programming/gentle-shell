@@ -108,7 +108,10 @@ export const USAGE_UNAVAILABLE = { code: "usage_unavailable", message: "Usage ow
 /**
  * The five statuses, derived only from facts the owner already holds. A
  * present snapshot wins before failure: `failed` names a provider with no data
- * whose latest refresh settled empty, while a retained snapshot keeps `ok` (or
+ * whose latest refresh failed (threw, malformed, timed out, or a built-in
+ * answered empty) — a registered source resolving a literal `undefined`
+ * ("nothing to show yet") is not a failure and stays `pending`, while a
+ * retained snapshot keeps `ok` (or
  * `stale` when old) and exposes its own age through `fetchedAt`. A header-only
  * provider (`refreshable: false`, Anthropic) never ages into `stale` — its
  * windows arrive with responses, not through a fetch cycle.

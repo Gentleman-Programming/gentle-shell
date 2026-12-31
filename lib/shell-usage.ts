@@ -258,6 +258,31 @@ export function parseProviderUsage(value: unknown, expectedProvider: string): Pr
 	return { provider: raw.provider, plan: typeof raw.plan === "string" ? raw.plan : undefined, limits, fetchedAt: raw.fetchedAt };
 }
 
+// How one registered-source fetch settled, kept three-ways rather than
+// collapsed to a single `undefined`: a literal `undefined` resolution is the
+// source's documented "nothing to show yet" answer (it keeps its pending
+// note), while a malformed resolution and a throw/reject are failures. The
+// caller decides what each kind means for its failure bookkeeping; nothing
+// here records a snapshot.
+export type SourceUsageOutcome =
+	| { kind: "usage"; usage: ProviderUsage }
+	| { kind: "empty" }
+	| { kind: "failed" };
+
+// A registered source is foreign code running inside a fire-and-forget
+// refresh: it must degrade exactly like the built-in fetchers, never throw
+// past this call, and never leave an unhandled rejection behind.
+export async function fetchUsageFromSource(source: UsageSource, apiKey: string | undefined, fetchFn: typeof fetch, now: number): Promise<SourceUsageOutcome> {
+	try {
+		const result = await source.fetch(apiKey, fetchFn, now);
+		if (result === undefined) return { kind: "empty" };
+		const usage = parseProviderUsage(result, source.provider);
+		return usage ? { kind: "usage", usage } : { kind: "failed" };
+	} catch {
+		return { kind: "failed" };
+	}
+}
+
 export function windowLabel(seconds: number): string {
 	if (seconds === WEEK) return "week";
 	if (seconds >= DAY && seconds % DAY === 0) return `${seconds / DAY}d`;

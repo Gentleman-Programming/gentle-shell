@@ -51,7 +51,7 @@ import { installBackgroundCacheWarming } from "../lib/background-cache-warming.t
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
-import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, CHILD_JOB_REPORT_LIMIT, childJobSummary, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
@@ -470,12 +470,15 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	let settled = 0;
 	let activeRun = false;
 	const notices = new Set<string>();
+	const outstanding = new Map<string, string>();
+	const consumed = new Set<string>();
 	const reportJobs = (): void => {
 		const running = jobs.running();
 		// The executor marks the job exited before closing its log. The registry
 		// owns that gap until onSettled hands the exit over to the notice set.
 		const pending = jobs.pending() > 0 || notices.size > 0 || activeRun || settled === 0;
-		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled }) }); }
+		const summaries = [...outstanding.values()].slice(0, CHILD_JOB_REPORT_LIMIT);
+		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined }) }); }
 		catch { /* The runner bounds the wait even if this report is lost. */ }
 	};
 	const jobs = createJobRegistry({
@@ -492,20 +495,30 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 			catch { /* Keep the notice pending: a missing turn must not look successful. */ }
 		},
 	});
-	registerBackgroundJobTools(pi, { registry: jobs, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now, onChange: reportJobs });
+	registerBackgroundJobTools(pi, { registry: jobs, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now, onChange(change) {
+		if (change.kind === "start") outstanding.set(change.job.id, childJobSummary(change.job.id, change.job.command));
+		else if (change.changed) outstanding.delete(change.job.id);
+		reportJobs();
+	} });
 	// A steer can join the current run or start another one. Only consumption
 	// followed by settlement proves that the child had a turn to act on it.
 	pi.on("message_start", ({ message }) => {
 		if (message.role !== "custom" || message.customType !== JOB_NOTICE_TYPE) return;
 		const id = (message.details as { gentleJobs?: { jobId?: string } } | undefined)?.gentleJobs?.jobId;
-		if (id) notices.delete(id);
+		if (id && notices.delete(id)) consumed.add(id);
 	});
 	pi.on("agent_start", () => { activeRun = true; });
 	// Don't seed a stale idle frame on a failed attempt. Once a job is
 	// attempted, every settlement needs a matching report, even on error.
 	let attempted = false;
 	pi.on("tool_execution_start", ({ toolName }) => { if (toolName === "bash_background") attempted = true; });
-	pi.on("agent_settled", () => { activeRun = false; settled++; if (attempted || nextFrame) reportJobs(); });
+	pi.on("agent_settled", () => {
+		activeRun = false;
+		settled++;
+		for (const id of consumed) outstanding.delete(id);
+		consumed.clear();
+		if (attempted || nextFrame) reportJobs();
+	});
 	pi.on("session_shutdown", async () => {
 		await waitForJobStop(jobs.stopAll(), overrides.schedule);
 		if (!outputDir) return;
@@ -3104,6 +3117,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			})(),
 			sessionDir,
 			resumeSessionPath: resume,
+			uncollectedJobs: previous?.uncollectedJobs,
 			...extensions,
 			// A writer claims its surfaces in its canonical worktree root for its queued
 			// and running lifetime; a continuation is a new task and claims them again.

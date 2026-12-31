@@ -183,7 +183,8 @@ for (const recreated of [false, true]) {
 		}) as never);
 		syncBuiltinESMExports();
 		t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-		watchDesktopActionInbox(dir, () => { changes += 1; });
+		const close = watchDesktopActionInbox(dir, () => { changes += 1; });
+		t.after(close);
 		event();
 		assert.deepEqual([changes, closed], [1, 0], "a live folder is reported");
 		// Moved aside, the old folder keeps its file number, so the new one gets another.

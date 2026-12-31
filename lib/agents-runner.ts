@@ -270,6 +270,7 @@ interface LiveTask {
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: ChildJobState;
 	jobStarted?: boolean;
+	outputUncollected?: boolean;
 	settlements?: number;
 	runFailed?: boolean;
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
@@ -905,10 +906,20 @@ export class JsonLines {
 	}
 }
 
+// An empty list records a settlement loss without identities. Never relax
+// the stricter IPC validator or trust malformed summaries from task history.
+function continuationJobs(request: TaskRequest): string[] | undefined {
+	const jobs = request.uncollectedJobs;
+	if (!request.resumeSessionPath || !Array.isArray(jobs)) return undefined;
+	return jobs.length === 0 || validJobSummaries(jobs) ? jobs : undefined;
+}
+
 export function promptText(request: TaskRequest): string {
 	const prompt = request.context ? `${request.prompt}\n\n## Context\n${request.context}` : request.prompt;
-	if (!request.resumeSessionPath || !validJobSummaries(request.uncollectedJobs)) return prompt;
-	return `${prompt}\n\nPrevious session: output not collected for ${request.uncollectedJobs.join(", ")}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
+	const jobs = continuationJobs(request);
+	if (!jobs) return prompt;
+	const detail = jobs.length ? `for ${jobs.join(", ")}` : "for background work (job IDs unavailable)";
+	return `${prompt}\n\nPrevious session: output not collected ${detail}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
 }
 
 export class AgentRunner {
@@ -938,6 +949,7 @@ export class AgentRunner {
 	private createTask(request: TaskRequest): TaskRecord {
 		const now = this.deps.now();
 		this.counter += 1;
+		const inherited = continuationJobs(request);
 		const task: TaskRecord = {
 			id: `${now.toString(36)}-${this.counter.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 			agent: request.agent.name,
@@ -957,6 +969,7 @@ export class AgentRunner {
 			...(request.modelSource === undefined ? {} : { modelSource: request.modelSource }),
 			thinking: request.thinking,
 			sessionPath: request.resumeSessionPath ?? null,
+			...(inherited && { uncollectedJobs: [...inherited] }),
 			error: null,
 			result: null,
 			lastStep: "queued",
@@ -1893,6 +1906,7 @@ export class AgentRunner {
 			return;
 		}
 		if (live.runFailed) {
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `${error ?? "assistant run failed"}; shutting down remaining background jobs; output not collected`);
 			return;
 		}
@@ -1901,6 +1915,7 @@ export class AgentRunner {
 		const cancel = live.drain?.cancel ?? this.deps.schedule(() => {
 			if (!live.drain || this.live.get(id) !== live) return;
 			this.store.update(id, { result: null });
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline; output not collected");
 		}, budget);
 		const task = this.store.get(id);
@@ -2075,6 +2090,7 @@ export class AgentRunner {
 		const exitDesc = formatChildExit(code, signal);
 		if (live.drain) {
 			this.store.update(id, { result: null });
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement; output not collected${this.stderrSuffix(live)}`);
 		}
 		if (this.groupExists(live)) {
@@ -2117,12 +2133,20 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		const uncollectedJobs = status !== TASK_STATUS.COMPLETED ? live?.childJobState?.jobs : undefined;
-		if (uncollectedJobs) {
+		// Pending alone can mean only an active turn. Unknown IDs require an
+		// actual settlement loss, not just a cancelled tool attempt.
+		const uncollectedJobs = status === TASK_STATUS.COMPLETED ? undefined
+			: live?.childJobState?.jobs ?? (live?.outputUncollected ? [] : undefined);
+		if (uncollectedJobs?.length) {
 			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
 			error = `${reason}: ${uncollectedJobs.join(", ")}`;
 		}
-		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done", ...(uncollectedJobs && { uncollectedJobs }) });
+		// A child handle is not proof of launch: spawn can still fail without a PID.
+		const consumed = current.uncollectedJobs && (live?.sawRunEvent || status === TASK_STATUS.COMPLETED);
+		const finished = this.store.update(id, {
+			status, endedAt: this.deps.now(), error, lastStep: error ?? "done",
+			...(uncollectedJobs || consumed ? { uncollectedJobs } : {}),
+		});
 		if (finished) {
 			if (live) this.checkObservationGrant(live);
 			const buffer = live?.observations;

@@ -173,6 +173,7 @@ export interface TaskRecord {
 	thinking: string | undefined;
 	sessionPath: string | null;
 	error: string | null;
+	/** Absent: no warning. Empty: output uncollected but job identities unavailable. */
 	uncollectedJobs?: string[];
 	result: string | null;
 	lastStep: string;

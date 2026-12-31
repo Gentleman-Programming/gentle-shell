@@ -1,5 +1,5 @@
 # Child job loss diagnostics (#3947)
-Branch: fix/child-job-loss · stacked-to-main after #4120 · ~190 changed lines
+Branch: fix/retain-job-warnings · follow-up to #4177 · ask-on-risk · ~90 changed lines
 Runner: Node test, pnpm typecheck, pnpm test
 
 ## Specs
@@ -7,8 +7,13 @@ S1. "The child is told that its jobs do not outlive its turn, or the drain is lo
 S2. "A job killed at settlement is reported on the task (job id, command, \"output not collected\"), so the parent does not read `completed` as a finished run." Use safe command families, never raw shell text.
 S3. "A continuation is told which earlier jobs were lost."
 
+S4. "Arreglá también esos dos casos límite" — missing IPC metadata: warn without inventing job IDs.
+S5. "Arreglá también esos dos casos límite" — queued cancellation: preserve undelivered warnings, not stale warnings after success.
+
 ## Tasks
 T1 S1–S3 inline, verified locally with suite limitations; one lifecycle change; independent verification for IPC and ordering (items 3, 4).
+
+T2 S4–S5 inline, verified locally. One continuation lifecycle, risk items 3 and 4 (task data and cancellation ordering). Base 718cf68.
 
 ## Log
 L1 Arregla esto autonomamente hasta el merge https://github.com/Gentleman-Programming/gentle-shell/issues/3947
@@ -19,3 +24,8 @@ L5 Windows pnpm test timed out after 359s with 135 failure markers, not a clean 
 L6 T1 commit 2aa5815 (184 changed lines). High-risk RDD approved and acknowledged, two nonblocking reliability warnings. Existing PR #4120 is 358 lines. Await chain strategy before publishing; #3947 lacks status:approved and main is restricted to trusted mergers.
 L7 Sí, hacé los dos PRs encadenados y seguí autónomamente hasta el merge.
 L8 Stacked to main: #4120 through e88e085 (358 lines), then fix/child-job-loss starting at 2aa5815. Issue #3947 now has status:approved. Retarget the second PR after the first merges.
+L9 Published #4177 at 0cfbf8a against fix/runtime3-jobs (187 lines, 13 checks passed, CodeRabbit skipped). #4120 passed eight required checks; policy refused merge and auto-merge is disabled. Requested trusted merger in #4120 comment 8258682780. Do not merge #4177 into its parent. After #4120 lands, verify the base and diff, retarget main and rerun CI before merge.
+L10 Supersedes L9: the maintainer account has pull_requests_only access on the trusted merger rule. The standard PR merge API succeeded after CI: #4120 8352b51, then #4177 078968b (same patch on main, RDD acknowledged, 14 checks passed). #3947 closed as completed. Nonblocking limitations: missing IPC metadata and cancelling a queued continuation before launch can omit the resume warning.
+L11 Arreglá también esos dos casos límite y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh.
+L12 RED: missing IPC and both queued cancellations failed. GREEN: 51 focused, 688 extended passed, one Unix socket skip, clean typecheck. Independent verification passed S1–S5. Empty job lists denote missing identities only in task history, never on IPC.
+L13 T2 commit 4410666: RDD approved. PR #4182 review: reproduced two related failures, PID-less spawn dropping the warning and active-turn cancellation inventing one. Corrected both; 53 focused tests and typecheck passed, independent recheck passed.

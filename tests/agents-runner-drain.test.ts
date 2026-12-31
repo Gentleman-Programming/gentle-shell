@@ -439,3 +439,83 @@ test("#3947 continuation preserves context and refuses malformed identities", ()
 	assert.match(prompt, /output not collected for job-1 \(gh\)/);
 	assert.match(prompt, /cannot be reattached/);
 });
+
+test("#3947 missing IPC on timeout still warns the next child without inventing identities", async () => {
+	const h = harness();
+	h.runner.run(request({ resumeSessionPath: "/session" }));
+	await tick();
+	const child = h.children[0];
+	started(child);
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	h.fire(2_000);
+	child.exit(0);
+	await tick();
+	const lost = h.finishes[0];
+	assert.equal(lost.status, TASK_STATUS.TIMED_OUT);
+	assert.match(lost.error!, /output not collected/);
+	const prompt = promptText(request({ resumeSessionPath: "/session", uncollectedJobs: lost.uncollectedJobs }));
+	assert.match(prompt, /output not collected.*job IDs unavailable/);
+	assert.match(prompt, /do not poll old logs/);
+	assert.doesNotMatch(prompt, /job-\d/);
+});
+
+for (const jobs of [["job-7 (gh)"], []]) {
+	test(`#3947 queued cancellation preserves the undelivered warning (${jobs.length ? "known" : "unknown"} IDs)`, async () => {
+		const h = harness();
+		const inherited = [...jobs];
+		const queued = h.runner.run(request({ resumeSessionPath: "/session", uncollectedJobs: inherited }));
+		inherited.push("job-8 (git)");
+		assert.equal(h.runner.cancel(queued.id), true);
+		const cancelled = h.finishes[0];
+		assert.equal(cancelled.status, TASK_STATUS.CANCELLED);
+		assert.equal(cancelled.startedAt, null);
+		assert.equal(cancelled.sessionPath, "/session");
+		assert.deepEqual(cancelled.uncollectedJobs, jobs);
+
+		const retry = request({ resumeSessionPath: cancelled.sessionPath!, uncollectedJobs: cancelled.uncollectedJobs });
+		const second = h.runner.run(retry);
+		assert.equal(h.runner.cancel(second.id), true);
+		assert.deepEqual(h.finishes[1].uncollectedJobs, jobs);
+		h.runner.run(request({ ...retry, uncollectedJobs: h.finishes[1].uncollectedJobs }));
+		await tick();
+		assert.equal(h.children.length, 1);
+		const child = h.children[0];
+		const prompt = child.written.find(command => command.type === "prompt");
+		assert.match(String(prompt?.message), jobs.length ? /job-7 \(gh\)/ : /job IDs unavailable/);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		child.exit(0);
+		await tick();
+		assert.equal(h.finishes[2].status, TASK_STATUS.COMPLETED);
+		assert.equal(h.finishes[2].uncollectedJobs, undefined);
+	});
+}
+
+test("#3947 a PID-less spawn error preserves the undelivered warning", async () => {
+	for (const jobs of [["job-7 (gh)"], []]) {
+		const h = harness();
+		h.runner.run(request({ resumeSessionPath: "/session", uncollectedJobs: jobs }));
+		await tick();
+		h.children[0].fail("spawn ENOENT");
+		await tick();
+		assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+		assert.deepEqual(h.finishes[0].uncollectedJobs, jobs);
+	}
+});
+
+test("#3947 cancellation during an active turn alone does not imply lost output", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	started(child);
+	child.message(job("j1", 0, true));
+	h.runner.cancel(task.id);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.CANCELLED);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+});

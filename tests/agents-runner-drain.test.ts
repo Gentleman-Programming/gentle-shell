@@ -493,3 +493,29 @@ for (const jobs of [["job-7 (gh)"], []]) {
 		assert.equal(h.finishes[2].uncollectedJobs, undefined);
 	});
 }
+
+test("#3947 a PID-less spawn error preserves the undelivered warning", async () => {
+	for (const jobs of [["job-7 (gh)"], []]) {
+		const h = harness();
+		h.runner.run(request({ resumeSessionPath: "/session", uncollectedJobs: jobs }));
+		await tick();
+		h.children[0].fail("spawn ENOENT");
+		await tick();
+		assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+		assert.deepEqual(h.finishes[0].uncollectedJobs, jobs);
+	}
+});
+
+test("#3947 cancellation during an active turn alone does not imply lost output", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	started(child);
+	child.message(job("j1", 0, true));
+	h.runner.cancel(task.id);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.CANCELLED);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+});

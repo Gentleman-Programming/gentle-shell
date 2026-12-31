@@ -270,6 +270,7 @@ interface LiveTask {
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: ChildJobState;
 	jobStarted?: boolean;
+	outputUncollected?: boolean;
 	settlements?: number;
 	runFailed?: boolean;
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
@@ -1323,12 +1324,7 @@ export class AgentRunner {
 			if (!request.prepareResponseObservations) this.checkObservationGrant(live);
 		}
 		this.live.set(id, live);
-		// Until launch, queued cancellation must preserve the undelivered warning.
-		// The prompt reads the request; the running record now tracks only new losses.
-		this.store.update(id, {
-			status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting",
-			...(request.uncollectedJobs && { uncollectedJobs: undefined }),
-		});
+		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 		if (missing.length) {
 			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
 		}
@@ -1910,6 +1906,7 @@ export class AgentRunner {
 			return;
 		}
 		if (live.runFailed) {
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `${error ?? "assistant run failed"}; shutting down remaining background jobs; output not collected`);
 			return;
 		}
@@ -1918,6 +1915,7 @@ export class AgentRunner {
 		const cancel = live.drain?.cancel ?? this.deps.schedule(() => {
 			if (!live.drain || this.live.get(id) !== live) return;
 			this.store.update(id, { result: null });
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline; output not collected");
 		}, budget);
 		const task = this.store.get(id);
@@ -2092,6 +2090,7 @@ export class AgentRunner {
 		const exitDesc = formatChildExit(code, signal);
 		if (live.drain) {
 			this.store.update(id, { result: null });
+			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement; output not collected${this.stderrSuffix(live)}`);
 		}
 		if (this.groupExists(live)) {
@@ -2134,13 +2133,20 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		const uncollectedJobs = live && status !== TASK_STATUS.COMPLETED && !this.jobsCleared(live)
-			? live.childJobState?.jobs ?? [] : undefined;
+		// Pending alone can mean only an active turn. Unknown IDs require an
+		// actual settlement loss, not just a cancelled tool attempt.
+		const uncollectedJobs = status === TASK_STATUS.COMPLETED ? undefined
+			: live?.childJobState?.jobs ?? (live?.outputUncollected ? [] : undefined);
 		if (uncollectedJobs?.length) {
 			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
 			error = `${reason}: ${uncollectedJobs.join(", ")}`;
 		}
-		const finished = this.store.update(id, { status, endedAt: this.deps.now(), error, lastStep: error ?? "done", ...(uncollectedJobs && { uncollectedJobs }) });
+		// A child handle is not proof of launch: spawn can still fail without a PID.
+		const consumed = current.uncollectedJobs && (live?.sawRunEvent || status === TASK_STATUS.COMPLETED);
+		const finished = this.store.update(id, {
+			status, endedAt: this.deps.now(), error, lastStep: error ?? "done",
+			...(uncollectedJobs || consumed ? { uncollectedJobs } : {}),
+		});
 		if (finished) {
 			if (live) this.checkObservationGrant(live);
 			const buffer = live?.observations;

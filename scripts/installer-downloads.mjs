@@ -44,15 +44,15 @@ export const goPinVersion = go.version;
 // checksums.txt and GitHub's asset digests; every archive was downloaded and
 // re-hashed before pinning. GitHub serves the assets from its asset hosts.
 const engram = Object.freeze({
-	version: "3.9.0",
+	version: "3.10.0",
 	redirectHosts: Object.freeze(["objects.githubusercontent.com", "release-assets.githubusercontent.com"]),
 	archives: Object.freeze({
-		"darwin-arm64": ["darwin_arm64.tar.gz", "15a48f57596e7b31d409c7e0f4a73e442ee88eee18bb8b16eae26a5c6dd15ee0", 8270830],
-		"darwin-x64": ["darwin_amd64.tar.gz", "ac3e29c2f44c7d3304b4cad306ec41876373b3cd2298941fc1cb9b7b82a18e2d", 8784398],
-		"linux-x64": ["linux_amd64.tar.gz", "aaea383d0c99e7c134718c79326c748891672d1387b6e42c1e429ed00aa3eb98", 8677102],
-		"linux-arm64": ["linux_arm64.tar.gz", "dd22b881e94f06285081b69ee9ea4d9f3a4655d23353b3879de614cbf1b2c68a", 7988948],
-		"win32-x64": ["windows_amd64.zip", "0501c0cb652da3db99ce29ca4064651641e1b8e58473f7aaab95bdf1bcad9765", 8955396],
-		"win32-arm64": ["windows_arm64.zip", "71b8eaa68209bb8023eb363833645e6a8acd1bbde0571f77971cffd2d151af2d", 8111708],
+		"darwin-arm64": ["darwin_arm64.tar.gz", "ffdc8bbf83fa8545cb4aae7ea2ec13ac740a37f49aefd79815d342d2fb0585f1", 8274189],
+		"darwin-x64": ["darwin_amd64.tar.gz", "7a860997649edfc19b25d904b645e5de59f41d666b63ff864a270c1d2a145be6", 8789317],
+		"linux-x64": ["linux_amd64.tar.gz", "12ea7c2661fa2ce9b04e7efa01a5c1ad710ec3792eea191a520a18b5f8cc2d2d", 8685053],
+		"linux-arm64": ["linux_arm64.tar.gz", "3580e5cd141ecb6b878f0fa43ff722e933bfb2c0eb9532bd685eef96df321ea2", 7993079],
+		"win32-x64": ["windows_amd64.zip", "55e129ee745e72d4313ff2c9c648c6b26de870824bd9c950fc122fd40ed30966", 8958855],
+		"win32-arm64": ["windows_arm64.zip", "7f368ea99eaffdaabb12b10d63fe884bb86bd5d2fb8156f864fb21dcc430509a", 8117518],
 	}),
 });
 /** The Engram version the bundled install publishes under runtime/. */

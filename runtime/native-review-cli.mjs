@@ -1176,6 +1176,9 @@ export const NATIVE_CLI_CONTRACTS = Object.freeze({
 	"5.5.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
 	// v5.5.1 changes installer behavior, not the published v2.6 capabilities.
 	"5.5.1": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
+	// The published darwin/arm64 v5.6.0 binary returns the v5.5.1 capabilities
+	// document except for its package, build, and executable identity.
+	"5.6.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
 });
 
 

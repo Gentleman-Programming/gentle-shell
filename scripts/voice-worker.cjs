@@ -1,18 +1,20 @@
 "use strict";
 // Voice dictation worker (S1-S3). lib/voice-session.ts runs this file as its own
-// Node process, so capture callbacks, the blocking recognizer load and the decode
-// never run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
+// Node process, so capture callbacks, the recognizer load and the decode never
+// run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
 // and one final `result` or `error`. Errors carry a closed code only, never a
 // message, path or native error text. Desktop sends `start-desktop` per take;
-// only a successful take leaves a recognizer waiting for the next request.
+// only a successful take leaves a recognizer waiting for the next request, and
+// only when its microphone closed: otherwise the worker exits after the result.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
 // while recording, by streamed hashing that never blocks capture for long.
-// sherpa-onnx and the model are loaded only after every digest matched and stop
-// arrived; their synchronous load would stall capture callbacks. A mismatch
-// found while recording ends the session with model-invalid at once.
+// sherpa-onnx and the model are loaded only after every digest matched. Their
+// load and every decode are asynchronous, because this thread also receives the
+// capture callbacks: blocking it drops audio. A mismatch found while recording
+// ends the session with model-invalid at once.
 //
 // The optional native packages are loaded only after the files they come from
 // pass validation, and only from the roots in the start request, which the
@@ -21,10 +23,10 @@
 // tamper-proof against the same user, who can replace the files at any time.
 
 const { createHash } = require("node:crypto");
-const { createReadStream } = require("node:fs");
+const { createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { lstat, readdir } = require("node:fs/promises");
 const path = require("node:path");
-const { release } = require("node:os");
+const { release, tmpdir } = require("node:os");
 const { addAbortSignal } = require("node:stream");
 
 const SCHEMA = "gentle.voice/v1";
@@ -44,12 +46,34 @@ const MAX_TEXT = 16 * 1024;
 const TARGET_RATE = 16000;
 // Less than a tenth of a second of audio is treated as no audio at all.
 const MIN_SECONDS = 0.1;
-const DESKTOP_SILENCE_SECONDS = 10;
-const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
+const DESKTOP_SILENCE_SECONDS = 15;
+// Speech is anything above twice the background level, which is followed down at
+// once and up by a quarter per second, and never below this floor (-56 dBFS).
+const MIN_SPEECH_RMS = 0.0015;
+// The background assumed until the microphone shows a lower one (-46 dBFS).
+const START_NOISE_RMS = 0.005;
+const NOISE_RISE_PER_WINDOW = 1.005;
+const WINDOWS_PER_SECOND = 50;
+// The voice level the app draws, from 0 (no speech) to 10, over 100 ms.
+const LEVEL_WINDOWS = WINDOWS_PER_SECOND / 10;
+// Speech runs from about -50 dBFS to -15 dBFS.
+const voiceLevel = (rms) => (rms > 0 ? Math.max(1, Math.min(10, Math.round((20 * Math.log10(rms) + 50) / 3.5))) : 0);
 // Live partial cadence: a new partial only after this much new audio, and
 // never while a previous decode is still running.
-const PARTIAL_INTERVAL_MS = 1500;
-const PARTIAL_MIN_NEW_SECONDS = 1.2;
+const PARTIAL_INTERVAL_MS = 300;
+const PARTIAL_MIN_NEW_SECONDS = 0.3;
+// No decode gets more audio than this. Longer audio is cut at its quietest
+// moment, searched from the minimum on, and each segment is decoded only once.
+const SEGMENT_SECONDS = 10;
+const SEGMENT_MIN_SECONDS = 5;
+const CUT_WINDOW_SECONDS = 0.2;
+// Shown where capture dropped audio: after an overflow, a buffer captured this
+// much later than the previous one ended starts after a gap.
+const GAP_MARK = "…";
+const GAP_NS = 100_000_000n;
+const MICROPHONE_REQUESTS = ["list-microphones", "test-microphone"];
+// A test nobody stops closes the microphone by itself.
+const MICROPHONE_TEST_MS = 60_000;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -78,22 +102,42 @@ const fail = (code) => {
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const hasExactKeys = (value, keys) => isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 const isSafeRelative = (value) => typeof value === "string" && value.split("/").every((segment) => segment !== "." && segment !== ".." && SAFE_SEGMENT.test(segment));
+// Mirrors lib/voice-settings.ts: "/" and ":" separate and weigh the engine's hotwords.
+const isVocabulary = (value) => Array.isArray(value) && value.length > 0 && value.length <= 100 && value.every((word) => typeof word === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'+#_-]{0,39}$/u.test(word));
+// Mirrors lib/voice-settings.ts.
+const isMicrophoneId = (value) => typeof value === "string" && /^[^\p{Cc}]{1,512}$/u.test(value);
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
+function checkRuntimeRequest(runtime) {
+	if (!hasExactKeys(runtime, ["root", "files"]) || typeof runtime.root !== "string" || !path.isAbsolute(runtime.root)) fail("invalid-request");
+	const { files } = runtime;
+	if (!Array.isArray(files) || files.length > MAX_TREE_ENTRIES || !files.every(isSafeRelative)) fail("invalid-request");
+	if (!files.includes(SHERPA_ENTRY) || !files.includes(CPAL_ENTRY)) fail("invalid-request");
+}
+
+// Listing the microphones, or testing one: neither needs a model.
+function parseMicrophoneRequest(message) {
+	const keys = ["schema", "type", "target", "runtime"];
+	if (message.type === "test-microphone" && isMicrophoneId(message.microphone)) keys.push("microphone");
+	if (!hasExactKeys(message, keys) || message.schema !== SCHEMA || !TARGETS.includes(message.target)) fail("invalid-request");
+	checkRuntimeRequest(message.runtime);
+	return message;
+}
+
 function parseStart(message) {
+	if (MICROPHONE_REQUESTS.includes(message?.type)) return parseMicrophoneRequest(message);
 	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
 	for (const key of ["partials", "stopOnSilence"]) {
 		if (typeof message?.[key] === "boolean") baseKeys.push(key);
 	}
+	if (isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
+	if (isMicrophoneId(message?.microphone)) baseKeys.push("microphone");
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
-	if (!hasExactKeys(runtime, ["root", "files"]) || !hasExactKeys(model, ["root", "files"])) fail("invalid-request");
-	if (typeof runtime.root !== "string" || !path.isAbsolute(runtime.root) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
-	const runtimeFiles = runtime.files;
-	if (!Array.isArray(runtimeFiles) || runtimeFiles.length > MAX_TREE_ENTRIES || !runtimeFiles.every(isSafeRelative)) fail("invalid-request");
-	if (!runtimeFiles.includes(SHERPA_ENTRY) || !runtimeFiles.includes(CPAL_ENTRY)) fail("invalid-request");
+	if (!hasExactKeys(model, ["root", "files"]) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
+	checkRuntimeRequest(runtime);
 	if (!hasExactKeys(model.files, MODEL_ROLES)) fail("invalid-request");
 	for (const role of MODEL_ROLES) {
 		const file = model.files[role];
@@ -168,6 +212,16 @@ async function validateModel(model, uid, openRead, signal) {
 	}
 }
 
+function listMicrophones(convenience) {
+	try {
+		return convenience.getDevices()
+			.filter((device) => device.supportsInput && isMicrophoneId(device.deviceId) && isMicrophoneId(device.name))
+			.map((device) => ({ id: device.deviceId, name: device.name, default: device.isDefaultInput === true }));
+	} catch {
+		return fail("no-input-device");
+	}
+}
+
 // Prefers 32-bit float input; otherwise keeps the device default when it is a
 // format this worker can scale. Rates and channel counts stay at the default.
 function chooseInputConfig(convenience, deviceId) {
@@ -179,41 +233,79 @@ function chooseInputConfig(convenience, deviceId) {
 	return { sampleRate: defaults.sampleRate, channels: defaults.channels, sampleFormat };
 }
 
-// Measure energy in 20 ms windows across device callbacks. Count captured
+// Follows the voice in 20 ms windows across device callbacks. Count captured
 // samples, not wall time: a slow partial decode is not a pause in speech.
-class DesktopSilence {
+class VoiceMeter {
 	constructor(sampleRate) {
-		this.limit = sampleRate * DESKTOP_SILENCE_SECONDS;
-		this.windowSize = Math.round(sampleRate / 50);
+		this.silenceLimit = sampleRate * DESKTOP_SILENCE_SECONDS;
+		this.windowSize = Math.round(sampleRate / WINDOWS_PER_SECOND);
+		this.noise = START_NOISE_RMS;
+		this.live = false;
+		this.at = 0;
+		// Captured samples up to the last speech heard.
+		this.speechEnd = 0;
 		this.quiet = 0;
 		this.count = 0;
 		this.energy = 0;
+		this.level = 0;
+		this.loudest = 0;
+		this.levelWindows = 0;
 	}
 
+	// Returns true once the recording has been silent for the whole limit.
 	push(sample) {
 		this.energy += sample * sample;
+		this.at++;
 		this.count++;
-		if (this.count < this.windowSize && this.quiet + this.count < this.limit) return false;
-		this.quiet = this.energy < this.count * QUIET_RMS ** 2 ? this.quiet + this.count : 0;
+		if (this.count < this.windowSize && this.quiet + this.count !== this.silenceLimit) return false;
+		const rms = Math.sqrt(this.energy / this.count);
+		const speech = rms > Math.max(MIN_SPEECH_RMS, this.noise * 2);
+		// Devices can deliver zeros while they open; they say nothing of the room.
+		this.live ||= rms > 0;
+		if (rms >= this.noise) this.noise = Math.min(rms, Math.max(this.noise, MIN_SPEECH_RMS / 2) * NOISE_RISE_PER_WINDOW);
+		else if (this.live) this.noise = rms;
+		this.quiet = speech ? 0 : this.quiet + this.count;
+		if (speech) {
+			this.speechEnd = this.at;
+			this.loudest = Math.max(this.loudest, rms);
+		}
+		if (++this.levelWindows === LEVEL_WINDOWS) {
+			this.level = voiceLevel(this.loudest);
+			this.loudest = 0;
+			this.levelWindows = 0;
+		}
 		this.count = 0;
 		this.energy = 0;
-		return this.quiet >= this.limit;
+		return this.quiet >= this.silenceLimit;
 	}
 }
 
-// Collects interleaved device frames as mono samples at the device rate.
+// Collects interleaved device frames as mono samples at the device rate, and
+// holds them until their text is settled. `length` counts every captured sample.
 class MonoRecorder {
 	constructor(config, maxSamples, stopOnSilence) {
-		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
+		this.stopOnSilence = stopOnSilence;
+		this.voice = new VoiceMeter(config.sampleRate);
 		this.config = config;
 		this.format = SAMPLE_FORMATS[config.sampleFormat];
 		this.maxSamples = maxSamples;
 		this.chunks = [];
 		this.length = 0;
+		this.released = 0;
+		// Set once this take reported dropped audio. The report can overtake
+		// buffers captured earlier, so capture times tell where audio is missing.
+		this.overflowed = false;
+		this.capturedUntil = undefined;
+		// Positions, in captured samples, that dropped audio precedes.
+		this.gaps = [];
 	}
 
-	append(data) {
-		const { channels } = this.config;
+	append(data, captureTime) {
+		const { channels, sampleRate } = this.config;
+		if (typeof captureTime === "bigint") {
+			if (this.overflowed && this.capturedUntil !== undefined && captureTime - this.capturedUntil >= GAP_NS) this.gaps.push(this.length);
+			this.capturedUntil = captureTime + BigInt(Math.round((data.length / channels / sampleRate) * 1e9));
+		}
 		const { offset, scale } = this.format;
 		const frames = Math.min(Math.floor(data.length / channels), this.maxSamples - this.length);
 		const mono = new Float32Array(frames);
@@ -222,7 +314,7 @@ class MonoRecorder {
 			for (let channel = 0; channel < channels; channel++) sum += (Number(data[frame * channels + channel]) - offset) / scale;
 			const value = sum / channels;
 			mono[frame] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
-			if (this.silence?.push(mono[frame])) {
+			if (this.voice.push(mono[frame]) && this.stopOnSilence) {
 				this.chunks.push(mono.subarray(0, frame + 1));
 				this.length += frame + 1;
 				return this.length === this.maxSamples ? "limit" : "silence";
@@ -233,26 +325,59 @@ class MonoRecorder {
 		return this.length === this.maxSamples ? "limit" : undefined;
 	}
 
-	samples() {
-		const all = new Float32Array(this.length);
-		let at = 0;
-		for (const chunk of this.chunks) {
-			all.set(chunk, at);
-			at += chunk.length;
-		}
-		this.chunks = [];
-		return all;
+	get pending() {
+		return this.length - this.released;
 	}
 
-	// Non-destructive read for live partial decodes: capture keeps growing.
-	snapshot() {
-		const all = new Float32Array(this.length);
+	// Copies the first `count` unsettled samples.
+	read(count) {
+		const part = new Float32Array(count);
 		let at = 0;
 		for (const chunk of this.chunks) {
-			all.set(chunk, at);
-			at += chunk.length;
+			if (at === count) break;
+			const piece = chunk.subarray(0, count - at);
+			part.set(piece, at);
+			at += piece.length;
 		}
-		return all;
+		return part;
+	}
+
+	// Drops the first `count` unsettled samples; true when that reaches a gap.
+	release(count) {
+		this.released += count;
+		let whole = 0;
+		while (count >= this.chunks[whole]?.length) count -= this.chunks[whole++].length;
+		this.chunks.splice(0, whole);
+		if (count > 0) this.chunks[0] = this.chunks[0].subarray(count);
+		if (this.released !== this.gaps[0]) return false;
+		this.gaps.shift();
+		return true;
+	}
+
+	// The next segment to settle: up to the next gap or, when that is too long,
+	// cut at the centre of its quietest window. Undefined while everything
+	// unsettled fits in one decode.
+	nextSegment() {
+		const { sampleRate } = this.config;
+		const count = (this.gaps[0] ?? this.length) - this.released;
+		if (count <= sampleRate * SEGMENT_SECONDS) return this.gaps.length > 0 ? this.read(count) : undefined;
+		const audio = this.read(sampleRate * SEGMENT_SECONDS);
+		const width = Math.round(sampleRate * CUT_WINDOW_SECONDS);
+		const first = sampleRate * SEGMENT_MIN_SECONDS;
+		let energy = 0;
+		let quietest = Infinity;
+		let cut = 0;
+		for (let end = first; end < audio.length; end++) {
+			energy += audio[end] ** 2;
+			const start = end - width + 1;
+			if (start < first) continue;
+			if (energy < quietest) {
+				quietest = energy;
+				cut = start + Math.floor(width / 2);
+			}
+			energy -= audio[start] ** 2;
+		}
+		return audio.slice(0, cut);
 	}
 }
 
@@ -287,19 +412,27 @@ class WorkerSession {
 		this.exit = exit;
 		this.state = "waiting";
 		this.stream = undefined;
+		// Set once closing the stream failed, so its device may still be open.
+		this.closeFailed = false;
 		this.recorder = undefined;
 		this.request = undefined;
 		// Settles once every model digest matched; rejects with model-invalid.
 		this.modelVerified = undefined;
 		this.verification = new AbortController();
 		this.truncated = false;
-		// Live partials (S3): chunked re-decode of the accumulated audio while
-		// recording, only when the parent asked for them.
+		// Live partials (S3): decoding while recording, only when the parent
+		// asked for them.
 		this.partials = false;
+		// A microphone test reports the level and nothing else.
+		this.testing = false;
 		this.recognizer = undefined;
 		this.partialTimer = undefined;
-		this.partialBusy = false;
+		// The live pass in flight, if any; never rejects.
+		this.livePass = undefined;
 		this.lastPartialSamples = 0;
+		this.lastLevel = 0;
+		// Final text of the segments already decoded and released.
+		this.settledText = "";
 	}
 
 
@@ -316,7 +449,8 @@ class WorkerSession {
 		await this.closeStream();
 		this.recorder = undefined;
 		if (final) this.send(final);
-		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text) {
+		// Never park a worker whose device may still be open: exiting releases it.
+		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text && !this.closeFailed) {
 			this.exit(0, { request: this.request, recognizer: this.recognizer });
 		} else {
 			this.exit(final?.type === "error" ? 1 : 0);
@@ -330,8 +464,9 @@ class WorkerSession {
 		try {
 			await stream.close();
 		} catch {
-			// Never park a worker whose device may still be open.
-			if (this.state === "transcribing" && this.request.type === "start-desktop") fail("capture");
+			// Some devices cannot pause and always reject. The captured audio is
+			// complete all the same, so the take goes on.
+			this.closeFailed = true;
 		}
 	}
 
@@ -342,6 +477,7 @@ class WorkerSession {
 		if (!hasExactKeys(message, ["schema", "type"]) || message.schema !== SCHEMA) fail("invalid-request");
 		if (message.type === "cancel") return this.end(undefined);
 		if (message.type === "stop") {
+			if (this.testing) return this.end(undefined);
 			if (this.state === "recording") return this.transcribe();
 			if (this.state === "loading") fail("invalid-request");
 			return undefined;
@@ -371,8 +507,9 @@ class WorkerSession {
 			if (request.type !== previous.type || request.numThreads !== previous.numThreads ||
 				JSON.stringify(request.runtime) !== JSON.stringify(previous.runtime) ||
 				JSON.stringify(request.model) !== JSON.stringify(previous.model)) fail("invalid-request");
-			// Both decode paths still await this take's model verification.
-			this.recognizer = this.warm.recognizer;
+			// Both decode paths still await this take's model verification. The
+			// recognizer is built for one vocabulary; another one loads it again.
+			if (JSON.stringify(request.vocabulary) === JSON.stringify(previous.vocabulary)) this.recognizer = this.warm.recognizer;
 			this.warm = undefined;
 		}
 		this.request = request;
@@ -383,7 +520,9 @@ class WorkerSession {
 		} catch {
 			fail("runtime-load");
 		}
-		await this.openCapture(cpal?.convenience, request.maxRecordingMs);
+		if (request.type === "list-microphones") return this.end({ type: "microphones", microphones: listMicrophones(cpal?.convenience) });
+		this.testing = request.type === "test-microphone";
+		await this.openCapture(cpal?.convenience, this.testing ? MICROPHONE_TEST_MS : request.maxRecordingMs);
 	}
 
 	// Starts in the same step that enters recording, so no stop can see a
@@ -402,8 +541,9 @@ class WorkerSession {
 	}
 
 	// Loads sherpa-onnx and the recognizer; only called once the model verified.
-	loadRecognizer() {
+	async loadRecognizer() {
 		const { request } = this;
+		let scratch;
 		const fromModel = (role) => path.join(request.model.root, request.model.files[role].name);
 		let asr;
 		try {
@@ -412,7 +552,17 @@ class WorkerSession {
 			fail("runtime-load");
 		}
 		try {
-			return new asr.OfflineRecognizer({
+			// The engine splits vocabulary words with a file the model does not ship:
+			// its own pieces, the earliest merged first.
+			let guided = {};
+			if (request.vocabulary) {
+				scratch = mkdtempSync(path.join(tmpdir(), "gentle-voice-"));
+				const bpeVocab = path.join(scratch, "bpe.vocab");
+				const pieces = readFileSync(fromModel("tokens"), "utf8").split("\n").map((line) => /^(\S+) (\d+)$/.exec(line)).filter((match) => match && !/^<.*>$/.test(match[1]));
+				writeFileSync(bpeVocab, pieces.map(([, piece, id]) => `${piece}\t-${id}\n`).join(""), { mode: 0o600 });
+				guided = { modelingUnit: "bpe", bpeVocab };
+			}
+			return await asr.OfflineRecognizer.createAsync({
 				featConfig: { sampleRate: TARGET_RATE, featureDim: 80 },
 				modelConfig: {
 					transducer: { encoder: fromModel("encoder"), decoder: fromModel("decoder"), joiner: fromModel("joiner") },
@@ -420,45 +570,58 @@ class WorkerSession {
 					numThreads: request.numThreads,
 					provider: "cpu",
 					modelType: "nemo_transducer",
+					...guided,
 				},
+				// More weight than this starts to break ordinary words.
+				...(request.vocabulary ? { decodingMethod: "modified_beam_search", maxActivePaths: 4, hotwordsScore: 1.5 } : {}),
 			});
 		} catch {
 			fail("model-load");
+		} finally {
+			if (scratch) rmSync(scratch, { recursive: true, force: true });
 		}
 	}
 
 	async openCapture(convenience, maxRecordingMs) {
 		if (!isRecord(convenience)) fail("runtime-load");
-		let device;
-		try {
-			device = convenience.getDefaultInputDevice();
-		} catch {
-			fail("no-input-device");
+		const chosen = this.request.microphone;
+		let deviceId = chosen;
+		if (chosen !== undefined) {
+			// Never another one in its place: the user has to know who is listening.
+			if (!listMicrophones(convenience).some((microphone) => microphone.id === chosen)) fail("microphone-missing");
+		} else {
+			try {
+				deviceId = convenience.getDefaultInputDevice().deviceId;
+			} catch {
+				fail("no-input-device");
+			}
+			if (typeof deviceId !== "string" || deviceId.length === 0) fail("no-input-device");
 		}
-		if (!isRecord(device) || typeof device.deviceId !== "string" || device.deviceId.length === 0) fail("no-input-device");
 		let config;
 		try {
-			config = chooseInputConfig(convenience, device.deviceId);
+			config = chooseInputConfig(convenience, deviceId);
 		} catch (error) {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
 		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
-		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
+		const recorder = (this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence));
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
-				deviceId: device.deviceId,
+				deviceId,
 				config,
-				onData: (data) => this.onData(data),
-				// A buffer underrun or overrun drops some audio but the stream keeps
-				// running; WASAPI reports one at start on some devices.
+				onData: (data, info) => this.onData(data, info),
+				// A buffer underrun or overrun, or a full callback queue, drops some
+				// audio but the stream keeps running; WASAPI reports an XRUN at start
+				// on some devices.
 				onError: (error) => {
-					if (isRecord(error) && error.code === "XRUN") return;
+					if (error?.code === "INPUT_OVERFLOW") recorder.overflowed = true;
+					if (isRecord(error) && ["XRUN", "INPUT_OVERFLOW"].includes(error.code)) return;
 					void this.fail(new WorkerFailure("capture"));
 				},
 				autoStart: true,
-				// Partial decodes block this loop briefly; a deeper queue keeps
-				// capture from overrunning while a partial is decoding.
+				// Preparing live audio still takes this loop a few milliseconds, more on
+				// a loaded machine; a deeper queue keeps capture from overrunning.
 				queueCapacityBuffers: this.partials ? 512 : 64,
 			});
 		} catch {
@@ -467,53 +630,115 @@ class WorkerSession {
 		if (this.state !== "loading") return this.closeStream();
 		this.state = "recording";
 		this.send({ type: "recording" });
+		if (this.testing) return;
 		this.verifyModel();
 		if (this.partials) {
 			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
 		}
 	}
 
-	// Live partials: once the model verified, re-decode the accumulated audio
-	// every cadence window and report the text so far. A partial failure is
-	// dropped: the final decode is the one that reports errors.
-	schedulePartial() {
+	// Decodes at most one segment of audio. Only called once the model verified,
+	// and never while another load or decode is in flight.
+	async decode(captured) {
+		const { sampleRate } = this.recorder.config;
+		// Only a gap leaves a piece this short.
+		if (captured.length < sampleRate * MIN_SECONDS) return "";
+		const samples = resample(captured, sampleRate);
+		this.recognizer ??= await this.loadRecognizer();
+		// The session ended during the load: start no work nobody waits for.
+		if (this.state === "ended") fail("decode");
+		let text;
+		try {
+			const stream = this.recognizer.createStream(this.request.vocabulary?.join("/"));
+			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
+			text = (await this.recognizer.decodeAsync(stream))?.text;
+		} catch {
+			fail("decode");
+		}
+		if (typeof text !== "string") fail("decode");
+		return text.trim();
+	}
+
+	// Decodes the next due segment for good; false when none is due. A failure
+	// leaves its audio unsettled. Capture may grow meanwhile, and stop may
+	// arrive: the segment counts all the same.
+	async settleSegment() {
+		const { recorder } = this;
+		const segment = recorder.nextSegment();
+		if (!segment) return false;
+		const text = await this.decode(segment);
+		if (this.state === "ended") return false;
+		this.settledText = this.withSettled(text);
+		// One mark per gap, in place of the punctuation the model put at the cut.
+		if (recorder.release(segment.length)) {
+			this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
+			// The mark is new text to show, even if only quiet follows.
+			this.lastPartialSamples = Math.min(this.lastPartialSamples, recorder.released - 1);
+		}
+		return true;
+	}
+
+	withSettled(text) {
+		return `${this.settledText} ${text}`.trim().slice(0, MAX_TEXT);
+	}
+
+	// Live partials: once the model verified, every pass either settles one due
+	// segment or reports the settled text plus the unsettled audio's. A failure
+	// here is dropped: the final decode retries that audio and reports errors.
+	schedulePartial(delay = PARTIAL_INTERVAL_MS) {
 		if (this.state !== "recording" || !this.partials) return;
-		this.partialTimer = setTimeout(() => void this.runPartial(), PARTIAL_INTERVAL_MS);
+		this.partialTimer = setTimeout(() => {
+			this.livePass = this.runPartial();
+		}, delay);
 	}
 
 	async runPartial() {
-		if (this.state !== "recording" || !this.partials) return;
-		const { sampleRate } = this.recorder.config;
-		const captured = this.recorder.snapshot();
-		if (captured.length - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return this.schedulePartial();
-		this.partialBusy = true;
+		const started = performance.now();
+		let settled = false;
 		try {
-			await this.modelVerified;
-			if (this.state !== "recording") return;
-			this.recognizer ??= this.loadRecognizer();
-			const samples = resample(captured, sampleRate);
-			const stream = this.recognizer.createStream();
-			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
-			this.recognizer.decode(stream);
-			const text = this.recognizer.getResult(stream)?.text;
-			this.lastPartialSamples = captured.length;
-			if (this.state === "recording" && typeof text === "string" && text.trim()) {
-				this.send({ type: "partial", text: text.trim().slice(0, MAX_TEXT) });
-			}
+			settled = await this.settleSegment();
+			if (!settled && this.state === "recording") await this.sendPartial();
 		} catch {
-			// A partial is best effort; the final decode owns error reporting.
-		} finally {
-			this.partialBusy = false;
+			// Live work is best effort; the final decode owns error reporting.
 		}
-		this.schedulePartial();
+		// After a slow partial, wait as long as it took, so a loaded machine gets
+		// less live work.
+		this.schedulePartial(settled ? 0 : Math.max(PARTIAL_INTERVAL_MS, performance.now() - started));
 	}
 
-	onData(data) {
+	async sendPartial() {
+		const { recorder } = this;
+		const { sampleRate } = recorder.config;
+		// Capture keeps growing during the decode; this partial covers up to here.
+		const captured = recorder.length;
+		if (captured - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return;
+		// Audio settled since the last partial has text to show, even if quiet followed.
+		if (this.lastPartialSamples >= recorder.released && recorder.voice.speechEnd <= this.lastPartialSamples) return;
+		const samples = recorder.read(recorder.pending);
+		this.recognizer ??= await this.loadRecognizer();
+		if (this.state !== "recording") return;
+		// The recognizer ends every decode as if the sentence were finished, so the
+		// text still open is shown without its closing punctuation.
+		const open = (await this.decode(samples)).replace(/[\s.,;:!?…]+$/u, "");
+		if (this.state !== "recording") return;
+		const text = this.withSettled(open);
+		this.lastPartialSamples = captured;
+		if (text) this.send({ type: "partial", text });
+	}
+
+	onData(data, info) {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
-		const reason = this.recorder.append(data);
+		const reason = this.recorder.append(data, info?.captureTimeNs);
 		if (reason) {
+			if (this.testing) return void this.end(undefined);
 			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
+			return;
+		}
+		const { level } = this.recorder.voice;
+		if ((this.partials || this.testing) && level !== this.lastLevel) {
+			this.lastLevel = level;
+			this.send({ type: "level", level });
 		}
 	}
 
@@ -527,22 +752,18 @@ class WorkerSession {
 		if (!this.modelVerified) fail("model-invalid");
 		await this.modelVerified;
 		if (this.state !== "transcribing") return;
-		const { sampleRate } = this.recorder.config;
-		const captured = this.recorder.samples();
-		if (captured.length < sampleRate * MIN_SECONDS) fail("empty-audio");
-		const samples = resample(captured, sampleRate);
-		const recognizer = (this.recognizer ??= this.loadRecognizer());
-		let text;
-		try {
-			const stream = recognizer.createStream();
-			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
-			recognizer.decode(stream);
-			text = recognizer.getResult(stream)?.text;
-		} catch {
-			fail("decode");
-		}
-		if (typeof text !== "string") fail("decode");
-		await this.end({ type: "result", text: text.trim().slice(0, MAX_TEXT), truncated: this.truncated });
+		const { recorder } = this;
+		if (recorder.length < recorder.config.sampleRate * MIN_SECONDS) fail("empty-audio");
+		// At most one load or decode at a time: let the live one finish first. A
+		// segment it settles is not decoded again, and one it fails is still due.
+		await this.livePass;
+		if (this.state !== "transcribing") return;
+		while (await this.settleSegment());
+		if (this.state !== "transcribing") return;
+		const text = this.withSettled(await this.decode(recorder.read(recorder.pending)));
+		// Dropped audio without a single word around it is still no speech.
+		const wordless = recorder.overflowed && text === GAP_MARK;
+		await this.end({ type: "result", text: wordless ? "" : text, truncated: this.truncated });
 	}
 
 	fail(error) {

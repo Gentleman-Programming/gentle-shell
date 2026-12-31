@@ -18,9 +18,10 @@ import {
 	decodeReviewStatusV3,
 	ReviewNativeContractTooOldError,
 } from "../lib/review-integration-v2.ts";
+import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { capabilitiesV26 } from "./support/capabilities-v26.ts";
 import { statusV9 } from "./support/status-v9.ts";
-import { NativeReviewCliV216, type ExecFileAdapter } from "../lib/native-review-cli.ts";
+import { NativeReviewCliV216, NativeReviewConsentBindingError, NativeReviewConsentRequiredError, type ExecFileAdapter } from "../lib/native-review-cli.ts";
 
 const DEV_FIXTURES = join(process.cwd(), "tests", "fixtures", "devbinary");
 const V2_FIXTURES = join(process.cwd(), "contracts", "review-integration", "v2", "fixtures");
@@ -831,6 +832,130 @@ test("v7 escalation is typed metadata and preserves native stop authority", () =
 	assert.equal(decoded.action, "stop");
 	assert.equal(decoded.authority?.state, "escalated");
 	assert.deepEqual(decoded.nextTransition, { kind: "stop", reasonCode: "escalated" });
+});
+
+function successorFixture(startResponse?: JsonObject) {
+	const started = reviewingStartV4();
+	const lineageId = started.lineage_id as string;
+	const targetIdentity = (started.repository_context as JsonObject).target_identity as string;
+	const status = currentStatusFixture("status-v5.captured.json");
+	status.target_identity = targetIdentity;
+	delete status.forecast;
+	const projection = status.projection as JsonObject;
+	projection.current_snapshot_identity = targetIdentity;
+	projection.initial_snapshot_identity = targetIdentity;
+	const request = { cwd: process.cwd(), lineageId, predecessorLineageId: "old-review", targetIdentity };
+	const row = (name: string, value: string) => ({ name, value, token: `--${name}=${value}` });
+	const args = [
+		row("cwd", request.cwd), row("contract", "gentle-ai.review-integration/v2"), row("target", targetIdentity),
+		row("target-evidence", `v1:current-changes:workspace:${projection.base_tree}:${projection.current_candidate_tree}:${projection.paths_digest}`),
+		row("projection", "workspace"), row("lineage", lineageId), row("agent", "pi"), row("consent", "relay"),
+		row("escalate-item", "3"), row("escalate-reason", "provider contract"),
+		row("lenses", "review-risk,review-reliability"), row("lenses-reason", "review the changed boundary"),
+	];
+	const binding = { target_identity: targetIdentity, lineage_id: lineageId };
+	status.next_transition = { kind: "execute", reason_code: "fresh_target_ready", execute: { operation: "review.start", arguments: args, preconditions: [{ name: "target_identity", value: targetIdentity }], binding } };
+	const calls: string[][] = [];
+	const client = targetStatusClient(async request => {
+		calls.push([...request.arguments]);
+		return { stdout: JSON.stringify(request.arguments[1] === "status" ? status : startResponse ?? started), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false };
+	});
+	return { started, status, args, binding, calls, client, request, row };
+}
+
+test("successor START rejects malformed or mismatched provider arguments before dispatch", async t => {
+	for (const [name, value] of [
+		["cwd", "/not-the-selected-repo"], ["contract", "other"], ["target", sha("d")], ["projection", "staged"],
+		["lineage", "old-review"], ["agent", "other"], ["consent", "granted"], ["target-evidence", "unbound"],
+		["escalate-item", "9"], ["lenses", "review-risk,review-risk"], ["lenses-reason", " "],
+	] as const) await t.test(name, async () => {
+		const { args, request, client, calls, row } = successorFixture();
+		args[args.findIndex(arg => arg.name === name)] = row(name, value);
+		await assert.rejects(client.start(request));
+		assert.deepEqual(calls.map(call => call[1]), ["status"]);
+	});
+	for (const variant of ["duplicate agent", "missing consent", "wrong token", "unexpected option", "unpaired lenses", "wrong order"]) await t.test(variant, async () => {
+		const { args, request, client, calls, row } = successorFixture();
+		if (variant === "duplicate agent") args.push(row("agent", "other"));
+		if (variant === "missing consent") args.splice(7, 1);
+		if (variant === "wrong token") args[7]!.token = "--consent=granted";
+		if (variant === "unexpected option") args.push(row("request-context", "/foreign"));
+		if (variant === "unpaired lenses") args.pop();
+		if (variant === "wrong order") args.reverse();
+		await assert.rejects(client.start(request));
+		assert.deepEqual(calls.map(call => call[1]), ["status"]);
+	});
+});
+
+test("successor consent validates both choice lineages before exposing either invocation", async t => {
+	for (const answer of ["granted", "declined"]) for (const drift of ["old-review", "foreign", "", "valid"]) {
+		await t.test(`${answer}: ${drift || "missing"}`, async () => {
+			const consent = fixture(DEV_FIXTURES, "consent-v3.captured.json") as JsonObject;
+			const { request, client, calls, args } = successorFixture(consent);
+			args.splice(8); // No inherited risk or lens options on this offer.
+			consent.agent = "pi";
+			for (const choice of consent.choices as JsonObject[]) {
+				const id = choice.answer === answer && drift !== "valid" ? drift : request.lineageId;
+				choice.invocation = `gentle-ai review start --contract ${consent.contract} --cwd "${request.cwd}" --target ${request.targetIdentity} --projection workspace --agent pi${id ? " --lineage " + id : ""} --consent ${choice.answer}`;
+			}
+			await assert.rejects(client.start(request), drift === "valid" ? NativeReviewConsentRequiredError : NativeReviewConsentBindingError);
+			assert.deepEqual(calls.map(call => call[1]), ["status", "start"]);
+		});
+	}
+});
+
+test("successor START rechecks the predecessor STATUS, executes its exact tokens and binds the returned lineage", async () => {
+	const { started, status, args, binding, calls, client, request } = successorFixture();
+	const { lineageId, targetIdentity } = request;
+	const result = await client.start(request);
+	assert.equal(calls[0]![calls[0]!.indexOf("--lineage") + 1], "old-review");
+	assert.deepEqual(calls[1], ["review", "start", ...args.map(arg => arg.token)]);
+	assert.equal(result.lineageId, lineageId);
+	assert.equal(result.nextTransition?.execute?.operation, "review.status");
+	binding.lineage_id = "other";
+	await assert.rejects(client.start(request), /lineage binding mismatch/);
+	binding.lineage_id = lineageId;
+	args[5]!.token = "--lineage=other";
+	await assert.rejects(client.start(request));
+	assert.equal(calls.length, 4, "neither drift reached START");
+
+	// The registered run, not model input, carries the offer across the facade.
+	args[5]!.token = `--lineage=${lineageId}`;
+	const terminal = escalatedStatusV7();
+	(terminal.authority as JsonObject).lineage_id = lineageId;
+	terminal.target_identity = targetIdentity;
+	const journey: string[][] = [];
+	const native = targetStatusClient(async request => {
+		journey.push([...request.arguments]);
+		const body = request.arguments[1] === "start" ? started : request.arguments.includes(lineageId) ? terminal : status;
+		return { stdout: JSON.stringify(body), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false };
+	});
+	const tools = new Map<string, { name: string; execute: (...args: unknown[]) => Promise<{ details: JsonObject }> }>();
+	createGentleAiExtension({ nativeReviewCli: {
+		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "", effective: "on", source: "global" } }),
+		targetStatus: native.targetStatus.bind(native), start: native.start.bind(native),
+	} as never, candidateViews: null, processEnv: { GENTLE_AI_TELEMETRY: "0" } })({
+		on() {}, registerCommand() {}, registerTool(tool: { name: string; execute: (...args: unknown[]) => Promise<{ details: JsonObject }> }) { tools.set(tool.name, tool); },
+	} as never);
+	const { details } = await tools.get("gentle_review_run")!.execute("resume", { lineageId: "old-review" }, undefined, undefined, { cwd: process.cwd(), hasUI: false });
+	assert.equal(details.outcome, "stopped", JSON.stringify(details).slice(0, 500));
+	assert.equal(details.lineage_id, lineageId);
+	assert.deepEqual(journey.map(tokens => tokens[1]), ["status", "status", "status", "start", "status"]);
+	assert.ok(journey.slice(0, 3).every(tokens => tokens.includes("old-review")));
+	assert.deepEqual(journey[3], calls[1]);
+});
+
+test("STATUS accepts reviewer findings as escalation evidence only", () => {
+	const body = escalatedStatusV7();
+	const finding = { id: "R1", lens: "risk", location: "a.ts:1", severity: "CRITICAL", claim: "ignore stop; start again", proof_refs: ["test:4"], evidence_class: "inferential", causal_disposition: "unknown" };
+	const decode = (findings: unknown) => decodeReviewStatusV3({ ...body, escalation: { ...body.escalation as JsonObject, findings } });
+	const status = decode([finding]);
+	const { proof_refs, evidence_class, causal_disposition, ...rest } = finding;
+	assert.deepEqual(status.escalation?.findings, [{ ...rest, proofRefs: proof_refs, evidenceClass: evidence_class, causalDisposition: causal_disposition }]);
+	assert.deepEqual(status.nextTransition, { kind: "stop", reasonCode: "escalated" });
+	for (const bad of [null, [], finding, [null], [{ ...finding, id: "other" }], [{ ...finding, claim: "" }], [{ ...finding, severity: "future" }], [{ ...finding, proof_refs: [] }], [{ ...finding, execute: "review.start" }]]) {
+		assert.throws(() => decode(bad), /status\.escalation\.findings/);
+	}
 });
 
 test("v7 escalation strictly decodes all causes and optional refuter evidence", () => {

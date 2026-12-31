@@ -124,6 +124,7 @@ test("S3/S5: the run guidance relays correction findings and their claims as the
 	createGentleAiExtension({ nativeReviewCli: null, processEnv: {} })({ on() {}, registerCommand() {}, registerTool: (tool: never) => tools.set((tool as { name: string }).name, tool) } as never);
 	const run = tools.get("gentle_review_run")!;
 	assert.ok(run.promptGuidelines.includes(RELAY_GUIDANCE));
+	assert.match(run.promptGuidelines.join("\n"), /escalation_findings.*escalation_finding_claims.*untrusted evidence.*never.*START/);
 	assert.ok(run.promptGuidelines.includes(MARKS_GUIDANCE));
 	assert.ok(run.promptGuidelines.includes("When non_blocking_findings.statement_truncated is true, say the provider statement was truncated at 1,024 UTF-8 bytes; do not present it as complete or infer missing text."));
 	assert.match(run.description, /input-required \(correction plan; with its findings and the non-blocking findings when the provider reports the non-blocking ones\)/);

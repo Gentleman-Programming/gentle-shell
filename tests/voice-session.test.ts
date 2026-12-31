@@ -8,8 +8,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { VOICE_TARGETS, type VoiceModelManifest, type VoiceNpmPackage, type VoiceRuntimeManifest, type VoiceTarget } from "../lib/voice-artifacts.ts";
+import { DesktopVoiceBridge, type DesktopVoiceUpdate } from "../lib/desktop-rpc-voice.ts";
 import { installVoiceModel, installVoiceRuntime, voiceComponentPath, type VoiceFetch } from "../lib/voice-install.ts";
 import { createVoiceSession, VOICE_WORKER_SCHEMA, VoiceSessionError, type VoiceSessionOptions, type VoiceSessionState, type VoiceWorkerSpawnOptions } from "../lib/voice-session.ts";
+import { listVoiceMicrophones, testVoiceMicrophone } from "../lib/voice-microphone.ts";
 
 // A voice session owns one worker, reusable only by Desktop. Most tests
 // replace the process with a scripted fake; the last ones run the real
@@ -22,8 +24,8 @@ const hostTarget = VOICE_TARGETS.find((target) => target === `${process.platform
 
 const FAKE_ASR = `exports.OfflineRecognizer = class {
 	createStream() { const stream = { samples: 0, acceptWaveform: (wave) => { stream.samples += wave.samples.length; } }; return stream; }
-	decode() {}
-	getResult(stream) { return { text: stream.samples > 0 ? " fake transcript " : "" }; }
+	static async createAsync() { return new this(); }
+	async decodeAsync(stream) { return { text: stream.samples > 0 ? " fake transcript " : "" }; }
 };
 `;
 const FAKE_CPAL = `exports.convenience = {
@@ -65,7 +67,7 @@ interface Fixture {
 
 // Installs a fake runtime and model through the real installer, so status,
 // markers and layout are exactly what /gentle:voice will find.
-async function installFixture(t: test.TestContext, target: VoiceTarget): Promise<Fixture> {
+async function installFixture(t: test.TestContext, target: VoiceTarget, cpal = FAKE_CPAL): Promise<Fixture> {
 	const base = join(repoRoot, "tmp");
 	mkdirSync(base, { recursive: true });
 	const dir = mkdtempSync(join(base, "voice-session-"));
@@ -91,7 +93,7 @@ async function installFixture(t: test.TestContext, target: VoiceTarget): Promise
 	const runtime: VoiceRuntimeManifest = {
 		id: `test-runtime-${target}`,
 		target,
-		packages: [pkg("sherpa-onnx-node", { "package.json": "{}", "non-streaming-asr.js": FAKE_ASR }), pkg("node-cpal", { "package.json": "{}", "index.js": FAKE_CPAL })],
+		packages: [pkg("sherpa-onnx-node", { "package.json": "{}", "non-streaming-asr.js": FAKE_ASR }), pkg("node-cpal", { "package.json": "{}", "index.js": cpal })],
 		redirects: [],
 	};
 	const model: VoiceModelManifest = { id: "test-model", revision: "test", baseUrl: "https://huggingface.co/test", files: [], redirects: [] };
@@ -139,10 +141,10 @@ class FakeWorker extends EventEmitter {
 		return true;
 	}
 
-	exit(): void {
+	exit(code = 0): void {
 		if (this.exited) return;
 		this.exited = true;
-		setImmediate(() => this.emit("close", 0, null));
+		setImmediate(() => this.emit("close", code, null));
 	}
 
 	say(message: Record<string, unknown>): void {
@@ -493,6 +495,122 @@ test("Desktop reuses one child across takes, refreshes the limit and disposes th
 	assert.equal(run.worker().exited, true);
 });
 
+// A worker whose microphone failed to close exits by itself after its result, so
+// the next take can start while that worker is still on its way out.
+async function firstDesktopTake(run: ReturnType<typeof scripted>) {
+	const starting = run.session.startDesktop(1000);
+	await run.until(() => run.worker()?.received.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	const stopping = run.session.stop();
+	run.worker().say({ type: "result", text: "first", truncated: false });
+	assert.deepEqual(await stopping, { text: "first", truncated: false });
+}
+
+for (const moment of ["before", "after"] as const) {
+	test(`Desktop starts a new worker when the previous one exits ${moment} the next request reaches it`, async (t) => {
+		const fixture = await installFixture(t, "linux-x64");
+		const run = scripted(fixture);
+		await firstDesktopTake(run);
+		const starting = run.session.startDesktop(2000);
+		starting.catch(() => {});
+		if (moment === "after") await run.until(() => run.worker().received.length === 3);
+		run.worker().exited = true;
+		run.worker().emit("close", 0, null);
+		await run.until(() => run.workers[1]?.received.length === 1);
+		const next = run.workers[1]!;
+		assert.equal(next.received[0]!.type, "start-desktop");
+		assert.equal(next.received[0]!.maxRecordingMs, 2000);
+		next.say({ type: "recording" });
+		await starting;
+		const stopping = run.session.stop();
+		next.say({ type: "result", text: "second", truncated: false });
+		assert.deepEqual(await stopping, { text: "second", truncated: false });
+		assert.deepEqual(run.states, ["starting", "recording", "transcribing", "finished", "starting", "recording", "transcribing", "finished"]);
+		assert.equal(run.session.canResume(fixture.target), true);
+		await run.session.dispose();
+		assert.equal(next.exited, true);
+	});
+}
+
+test("a warm worker that crashes, or a new one that exits at once, still fails the take", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture);
+	await firstDesktopTake(run);
+	const starting = run.session.startDesktop(1000);
+	starting.catch(() => {});
+	await run.until(() => run.worker().received.length === 3);
+	run.worker().exit(1);
+	await rejectsWith(starting, "worker-exited");
+	assert.equal(run.workers.length, 1);
+
+	const fresh = scripted(fixture);
+	const first = fresh.session.startDesktop(1000);
+	first.catch(() => {});
+	await fresh.until(() => fresh.worker()?.received.length === 1);
+	fresh.worker().exit();
+	await rejectsWith(first, "worker-exited");
+	assert.equal(fresh.workers.length, 1);
+});
+
+test("cancelling while the previous worker is still exiting starts no other", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture);
+	await firstDesktopTake(run);
+	const starting = run.session.startDesktop(1000);
+	starting.catch(() => {});
+	await run.until(() => run.worker().received.length === 3);
+	await run.session.cancel();
+	await rejectsWith(starting, "cancelled");
+	assert.equal(run.workers.length, 1);
+});
+
+test("the Desktop bridge delivers back-to-back takes from real workers whose microphone fails to close", { skip: !hostTarget }, async (t) => {
+	const cpal = FAKE_CPAL.replace("close: async () => clearInterval(timer)", `close: async () => {
+			clearInterval(timer);
+			throw Object.assign(new Error("Device does not support pausing"), { code: "UNSUPPORTED_OPERATION" });
+		}`);
+	assert.notEqual(cpal, FAKE_CPAL);
+	const fixture = await installFixture(t, hostTarget!, cpal);
+	const [platform, arch] = hostTarget!.split("-") as [string, string];
+	const bridge = new DesktopVoiceBridge({
+		probe: () => ({ platform, arch, glibcVersion: "2.39" }),
+		readStatus: async () => ({
+			voiceHome: fixture.voiceHome,
+			model: { kind: "model", state: "installed", path: "model" },
+			runtime: { kind: "runtime", state: "installed", path: "runtime" },
+		}),
+		maxRecordingMinutes: () => 1,
+		createSession: (options) => createVoiceSession({ ...options, voiceHome: fixture.voiceHome, manifests: fixture.manifests }),
+	});
+	t.after(() => bridge.reset());
+	const transcripts: string[] = [];
+	const errors: string[] = [];
+	const starts: unknown[] = [];
+	let finish!: () => void;
+	const finished = new Promise<void>((resolve) => { finish = resolve; });
+	bridge.attach({} as never);
+	bridge.wire((_event, data) => {
+		const update = data as unknown as DesktopVoiceUpdate;
+		if (update.error) {
+			errors.push(update.error);
+			finish();
+		}
+		// Let some audio arrive before stopping.
+		if (update.recording && update.partial === undefined) setTimeout(() => void bridge.handle("voice_stop", {}), 100);
+		if (!update.transcript) return;
+		transcripts.push(update.transcript.text);
+		// The next take starts the moment the text arrives.
+		if (transcripts.length === 3) finish();
+		else void bridge.handle("voice_start", {}).then((answer) => starts.push(answer));
+	});
+	starts.push(await bridge.handle("voice_start", {}));
+	await finished;
+	assert.deepEqual(errors, []);
+	assert.deepEqual(transcripts, ["fake transcript", "fake transcript", "fake transcript"]);
+	assert.deepEqual(starts, Array(3).fill({ ok: true, data: { ok: true } }));
+});
+
 // ---- Live partials (S3) ----
 
 test("onPartial forwards live partials and the start request enables them", async (t) => {
@@ -528,4 +646,168 @@ test("partial messages without a callback are ignored and many partial lines do 
 	run.worker().say({ type: "transcribing" });
 	run.worker().say({ type: "result", text: "final", truncated: false });
 	assert.deepEqual(await stopping, { text: "final", truncated: false });
+});
+
+test("onLevel receives the voice level and a malformed one ends the session", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const levels: number[] = [];
+	const run = scripted(fixture, { onPartial: () => {}, onLevel: (level) => levels.push(level) });
+	const starting = run.session.startDesktop(1000);
+	await run.until(() => run.worker()?.received.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	run.worker().say({ type: "level", level: 7 });
+	run.worker().say({ type: "level", level: 0 });
+	assert.deepEqual(levels, [7, 0]);
+	run.worker().say({ type: "level", level: 11 });
+	await rejectsWith(run.session.stop(), "protocol");
+	assert.deepEqual(levels, [7, 0]);
+});
+
+test("a ten-minute dictation never runs out of live partials and levels", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	let partials = 0;
+	const run = scripted(fixture, { onPartial: () => partials++ });
+	const starting = run.session.startDesktop(1000);
+	await run.until(() => run.worker()?.received.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	// One every 300 ms, the worker's pace.
+	for (let i = 0; i < 2000; i++) run.worker().say({ type: "partial", text: "word" });
+	// And a voice level every 100 ms.
+	for (let i = 0; i < 6000; i++) run.worker().say({ type: "level", level: i % 11 });
+	const stopping = run.session.stop();
+	run.worker().say({ type: "result", text: "word", truncated: false });
+	assert.deepEqual(await stopping, { text: "word", truncated: false });
+	assert.equal(partials, 2000);
+	await run.session.cancel();
+});
+
+test("each take sends the vocabulary as it is then, and none when it is empty", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	let vocabulary: string[] = [];
+	const run = scripted(fixture, { vocabulary: () => vocabulary });
+	for (const [take, words] of [[], ["engram"]].entries()) {
+		vocabulary = words;
+		const starting = run.session.startDesktop(1000);
+		await run.until(() => run.worker()?.received.filter((message) => message.type === "start-desktop").length === take + 1);
+		assert.deepEqual(run.worker().received.at(-1)!.vocabulary, take ? ["engram"] : undefined);
+		run.worker().say({ type: "recording" });
+		await starting;
+		const stopping = run.session.stop();
+		run.worker().say({ type: "transcribing" });
+		run.worker().say({ type: "result", text: "ok", truncated: false });
+		await stopping;
+	}
+	await run.session.cancel();
+});
+
+test("each take sends the microphone chosen then, and none for the default", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	let microphone: string | undefined;
+	const run = scripted(fixture, { microphone: () => microphone });
+	for (const [take, id] of [undefined, "webcam"].entries()) {
+		microphone = id;
+		const starting = run.session.startDesktop(1000);
+		await run.until(() => run.worker()?.received.filter((message) => message.type === "start-desktop").length === take + 1);
+		assert.equal(run.worker().received.at(-1)!.microphone, id);
+		run.worker().say({ type: "recording" });
+		await starting;
+		const stopping = run.session.stop();
+		run.worker().say({ type: "transcribing" });
+		run.worker().say({ type: "result", text: "ok", truncated: false });
+		await stopping;
+	}
+	await run.session.cancel();
+});
+
+// ---- Listing and testing microphones (S14) ----
+
+function microphoneRun(fixture: Fixture) {
+	const workers: FakeWorker[] = [];
+	const environments: NodeJS.ProcessEnv[] = [];
+	const options = {
+		target: fixture.target,
+		voiceHome: fixture.voiceHome,
+		manifest: fixture.manifests.runtime,
+		workerPath: "/fixed/voice-worker.cjs",
+		exitGraceMs: 20,
+		env: { HOME: "/home/someone", SECRET_TOKEN: "abc" },
+		spawn: (_executable: string, _args: string[], spawnOptions: VoiceWorkerSpawnOptions) => {
+			environments.push(spawnOptions.env);
+			const worker = new FakeWorker();
+			workers.push(worker);
+			return worker;
+		},
+	};
+	const until = async (predicate: () => boolean) => {
+		for (let i = 0; i < 500 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+		assert.ok(predicate(), "timed out waiting for the worker");
+	};
+	return { options, workers, environments, until };
+}
+
+test("the microphone list comes from a worker that then exits", async (t) => {
+	const run = microphoneRun(await installFixture(t, "linux-x64"));
+	const listing = listVoiceMicrophones(run.options);
+	await run.until(() => run.workers[0]?.received.length === 1);
+	assert.equal(run.workers[0]!.received[0]!.type, "list-microphones");
+	assert.equal(run.environments[0]!.SECRET_TOKEN, undefined);
+	const microphones = [{ id: "a", name: "Headset", default: true }];
+	run.workers[0]!.say({ type: "microphones", microphones });
+	assert.deepEqual(await listing, microphones);
+	assert.equal(run.workers[0]!.exited, true);
+});
+
+test("a malformed, failed or silent listing rejects and leaves no worker", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const cases: Array<[string, (worker: FakeWorker) => void]> = [
+		["protocol", (worker) => worker.say({ type: "microphones", microphones: [{ id: "a" }] })],
+		["no-input-device", (worker) => worker.say({ type: "error", code: "no-input-device" })],
+		["worker-exited", (worker) => worker.exit()],
+		["timeout", () => {}],
+	];
+	for (const [code, act] of cases) {
+		const run = microphoneRun(fixture);
+		const listing = listVoiceMicrophones({ ...run.options, timeoutMs: code === "timeout" ? 30 : 5000 });
+		const rejected = rejectsWith(listing, code);
+		await run.until(() => run.workers[0]?.received.length === 1);
+		act(run.workers[0]!);
+		await rejected;
+		await run.until(() => run.workers[0]!.exited);
+	}
+});
+
+test("a microphone test reports opening and level, and stop closes the worker", async (t) => {
+	const run = microphoneRun(await installFixture(t, "linux-x64"));
+	const seen: unknown[] = [];
+	const microphoneTest = testVoiceMicrophone({ ...run.options, microphone: "webcam", onOpen: () => seen.push("open"), onLevel: (level) => seen.push(level) });
+	await run.until(() => run.workers[0]?.received.length === 1);
+	const worker = run.workers[0]!;
+	assert.deepEqual([worker.received[0]!.type, worker.received[0]!.microphone], ["test-microphone", "webcam"]);
+	worker.say({ type: "recording" });
+	worker.say({ type: "level", level: 4 });
+	worker.hang = true;
+	microphoneTest.stop();
+	await microphoneTest.done;
+	assert.deepEqual(seen, ["open", 4]);
+	assert.equal(worker.received.at(-1)!.type, "stop");
+	assert.deepEqual(worker.signals, ["SIGKILL"], "a worker that hangs is killed");
+});
+
+test("a microphone test stopped before its worker started opens nothing", async (t) => {
+	const run = microphoneRun(await installFixture(t, "linux-x64"));
+	const microphoneTest = testVoiceMicrophone({ ...run.options, onOpen: () => {}, onLevel: () => {} });
+	microphoneTest.stop();
+	await microphoneTest.done;
+	assert.equal(run.workers.length, 0);
+});
+
+test("a microphone test that fails rejects with its code", async (t) => {
+	const run = microphoneRun(await installFixture(t, "linux-x64"));
+	const microphoneTest = testVoiceMicrophone({ ...run.options, microphone: "gone", onOpen: () => {}, onLevel: () => {} });
+	const rejected = rejectsWith(microphoneTest.done, "microphone-missing");
+	await run.until(() => run.workers[0]?.received.length === 1);
+	run.workers[0]!.say({ type: "error", code: "microphone-missing" });
+	await rejected;
 });

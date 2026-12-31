@@ -22,7 +22,9 @@ test("delivered contract preserves consent, authority and risk floor", () => {
 	assert.match(contract, /only when its `reviewDue` is true.*or the user explicitly asks/);
 	assert.doesNotMatch(contract, /## Consent and forecast/, "consent detail loads on demand");
 	const packaged = readFileSync(/`([^`]+[\\/]orchestration[\\/]pi\.md)`/.exec(contract)![1]!, "utf8");
-	assert.match(packaged, /Global RDD enabled permits review; it never grants consent for this candidate/);
+	assert.match(packaged, /While review is enabled, never ask whether to review a candidate: call the offered START/);
+	assert.match(packaged, /When the user leaves this candidate unreviewed, obey and do not start it/);
+	assert.match(packaged, /Destructive or maintenance authorizations \(reset, recover, abandon\) still ask/);
 	assert.match(contract, /prompt prose never creates authority or decides delivery/);
 	assert.match(tracking, /lower the tier or infer low risk/);
 	assert.match(tracking, /When RDD is disabled, do not start or prompt for RDD; ordinary checks remain/);

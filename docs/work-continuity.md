@@ -17,6 +17,16 @@ A tracked task may end the turn pending only while it waits on already-launched 
 
 Broad feature approval is not destructive-operation authority. Do not reroute a denial to another worker or tool. No real maintenance, backup, migration, rollback, destructive Git operation, or model/provider operation was performed for this work.
 
+## Gentle Momentum
+
+This optional runtime check is separate from the guidance above. It works with the current provider and is **on by default** on session start, resume or reload. The primary Gentle Todo extension registers `/gentle:momentum on`, `/gentle:momentum off` and `/gentle:momentum status`; no command is installed in children or with Todo disabled. `on` applies to subsequent user prompts, not custom wakes. `off` cancels any pending check and disables checks for subsequent prompts until you turn it back on or the session starts, resumes or reloads. Neither command starts work or changes the todo list.
+
+At the first `agent_before_settle` less than ten minutes after a user prompt starts, a normal completed assistant stop can get **one** visible `gentle-momentum` reminder and one extra model request. The list must contain a new pending or in-progress ID, or an ID moved from pending to in progress since prompt start. Reads, note edits, replayed state alone and closed work don't qualify. Any blocked item suppresses the check. The first boundary consumes the opportunity even if skipped. More writes and automatic continuations cannot renew it. The time limit governs starting the reassessment, not how long normal execution may take.
+
+The check yields to prior continuations, unfinished provider turns (including Codex recovery), queued messages, errors, aborts and length stops. Delivered steering or follow-ups, tree navigation, a blocking UI prompt, a rejected Todo operation, a failed tool execution or use of `ask_user_question`, `ask_user_choice`, `subagent_run`, `subagent_continue`, `bash_background` or `monitor` disarms it for that prompt, even if the wait is later resolved.
+
+The reminder asks the model to reassess, not to execute unconditionally. It grants no permission or retry budget. Stops, decisions, denials, waits and limits expressed only in conversation remain instructions for the model: the extension doesn't classify prose and may still request a reassessment. Use `off` to prevent it.
+
 ## Temporary verifier quota recovery
 
 The always-on prompt points to `assets/orchestrator-quota-recovery.md`; the parent loads these conditions only when recovery is requested.
@@ -29,7 +39,7 @@ This guidance changes no runtime quota detection, provider selection, or native 
 
 ## Current bounded checks
 
-On the earlier Windows workspace, with existing dependencies and no installation, network, provider, or model calls, the bounded verification run recorded these results against the then-current contract 1.4.0 mirror. The current field-test mirror is contract 1.8.0 and `node scripts/check-provider-contract.mjs` validates its bytes:
+On the earlier Windows workspace, with existing dependencies and no installation, network, provider, or model calls, the bounded verification run recorded these results against the then-current contract 1.4.0 mirror. The current field-test mirror is contract 1.9.0 and `node scripts/check-provider-contract.mjs` validates its bytes:
 
 | Command | Result |
 | --- | --- |

@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { PARAKEET_MODEL_MANIFEST, VOICE_TARGETS, voiceRuntimeManifest, type VoiceModelManifest, type VoiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
 import { readVoiceComponentStatus, resolveVoiceHome, voiceComponentPath } from "./voice-install.ts";
 
-// One dictation session (S1-S3): record from the default microphone until stop,
+// One dictation session (S1-S3): record from the chosen or default
+// microphone until stop,
 // then transcribe locally with the installed Parakeet model. Capture, the
 // blocking model load and the decode all run in scripts/voice-worker.cjs, a
 // separate Node process, so nothing native is ever loaded into Gentle AI.
@@ -30,13 +31,13 @@ export const VOICE_SESSION_DEFAULTS = {
 } as const;
 
 const MAX_LINE = 64 * 1024;
-// Live partials (S3) can emit one line per cadence window for the whole
-// recording, far past the old handful of protocol messages.
-const MAX_LINES = 1024;
+// In the longest recording, ten minutes, live partials (S3) arrive at most
+// every 300 ms and voice levels every 100 ms: 8000 lines.
+const MAX_LINES = 10_000;
 const MAX_TEXT = 16 * 1024;
 const RECORDING_MARGIN_MS = 10_000;
 
-const WORKER_ERROR_CODES = [
+export const WORKER_ERROR_CODES = [
 	"invalid-request",
 	"node-version",
 	"runtime-invalid",
@@ -44,6 +45,7 @@ const WORKER_ERROR_CODES = [
 	"runtime-load",
 	"model-load",
 	"no-input-device",
+	"microphone-missing",
 	"unsupported-input",
 	"capture",
 	"empty-audio",
@@ -67,7 +69,8 @@ const MESSAGES: Record<VoiceSessionErrorCode, string> = {
 	"runtime-load": "The voice runtime could not be loaded on this system.",
 	"model-load": "The voice model could not be loaded.",
 	"no-input-device": "No microphone was found.",
-	"unsupported-input": "The default microphone uses an unsupported audio format.",
+	"microphone-missing": "The chosen microphone is not connected.",
+	"unsupported-input": "The microphone uses an unsupported audio format.",
 	capture: "Microphone capture failed.",
 	"empty-audio": "No audio was recorded.",
 	"no-speech": "No speech was recognized.",
@@ -121,6 +124,10 @@ export interface VoiceSessionOptions {
 	env?: NodeJS.ProcessEnv;
 	maxRecordingMs?: number;
 	stopOnSilence?: boolean;
+	// Words the recognizer should favor, read at each take.
+	vocabulary?: () => string[];
+	// The chosen microphone's id, read at each take; the system default when absent.
+	microphone?: () => string | undefined;
 	startTimeoutMs?: number;
 	transcribeTimeoutMs?: number;
 	exitGraceMs?: number;
@@ -128,6 +135,9 @@ export interface VoiceSessionOptions {
 	// Live partials (S3): when set, the worker re-decodes while recording and
 	// each text so far arrives here. The TUI leaves it unset: no partials.
 	onPartial?: (text: string) => void;
+	// How loud the speech is, from 0 (none) to 10, each time it changes. Sent
+	// along with partials.
+	onLevel?: (level: number) => void;
 	// The pinned manifests are the default; overriding them selects other
 	// installed components under the same voice home, as the installer allows.
 	manifests?: { model?: VoiceModelManifest; runtime?: VoiceRuntimeManifest };
@@ -136,11 +146,11 @@ export interface VoiceSessionOptions {
 	nodeVersion?: string;
 }
 
-type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
+type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "level"; level: number } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
 
 const hasExactKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
-// Accepts only the four known messages with exactly their fields.
+// Accepts only the known messages with exactly their fields.
 function parseWorkerLine(line: string): WorkerMessage | undefined {
 	let value: unknown;
 	try {
@@ -158,6 +168,9 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 		case "partial":
 			if (!hasExactKeys(record, ["schema", "type", "text"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT) return undefined;
 			return { type: "partial", text: record.text };
+		case "level":
+			if (!hasExactKeys(record, ["schema", "type", "level"]) || !Number.isInteger(record.level) || (record.level as number) < 0 || (record.level as number) > 10) return undefined;
+			return { type: "level", level: record.level as number };
 		case "result":
 			if (!hasExactKeys(record, ["schema", "type", "text", "truncated"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT || typeof record.truncated !== "boolean") return undefined;
 			return { type: "result", text: record.text, truncated: record.truncated };
@@ -174,7 +187,7 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 // overrides and PATH are dropped.
 const CHILD_ENV_KEYS = ["HOME", "USERPROFILE", "SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP", "TMPDIR", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "LANG", "LC_ALL", "LC_CTYPE"];
 
-function childEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function voiceWorkerEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
 	for (const key of CHILD_ENV_KEYS) if (source[key] !== undefined) env[key] = source[key];
 	env.NODE_NO_WARNINGS = "1";
@@ -182,7 +195,7 @@ function childEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return env;
 }
 
-function defaultSpawn(executable: string, args: string[], options: VoiceWorkerSpawnOptions): VoiceWorkerChild {
+export function spawnVoiceWorker(executable: string, args: string[], options: VoiceWorkerSpawnOptions): VoiceWorkerChild {
 	// SAFETY: ChildProcess provides stdin/stdout/stderr/kill/once compatible with the narrower VoiceWorkerChild; the cast only bridges that narrowing.
 	return spawn(executable, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }) as unknown as VoiceWorkerChild;
 }
@@ -212,7 +225,9 @@ function unref(handle: ReturnType<typeof setTimeout>): ReturnType<typeof setTime
 
 // start() remains single use. Desktop owns the session until cancel/reset:
 // a successful take finishes without closing the child, but never keeps
-// capture open. A failure, cancellation or disposal waits for process close.
+// capture open. A child that could not close its microphone exits by itself
+// after its result; a take that reaches it on its way out gets a new child.
+// A failure, cancellation or disposal waits for process close.
 export class VoiceSession {
 	private readonly options: VoiceSessionOptions;
 	private currentState: VoiceSessionState = "idle";
@@ -222,6 +237,9 @@ export class VoiceSession {
 	private finished = deferred<void>();
 	private lines = 0;
 	private readonly closed = deferred<void>();
+	// Only while a new take waits on the previous take's child: resolves when that
+	// child exits normally without answering.
+	private retired: Deferred<void> | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private exitTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -252,6 +270,7 @@ export class VoiceSession {
 		if (type === "start-desktop" && this.canResume(this.options.target)) {
 			this.recording = deferred<void>();
 			this.finished = deferred<void>();
+			this.retired = deferred<void>();
 		} else if (this.currentState !== "idle") {
 			throw fail("invalid-state");
 		}
@@ -260,10 +279,17 @@ export class VoiceSession {
 		this.setState("starting");
 		try {
 			const launch = await this.prepare();
-			if (this.outcome) throw this.outcomeError();
-			if (!this.child) this.launch(launch.root, type);
-			this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
-			this.send({ ...launch.request, type });
+			const request = () => {
+				if (this.outcome) throw this.outcomeError();
+				if (!this.child) this.launch(launch.root, type);
+				this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
+				this.send({ ...launch.request, type });
+			};
+			request();
+			if (this.retired) {
+				await Promise.race([this.recording.promise, this.finished.promise, this.retired.promise]);
+				if (!this.child) request();
+			}
 		} catch (error) {
 			this.outcome ??= { error: error instanceof VoiceSessionError ? error : fail("not-installed") };
 			if (this.child) {
@@ -350,11 +376,15 @@ export class VoiceSession {
 			return { name: file.name, size: file.size, sha256: file.sha256 };
 		};
 		const root = voiceComponentPath(voiceHome, "runtime", runtime);
+		const vocabulary = this.options.vocabulary?.() ?? [];
+		const microphone = this.options.microphone?.();
 		const request = {
 			schema: VOICE_WORKER_SCHEMA,
 			target,
 			partials: this.options.onPartial !== undefined,
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
+			...(vocabulary.length > 0 ? { vocabulary } : {}),
+			...(microphone ? { microphone } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
@@ -369,15 +399,16 @@ export class VoiceSession {
 	private launch(root: string, type: "start" | "start-desktop"): void {
 		const workerPath = this.options.workerPath ?? fileURLToPath(VOICE_WORKER_URL);
 		// The worker runs from the runtime directory, never the user's project.
-		const child = (this.options.spawn ?? defaultSpawn)(process.execPath, [workerPath], {
+		const child = (this.options.spawn ?? spawnVoiceWorker)(process.execPath, [workerPath], {
 			cwd: root,
 			shell: false,
 			windowsHide: true,
 			detached: false,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: childEnv(this.options.env ?? process.env),
+			env: voiceWorkerEnv(this.options.env ?? process.env),
 		});
 		this.child = child;
+		this.retired = undefined;
 		let buffered = "";
 		// Pipe chunks can end inside a multibyte character; the decoder holds the
 		// partial bytes until the rest arrives.
@@ -403,12 +434,14 @@ export class VoiceSession {
 		child.once("error", () => {
 			/* Node emits close after spawn errors; keep waiting */
 		});
-		child.once("close", () => {
+		child.once("close", (code) => {
 			child.stdout?.removeListener("data", onStdout);
 			child.stderr?.removeListener("data", onStderr);
 			this.clearTimers();
-			this.outcome ??= { error: fail("worker-exited") };
 			this.child = undefined;
+			// Not a crash: startTake() launches a new child for the waiting take.
+			if (this.retired && this.currentState === "starting" && code === 0 && !this.outcome) return this.retired.resolve();
+			this.outcome ??= { error: fail("worker-exited") };
 			this.setState("finished");
 			this.finished.resolve();
 			this.closed.resolve();
@@ -433,6 +466,9 @@ export class VoiceSession {
 				// Live text so far; only meaningful while recording. Without a
 				// callback (the TUI) partials are dropped, never an error.
 				if (this.currentState === "recording") this.options.onPartial?.(message.text);
+				return;
+			case "level":
+				if (this.currentState === "recording") this.options.onLevel?.(message.level);
 				return;
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");

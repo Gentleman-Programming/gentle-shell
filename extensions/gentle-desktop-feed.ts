@@ -50,10 +50,10 @@ import { discoverYoloUiAdapter, SUPER_YOLO_STATUS_TEXT, YOLO_DISPLAY, YOLO_STATU
 import { NOTIFICATION_ATTENTION_EVENT } from "../lib/notification-events.ts";
 import { FINISHED_STATUSES } from "../lib/agents-protocol.ts";
 
-// Gentle Shell Desktop feed (odd/tasks/herdr-desktop.md T4, S2): every live
+// Desktop feed: every live
 // Gentle Shell session keeps one bounded JSON snapshot of what its TUI shows
-// under `<agentDir>/desktop/sessions/<sessionId>.json`, so the Herdr app mods
-// can show the same information out of process. Every value comes from the
+// under `<agentDir>/desktop/sessions/<sessionId>.json`, so external
+// clients can show the same information out of process. Every value comes from the
 // existing owner through its public seam (desktop owner services, sidebar
 // events, the todo/changes/stats functions); this extension keeps no store of
 // its own beyond the last snapshot it wrote. It arms no timer while nothing
@@ -168,7 +168,7 @@ const PROFILE_ANSWER_NOTES = 4;
 
 /** How often a held prompt checks that pi takes prompts again (only while one is held). */
 const HELD_PROMPT_POLL_MS = 500;
-const HELD_PROMPT_DROPPED = "Gentle Shell Desktop: a prompt sent during compaction was not delivered (the session ended).";
+const HELD_PROMPT_DROPPED = "Desktop client: a prompt sent during compaction was not delivered (the session ended).";
 
 const record = (value: unknown): Record<string, unknown> =>
 	value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -628,7 +628,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 						const ui = session.ctx.ui as { confirm?: ExtensionContext["ui"]["confirm"] } | undefined;
 						if (!current(session) || typeof ui?.confirm !== "function") return false;
 						try {
-							return (await ui.confirm("Raise the permission mode?", `Gentle Shell Desktop asks to switch this session from ${from ?? "normal"} to ${to}. Confirm only if you asked for it there.`, { timeout: DESKTOP_ACTION_LIMITS.confirmMs })) === true;
+							return (await ui.confirm("Raise the permission mode?", `A desktop client asks to switch this session from ${from ?? "normal"} to ${to}. Confirm only if you asked for it there.`, { timeout: DESKTOP_ACTION_LIMITS.confirmMs })) === true;
 						} catch { return false; }
 					},
 				},

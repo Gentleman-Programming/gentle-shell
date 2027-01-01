@@ -75,6 +75,8 @@ export function init(ctx) {
 	/** The element clicked in `surface`, for the host; false when the comment box takes it. */
 	function pickForHost(surface, pick) {
 		if (!host || !selecting) return false;
+		// An artboard's own script can post a pick too: without a click or a key of the user just before, it goes nowhere.
+		if (win.navigator?.userActivation?.isActive === false) return true;
 		if (picked !== surface) clearPicked();
 		picked = surface;
 		const { slug, artboard } = actions.ownerOf(surface);

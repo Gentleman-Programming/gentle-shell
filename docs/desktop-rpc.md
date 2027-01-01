@@ -2295,7 +2295,7 @@ The page sends:
 | `type` | Fields |
 | --- | --- |
 | `state` | Everything the host draws, whenever it changes: `designs` (`slug`, `title`), `slug`, `title`, `artboards` (`file`, `title`), `focus` (the open artboard's file, or `null`), `tool` (`move`, `select` or `comment`), `zoom` (percent), `size`, `arrangement`, `comments` (`id`, `number`, `file`, `text`, `open`, `sent`), `activeComment`, `collect` (new comments are only saved), `panel` and `status` (`text`, `error`). |
-| `pick` | The element clicked with the `select` tool: `slug`, `file`, `title`, `selector` (up to 500 characters), `excerpt` (up to 300) and `viewport` (`null` at the artboard's own size). |
+| `pick` | The element clicked with the `select` tool, sent only within moments of a click or a key of the user, where the web view can tell. An artboard's own script could still send one in that time, so show it to the user and never act on it by yourself: `slug`, `file`, `title`, `selector` (up to 500 characters), `excerpt` (up to 300) and `viewport` (`null` at the artboard's own size). |
 
 The host calls `receive` with:
 

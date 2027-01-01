@@ -8,11 +8,11 @@ import { type CanvasFixture, FakeElement, flush, inspectorPick, loadCanvas, read
 
 const comment = (id: string, over: Record<string, unknown> = {}) => ({ id, file: "01-a.html", selector: "h1", excerpt: "Hi", comment: `note ${id}`, status: "open", sentAt: null, ...over });
 
-async function hosted(replies: Record<string, unknown> = {}, over: Record<string, unknown> = {}) {
+async function hosted(replies: Record<string, unknown> = {}, over: Record<string, unknown> = {}, extraWindow: Record<string, unknown> = {}) {
 	const messages: any[] = [];
 	const painted: unknown[] = [];
 	const host: Record<string, any> = { version: 1, language: "en", send: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))), paint: (look: unknown) => painted.push(look), ...over };
-	const canvas = await loadCanvas(300, replies, {}, { gentleDesignHost: host });
+	const canvas = await loadCanvas(300, replies, {}, { gentleDesignHost: host, ...extraWindow });
 	await flush();
 	const state = () => messages.filter((message) => message.type === "state").at(-1);
 	const command = async (message: unknown) => {
@@ -75,6 +75,19 @@ test("in select mode a clicked element goes to the host and opens no comment box
 	await command({ type: "tool", tool: "move" });
 	assert.equal(state().tool, "move");
 	assert.equal(popover.hidden, true);
+});
+
+test("a pick with no click or key of the user just before goes nowhere", async () => {
+	const navigator = { userActivation: { isActive: false } };
+	const { canvas, messages, command } = await hosted({}, {}, { navigator });
+	const picks = () => messages.filter((message) => message.type === "pick").length;
+	await command({ type: "tool", tool: "select" });
+	pick(canvas);
+	assert.equal(picks(), 0);
+	assert.equal(canvas.document.getElementById("gd-popover").hidden, true, "nor the comment box");
+	navigator.userActivation.isActive = true;
+	pick(canvas);
+	assert.equal(picks(), 1);
 });
 
 test("the host opens designs and artboards, and changes the size and the arrangement", async () => {

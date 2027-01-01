@@ -4,6 +4,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { USER_PI_HOME_ENV } from "../lib/gentle-shell-launcher.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
+import { showGatedOverlay } from "../lib/overlay-input-gate.ts";
 import { createStatsLoader, currentSessionStats, hasReadableSessionsRoot, type StatsLoader } from "../lib/stats-collector.ts";
 import { DESKTOP_STATS_SERVICE_CHANNEL, DESKTOP_STATS_SERVICE_SCHEMA, type DesktopStatsOwnerRead, type DesktopStatsService } from "../lib/desktop-rpc-stats.ts";
 import { StatsView } from "../lib/stats-view.ts";
@@ -79,7 +80,8 @@ export default function gentleStats(pi: ExtensionAPI, deps: GentleStatsDeps = {}
 			return;
 		}
 		let view: StatsView | undefined;
-		await ctx.ui.custom<null>(
+		await showGatedOverlay<null>(
+			ctx.ui,
 			(tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
 				view = new StatsView({

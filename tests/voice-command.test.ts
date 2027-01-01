@@ -9,6 +9,7 @@ import { VoiceInstallError, type VoiceInstallProgress, type VoiceInstallResult }
 import { VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-settings.ts";
 import { VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
 import { VOICE_COMMAND_NAME, type VoiceCommandDeps, type VoiceDictation } from "../lib/voice-command.ts";
+import { overlayInputActive } from "../lib/overlay-input-gate.ts";
 import type { PushToTalkTimers } from "../lib/voice-push-to-talk.ts";
 
 // /gentle:voice through its registered command, with fake UI, acquisition and
@@ -336,6 +337,7 @@ test("an accepted download installs runtime then model with progress and pinned 
 	const done = run(pi, ui);
 	await until(() => h.calls.includes("install:model"));
 	assert.ok(ui.open());
+	assert.equal(overlayInputActive(), true, "the open voice overlay owns input so agent asks defer (gentle-shell#2995)");
 	const screen = ui.component()!.render(80).join("\n");
 	assert.match(screen, /50%/);
 	assert.match(screen, /encoder\.int8\.onnx/);
@@ -349,6 +351,7 @@ test("an accepted download installs runtime then model with progress and pinned 
 	}
 	assert.equal(h.installs[0]!.options.target, "darwin-arm64");
 	assert.ok(!ui.open());
+	assert.equal(overlayInputActive(), false, "closing the voice overlay releases the input gate");
 	assert.match(ui.notices.at(-1)!.message, /installed/i);
 	assert.equal(ui.editor(), "draft: ");
 });
@@ -364,11 +367,13 @@ test("Esc during a download aborts it and keeps nothing", async () => {
 	const ui = fakeContext({ select: pick(/download/i), confirm: () => true });
 	const done = run(pi, ui);
 	await until(() => h.calls.includes("install:runtime") && ui.open());
+	assert.equal(overlayInputActive(), true, "the voice overlay owns input while the download runs");
 	ui.component()!.handleInput!(ESC);
 	await done;
 	assert.equal((h.installs[0]!.options.signal as AbortSignal).aborted, true);
 	assert.ok(!h.calls.includes("install:model"));
 	assert.ok(!ui.open());
+	assert.equal(overlayInputActive(), false, "an aborted voice overlay still releases the input gate");
 	assert.match(ui.notices.at(-1)!.message, /cancelled/i);
 	assert.ok(!ui.notices.some((notice) => notice.message.includes("/secret/path")), "fixed messages only");
 });

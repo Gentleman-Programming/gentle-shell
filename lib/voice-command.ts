@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, type Component, type TUI } from "@earendil-works/pi-tui";
 import { withOverlayRepaint } from "./overlay-repaint.ts";
+import { showGatedOverlay } from "./overlay-input-gate.ts";
 import { PARAKEET_MODEL_MANIFEST, VOICE_NOTICES, voiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallError, type VoiceComponentStatus, type VoiceInstallErrorCode, type VoiceInstallProgress, type VoiceInstallResult } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
@@ -228,14 +229,13 @@ function openOverlay<V extends Component & { dispose(): void }>(ctx: ExtensionCo
 	let tui: TUI | undefined;
 	let finish: ((value: undefined) => void) | undefined;
 	let closing = false;
-	const closed = ctx.ui
-		.custom<undefined>((t, theme, _keybindings, done) => {
-			tui = t;
-			finish = withOverlayRepaint(t, done);
-			view = make(theme as VoiceViewTheme, () => t.requestRender());
-			if (closing) queueMicrotask(() => finish?.(undefined));
-			return view;
-		}, OVERLAY)
+	const closed = showGatedOverlay<undefined>(ctx.ui, (t, theme, _keybindings, done) => {
+		tui = t;
+		finish = withOverlayRepaint(t, done);
+		view = make(theme as VoiceViewTheme, () => t.requestRender());
+		if (closing) queueMicrotask(() => finish?.(undefined));
+		return view;
+	}, OVERLAY)
 		.catch(() => undefined)
 		.finally(() => view?.dispose());
 	return {

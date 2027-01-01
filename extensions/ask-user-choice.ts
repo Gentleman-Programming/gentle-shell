@@ -6,11 +6,13 @@ import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
 import { allowsCustomResponse, publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { overlayInputActive, waitForOverlayInputIdle } from "../lib/overlay-input-gate.ts";
 import { QuestionContextSchema } from "../lib/questionnaire/schema.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
 const ASK_USER_CHOICE_BLOCKED_EVENT = "gentle-pi:ask-user-choice:blocked";
+const ASK_USER_CHOICE_STALLED_EVENT = "gentle-pi:ask-user-choice:deferred-stalled";
 
 const ChoiceOptionSchema = Type.Object(
 	{
@@ -281,6 +283,20 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 			let selection: ChoiceResult | undefined;
 			try {
 				pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: true });
+				// gentle-shell#2995: a docked choice mounted under an open overlay menu
+				// takes focus invisibly and the first Escape silently cancels it. Wait
+				// until no capturing overlay owns input before docking. The idle path
+				// stays synchronous so an ordinary ask mounts in the same tick as before.
+				// Ownership is rechecked after every wake: an overlay that grabs input
+				// before the resumed waiter mounts defers again, and an abort that lands
+				// after the waiter resolved still throws here, before ctx.ui.custom runs.
+				while (overlayInputActive()) {
+					await waitForOverlayInputIdle(_signal, {
+						// gentle-shell#2995: a silently stuck deferral is diagnosable, reported once.
+						onStall: (stall) => pi.events.emit(ASK_USER_CHOICE_STALLED_EVENT, stall),
+					});
+					_signal?.throwIfAborted();
+				}
 				selection = await ctx.ui.custom<ChoiceResult | undefined>((tui, theme, keybindings, done) => {
 					const list = new NativeChoiceList(items, {
 						selectedPrefix: (text) => theme.fg("accent", text),

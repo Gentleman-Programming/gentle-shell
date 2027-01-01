@@ -38,6 +38,7 @@ import {
   truncateToWidth,
 } from "@earendil-works/pi-tui";
 import { bundledGentlePiAgentHome, gentlePiConfigHome } from "../../lib/agent-home.ts";
+import { showGatedOverlay } from "../../lib/overlay-input-gate.ts";
 import {
   historyCaptureEnabled,
   historyCaptureEnvOverride,
@@ -1190,7 +1191,8 @@ async function runPromptHistorySelection(
     unknown
   >;
   return withExpandedHistoryGlobals(historyGlobals, async () =>
-    ctx.ui.custom<PromptRecord | null>(
+    showGatedOverlay<PromptRecord | null>(
+      ctx.ui,
       createPromptHistorySelectorFactory(
         records,
         (message, level) => ctx.ui.notify(message, level),

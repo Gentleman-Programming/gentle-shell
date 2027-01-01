@@ -4,6 +4,7 @@ import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripAnsi } from "../lib/terminal-theme.ts";
+import { overlayInputActive } from "../lib/overlay-input-gate.ts";
 import installGentleStats, { STATS_COMMAND_NAME, statsSessionRoots, statsViewKey } from "../extensions/gentle-stats.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -99,6 +100,7 @@ test("the command opens a full-terminal overlay that loads, renders, and closes 
 	const context = fakeContext();
 	const opened = commands.get(STATS_COMMAND_NAME)!.handler("", context.ctx);
 	assert.deepEqual(context.options[0], { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0, anchor: "center" } });
+	assert.equal(overlayInputActive(), true, "the open stats overlay owns input so agent asks defer (gentle-shell#2995)");
 	const view = context.component()!;
 	assert.match(view.render(100).map(stripAnsi).join("\n"), /Loading local sessions…/);
 	await until(() => !view.render(100).map(stripAnsi).join("\n").includes("Loading"));
@@ -107,6 +109,7 @@ test("the command opens a full-terminal overlay that loads, renders, and closes 
 	assert.equal(view.render(100).length, 30);
 	view.handleInput!("q");
 	await opened;
+	assert.equal(overlayInputActive(), false, "closing the overlay releases the input gate");
 	assert.equal(context.settled(), true);
 	assert.ok(context.renders.includes(true), "closing forces a full repaint");
 });

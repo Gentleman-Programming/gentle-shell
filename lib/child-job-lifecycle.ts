@@ -63,6 +63,10 @@ export class ChildJobLifecycle {
 	}
 
 	observe(state: ChildJobState): void {
+		// A failed disk write can leave a pending snapshot behind a live clear.
+		// Conversely a delayed IPC frame must not overwrite a newer reservation.
+		const latest = this.report?.generation;
+		if (latest !== undefined && (state.generation ?? 0) <= latest) return;
 		this.report = state;
 		// A clear may arrive before its RPC settlement. Do not erase evidence yet.
 		if (!state.running && !state.pending) return;

@@ -1,3 +1,5 @@
+import { writeJsonFileAtomicallySync } from "./agent-profiles.ts";
+import { forgetJobCheckpoint } from "./child-job-checkpoint.ts";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { emptyThread, isFinished, type TaskRecord, type TaskThread } from "./agents-protocol.ts";
@@ -68,12 +70,22 @@ export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Pro
 async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+	await writeFile(temp, serialize(task, thread), "utf8");
+	await rename(temp, target);
+	if (isFinished(task.status)) forgetJobCheckpoint(dir, task);
+}
+
+// Job-capable launches must be recoverable before the child can run a command.
+export function saveJobLaunch(dir: string, task: TaskRecord, thread: TaskThread): void {
+	writeJsonFileAtomicallySync(fileFor(dir, task.id), serialize(task, thread));
+}
+
+function serialize(task: TaskRecord, thread: TaskThread): string {
 	// Older readers ignore workspace bindings. Keep their result view usable
 	// without exposing a continuation they cannot validate.
 	const stored = task.confirmedWorkspace === undefined ? { task, thread }
 		: { task: { ...task, sessionPath: null }, thread, confirmedSessionPath: task.sessionPath };
-	await writeFile(temp, JSON.stringify(stored), "utf8");
-	await rename(temp, target);
+	return JSON.stringify(stored);
 }
 
 export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {
@@ -104,6 +116,9 @@ export async function pruneHistory(dir: string, maxTasks: number): Promise<numbe
 	const stored = await loadHistory(dir);
 	// Preserve historical remediation payloads and any active in-flight tasks.
 	const extra = stored.filter(({ task }) => task.sddRemediation === undefined && isFinished(task.status)).slice(Math.max(0, maxTasks));
-	await Promise.all(extra.map((entry) => rm(fileFor(dir, entry.task.id), { force: true })));
+	await Promise.all(extra.map(async ({ task }) => {
+		await rm(fileFor(dir, task.id), { force: true });
+		forgetJobCheckpoint(dir, task);
+	}));
 	return extra.length;
 }

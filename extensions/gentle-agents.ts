@@ -57,7 +57,8 @@ import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveS
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
+import { CHILD_JOB_KEY, checkpointJobs, lossMessage, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
+import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveJobLaunch, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -468,19 +469,35 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	const now = overrides.now ?? (() => Date.now());
 	let outputDir: string | undefined;
 	let nextFrame = 0;
+	let generation = 0;
 	let settled = 0;
 	let activeRun = false;
 	const notices = new ChildJobNotices();
+	const key = env[CHILD_JOB_KEY];
+	const dir = historyDir(home, agentHome);
 	const reportJobs = (): void => {
 		const running = jobs.running();
 		// The executor marks the job exited before closing its log. The registry
 		// owns that gap until onSettled hands the exit over to the notice set.
 		const pending = jobs.pending() > 0 || notices.pending || activeRun || settled === 0;
 		const summaries = notices.summaries();
-		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined }) }); }
+		const state = { generation: key ? ++generation : undefined, running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined };
+		try { if (key) checkpointJobs(dir, key, state); }
+		catch { /* Preserve the last durable warning and still try IPC. */ }
+		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState(state) }); }
 		catch { /* The runner bounds the wait even if this report is lost. */ }
 	};
 	const jobs = createJobRegistry({
+		beforeStart(job) {
+			notices.start(job.id, job.command);
+			try {
+				if (key) checkpointJobs(dir, key, { generation: ++generation, running: jobs.running() + 1, pending: true, jobs: notices.summaries() });
+			} catch {
+				notices.stop(job.id);
+				throw new Error("Cannot persist child job state; command was not started.");
+			}
+		},
+		onStartFailed(job) { notices.stop(job.id); reportJobs(); },
 		outputDir: overrides.jobOutputDir ?? (() => (outputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
 		now,
 		shell: overrides.jobShell ?? ((cwd) => {
@@ -495,8 +512,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		},
 	});
 	registerBackgroundJobTools(pi, { registry: jobs, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now, onChange(change) {
-		if (change.kind === "start") notices.start(change.job.id, change.job.command);
-		else if (change.changed) notices.stop(change.job.id);
+		if (change.kind === "stop" && change.changed) notices.stop(change.job.id);
 		reportJobs();
 	} });
 	// A steer can join the current run or start another one. Only consumption
@@ -2500,10 +2516,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// reconciled into a terminal failed state and updated on disk (#1741).
 	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
+		const jobs = readJobCheckpoint(tasksDir, stored.task, true)?.jobs;
+		const reason = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
 		const reconciledTask: TaskRecord = {
 			...stored.task,
 			status: TASK_STATUS.FAILED,
-			error: stored.task.error ?? "interrupted: parent process terminated while task was in flight",
+			error: jobs ? lossMessage(reason, jobs) : reason,
+			...(jobs && { uncollectedJobs: jobs, result: null }),
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
@@ -3140,14 +3159,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const observe = runtimeMetricsEnvAllows(deps.env) && metricTasks.size < 256;
 		let launched = false;
 		let launchedTaskId: string | undefined;
-		const task = runner.run({ ...request, collectResponseObservations: false,
+		const durable = request.agent.tools.includes("bash_background");
+		const task = runner.run({ ...request, jobHistoryDir: durable ? tasksDir : undefined, collectResponseObservations: false,
 			onLaunch: () => {
 				metrics.launched = true;
 				request.onLaunch?.();
 				launched = true;
 				const foreign = foreignRequests.get(request);
 				if (foreign && launchedTaskId) foreignTasks.set(launchedTaskId, foreign);
-				if (launchedTaskId) persistLaunch(launchedTaskId);
+				if (launchedTaskId && !durable) persistLaunch(launchedTaskId);
 			},
 			...(observe ? { canCollectResponseObservations: metrics.valid, prepareResponseObservations: async () => {
 				if (metrics.finished || owner !== metricsOwner || request.parentSessionId !== activeSessionId() || !runtimeMetricsEnvAllows(deps.env)) return false;
@@ -3162,7 +3182,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const foreignRequest = foreignRequests.get(request);
 		if (launched && foreignRequest) foreignTasks.set(task.id, foreignRequest);
 		ownedTaskIds.add(task.id);
-		persistLaunch(task.id);
+		if (durable) {
+			try { saveJobLaunch(tasksDir, task, store.thread(task.id)); }
+			catch { /* The runner requires a successful save before spawn. */ }
+		} else persistLaunch(task.id);
 		publishWork?.(task.id);
 		publishActivityPrompt(); // Admission's summary notification precedes runtime ownership.
 		refreshHerdrBusy(); // So does the busy raise: ownership lands after that notification.

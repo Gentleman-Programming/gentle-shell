@@ -8,6 +8,7 @@ import installGentleAgents from "../extensions/gentle-agents.ts";
 import { AGENT_MODE, type AgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore } from "../lib/agents-protocol.ts";
 import { AgentRunner, CHILD_JOBS_ENV, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { historyDir, loadStoredTask } from "../lib/agents-history.ts";
 import { fakeChild } from "./agents-fake-child.ts";
 import { isolatedConfigEnv, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -24,10 +25,10 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // --- Runner admission (P-D) ------------------------------------------------
 
-function build() {
+function build(child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false })) {
 	const spawned: Array<{ env: NodeJS.ProcessEnv }> = [];
 	const deps: RunnerDeps = {
-		spawn: (_command, _args, options) => { spawned.push({ env: options.env }); return fakeChild({ exitOnKill: false, exitOnStdinEnd: false }).child; },
+		spawn: (_command, _args, options) => { spawned.push({ env: options.env }); return child.child; },
 		now: () => Date.now(),
 		schedule: () => () => undefined,
 		pi: { command: "pi", args: [] },
@@ -97,10 +98,11 @@ test("P-D a job marker inherited through request.env never reaches a child witho
 	mkdirSync(join(root, "config"), { recursive: true });
 	writeFileSync(join(root, "config", "background-subagents.json"), JSON.stringify({ schema: "gentle-pi.background-subagents/v1", policy: "on" }));
 	const h = build();
-	const task = h.runner.run({ ...request(root, { [CHILD_JOBS_ENV]: "1" }), agent: { ...explore, tools: ["read", "grep"] } });
+	const task = h.runner.run({ ...request(root, { [CHILD_JOBS_ENV]: "1", GENTLE_PI_CHILD_JOB_KEY: "stale" }), agent: { ...explore, tools: ["read", "grep"] } });
 	await tick();
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
 	assert.equal(h.spawned.length, 1);
+	assert.equal(h.spawned[0]!.env.GENTLE_PI_CHILD_JOB_KEY, undefined);
 	assert.equal(h.spawned[0]!.env[CHILD_JOBS_ENV], undefined, "a stale inherited marker is stripped, like the requested-tools marker");
 	h.runner.cancel(task.id);
 	await tick();
@@ -271,4 +273,80 @@ test("P-C the child's own job output directory is removed at session shutdown", 
 		rmSync(root, { recursive: true, force: true });
 		jobs.cleanup();
 	}
+});
+
+for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure", "stale disk after stop", "stale disk after consume"]) {
+	test(`durable job: recovery, ${outcome}`, async t => {
+		const jobs = fakeJobShell();
+		t.after(jobs.cleanup);
+		const child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false });
+		const h = build(child);
+		const dir = historyDir(jobs.dir);
+		const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: dir });
+		await tick();
+		const env = h.spawned[0].env;
+		const pi = fakePi();
+		const shell = jobs.shell();
+		const exec = shell.operations.exec;
+		const path = join(dir, `${env.GENTLE_PI_CHILD_JOB_KEY}.jobs`);
+		shell.operations.exec = (...args) => {
+			const raw = readFileSync(path, "utf8");
+			assert.match(raw, /job-1 \(gh\)/);
+			assert.doesNotMatch(raw, /private-arg|private-label/);
+			if (outcome === "launch failure") throw new Error("rejected execution");
+			return exec(...args);
+		};
+		const wire = ownedIpc();
+		gentleAgents(pi.api, env, { home: jobs.dir, childIpc: wire.ipc, jobShell: () => shell, jobOutputDir: () => jobs.dir });
+		const start = pi.tools.get("bash_background").execute("b", { command: "gh private-arg", label: "private-label" }, undefined, undefined, ctx);
+		if (outcome === "launch failure") {
+			await assert.rejects(start, /rejected execution/);
+			assert.equal(JSON.parse(readFileSync(path, "utf8")).state.jobs, undefined);
+			assert.equal(jobs.runs.length, 0);
+		} else await start;
+		assert.equal((await loadStoredTask(dir, task.id))?.task.sessionPath, "/sessions/child.jsonl");
+		const lost = outcome === "exit" || outcome === "early exit" || outcome === "cancel";
+		const stale = outcome.startsWith("stale disk");
+		const previous = readFileSync(path);
+		if (stale) writeFileSync(path, "invalid"); // Fail subsequent checkpoint writes, not IPC.
+		if (outcome.endsWith("consume")) {
+			const delivered = Promise.withResolvers<void>();
+			const send = pi.api.sendMessage;
+			pi.api.sendMessage = (msg: unknown, options: unknown) => { send(msg, options); delivered.resolve(); };
+			jobs.runs[0].exit(0);
+			await delivered.promise;
+			await pi.fire("message_start", { message: { ...pi.sent[0].message, role: "custom" } });
+			if (!stale) assert.match(readFileSync(path, "utf8"), /job-1/);
+		}
+		if (outcome.endsWith("stop")) await pi.tools.get("job_stop").execute("s", { job_id: "job-1" }, undefined, undefined, ctx);
+		if (outcome !== "early exit") {
+			await pi.fire("agent_settled");
+			if (stale) {
+				writeFileSync(path, previous);
+				for (const frame of wire.frames) child.message(frame);
+			}
+			child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+			child.emit({ type: "agent_settled" });
+			await tick();
+			assert.equal(child.child.stdin.writableEnded, !lost);
+			if (outcome === "cancel") h.runner.cancel(task.id);
+		}
+		child.exit(0);
+		await tick();
+		const finished = h.store.get(task.id)!;
+		assert.equal(finished.status, !lost ? TASK_STATUS.COMPLETED : outcome === "cancel" ? TASK_STATUS.CANCELLED : TASK_STATUS.FAILED);
+		assert.deepEqual(finished.uncollectedJobs, lost ? ["job-1 (gh)"] : undefined);
+		if (lost) assert.equal(finished.result, null);
+		await pi.fire("session_shutdown");
+	});
+}
+
+test("durable job: a missing allocation refuses shell execution", async t => {
+	const jobs = fakeJobShell();
+	t.after(jobs.cleanup);
+	const pi = fakePi();
+	const env = childEnv({ [CHILD_JOBS_ENV]: "1", GENTLE_PI_CHILD_JOB_KEY: "a".repeat(64) });
+	gentleAgents(pi.api, env, { home: jobs.dir, childIpc: ownedIpc().ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	await assert.rejects(pi.tools.get("bash_background").execute("b", { command: "gh private" }, undefined, undefined, ctx), /command was not started/);
+	assert.equal(jobs.runs.length, 0);
 });

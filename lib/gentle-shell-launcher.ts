@@ -1520,6 +1520,7 @@ export function helpText(): string {
 		"                   installer's own Node, pnpm and Pi) follows the release channel only:",
 		"                   it installs the new version beside the current one, verifies it, then",
 		"                   switches; --rollback switches back to the previous kept version.",
+		"                   A new main build of Gentle AI syncs only saved global agents.",
 		"  memory migrate   Explicit bundled-store recovery using the verified core's migrate-copy.",
 		"                   Requires --confirm-quiescent: stop ALL Engram clients first. Keeps the",
 		"                   original directory as a backup; never runs automatically on upgrade.",

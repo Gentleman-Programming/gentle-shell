@@ -659,6 +659,49 @@ function decodeReviewEscalationV1(value         , label        )                
 
 
 
+/** Only the provider's self-authorized RECOVER vector can enter the run's
+ * technical route. Never interpret the display command or replayability as a grant. */
+export function technicalRecoveryOffer(raw         ) {
+	try {
+		const status = decodeReviewStatusV3(raw);
+		const { authority, actionDisposition: disposition, targetIdentity, projection, nextTransition } = status;
+		const execute = nextTransition?.execute;
+		if (status.action !== "recover" || status.applicability !== "current_target" || !authority || !disposition
+			|| status.escalation?.cause === "unknown_causality" || status.raw.eligibility !== undefined
+			|| nextTransition?.kind !== "execute" || nextTransition.correctionRequest !== undefined || execute?.operation !== "review.recover"
+			|| execute.binding.lineageId !== authority.lineageId || execute.binding.revision !== authority.revision
+			|| execute.binding.targetIdentity !== targetIdentity || projection.projection !== "workspace") return;
+		// Match only native self-recovery shapes. An active reviewer is never
+		// disposable, even if a contradictory vector repeats that active state.
+		if (disposition === "invalidated" && authority.state !== "invalidated"
+			|| disposition === "scope_changed" && !["approved", "correction_required"].includes(authority.state)
+			|| disposition === "escalated" && (authority.state !== "escalated" || !status.escalation)) return;
+		const predecessorLineage = authority.lineageId, expectedPredecessorRevision = authority.revision;
+		const successorLineage = lineage(execute.arguments[2]?.value, "successor-lineage");
+		if (successorLineage === predecessorLineage) return;
+		const matches = (actual                                       , expected            , tokens = false) =>
+			actual.length === expected.length && actual.every(({ name, value, token }, index) =>
+				name === expected[index] [0] && value === expected[index] [1] && token === (tokens ? `--${name}=${value}` : undefined));
+		if (!matches(execute.preconditions, [["state", authority.state], ["recovery_authorization", "native"]])) return;
+		// The facade can replay a workspace or committed pair, not staged,
+		// overlay or declared untracked selectors. Missing is not an empty vector.
+		const selectors = execute.selectorArguments;
+		const baseRef = projection.kind === "base-diff" ? selectors?.[0]?.value : undefined;
+		if (projection.kind !== "current-changes" && !baseRef) return;
+		const expected = baseRef === undefined ? [] : [["base-ref", baseRef], ["committed-only", "true"]];
+		if (!selectors || !matches(selectors, expected) || !matches(execute.arguments, [
+			["predecessor-lineage", predecessorLineage], ["expected-predecessor-revision", expectedPredecessorRevision],
+			["successor-lineage", successorLineage], ["disposition", disposition], ...expected,
+		], true)) return;
+		return { input: { predecessorLineage, expectedPredecessorRevision, successorLineage, disposition }, targetIdentity, baseRef,
+			proof: structuredClone({ authority, authorityTarget: status.authorityTargetIdentity, transition: status.raw.next_transition, projection, cause: status.escalation?.cause }) };
+	} catch {
+		return undefined;
+	}
+}
+
+
+
 
 
 

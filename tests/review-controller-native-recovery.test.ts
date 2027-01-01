@@ -339,14 +339,14 @@ function recoveryStatus(options: {
 	} as unknown as import("../lib/review-integration-v2.ts").ReviewStatusV3;
 }
 
-function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli) {
+function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli, name = "gentle_review") {
 	const tools = new Map<string, { execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }>();
-	createGentleAiExtension({ nativeReviewCli })({
+	createGentleAiExtension({ nativeReviewCli, ...(name === "gentle_review_run" ? { processEnv: { GENTLE_AI_TELEMETRY: "0" }, candidateViews: null } : {}) })({
 		on() {},
 		registerTool(definition: { name: string; execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }) { tools.set(definition.name, definition); },
 		registerCommand() {},
 	} as unknown as ExtensionAPI);
-	const controller = tools.get("gentle_review");
+	const controller = tools.get(name);
 	assert.ok(controller);
 	return controller;
 }
@@ -705,6 +705,131 @@ for (const [operation, input] of [
 		assert.equal(queue.calls.length, 0);
 	});
 }
+
+function recoveryOffer(predecessor = "predecessor", revision = SHA, successor = "successor") {
+	const raw = JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v9-escalated-non-blocking.captured.json", import.meta.url), "utf8"));
+	const args = [["predecessor-lineage", predecessor], ["expected-predecessor-revision", revision], ["successor-lineage", successor], ["disposition", "invalidated"]]
+		.map(([name, value]) => ({ name, value, token: `--${name}=${value}` }));
+	return {
+		...raw, forecast: undefined, escalation: undefined, non_blocking_findings: undefined,
+		authority: { ...raw.authority, lineage_id: predecessor, revision, state: "invalidated" }, action: "recover", action_disposition: "invalidated",
+		next_transition: { kind: "execute", reason_code: "recovery_authorized", execute: {
+			operation: "review.recover", arguments: args, selector_arguments: [],
+			binding: { lineage_id: predecessor, revision, target_identity: raw.target_identity },
+			preconditions: [{ name: "state", value: "invalidated" }, { name: "recovery_authorization", value: "native" }],
+		} },
+	};
+}
+
+const response = (body: unknown) => ({ stdout: JSON.stringify(body) });
+async function runRecovery(results: QueuedResult[], baseRef?: string) {
+	const queue = queuedAdapter(results);
+	const native = client(queue.adapter);
+	native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+	const run = registeredController(native, "gentle_review_run");
+	const { details } = await run.execute("r", { lineageId: "predecessor", ...(baseRef ? { baseRef, committedOnly: true } : {}) }, undefined, undefined, headless);
+	return { calls: queue.calls.map(call => call.arguments), details: details as { outcome: string; lineage_id: string; metrics: { facade_calls: number }; recovery_predecessor?: Record<string, unknown>; non_blocking_finding_claims?: unknown; result: { result: { escalation?: unknown } } } };
+}
+
+const offer = recoveryOffer();
+const receipt = { operation: "review/recover", lineage_id: "successor", target_identity: offer.target_identity, state: "reviewing", projection: "workspace", store_revision: SHA2,
+	recovery: { predecessor_lineage_id: "predecessor", predecessor_revision: SHA, disposition: "invalidated" } };
+const successorStatus = { ...offer, action: "stop", action_disposition: undefined, authority: { ...offer.authority, state: "reviewing", lineage_id: "successor", revision: SHA2 },
+	next_transition: { kind: "stop", reason_code: "native_stop_required" } };
+const throughRechecks = [response(offer), technicalHelp, response(offer), response(offer)];
+
+test("registered run follows only the committed technical RECOVER successor without prompting", async () => {
+	const { calls, details } = await runRecovery([...throughRechecks, response(receipt), response(successorStatus)]);
+	assert.equal(details.outcome, "stopped");
+	assert.equal(details.lineage_id, "successor");
+	assert.equal(details.metrics.facade_calls, 3);
+	assert.deepEqual(calls.map(args => args[1]), ["status", "abandon", "status", "status", "recover", "status"]);
+	assert.deepEqual(calls[4], ["review", "recover", "--cwd", process.cwd(), "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", SHA,
+		"--successor-lineage", "successor", "--disposition", "invalidated", "--expected-target-identity", offer.target_identity]);
+	assert.equal(calls[5]![calls[5]!.indexOf("--lineage") + 1], "successor");
+});
+
+for (const cause of ["targeted_validator_rejected", "correction_budget_exceeded"]) {
+	test(`registered RECOVER retains ID-only ${cause} separately from overlapping successor evidence`, async () => {
+		const predecessor = recoveryOffer();
+		const execute = predecessor.next_transition.execute;
+		predecessor.authority.state = predecessor.action_disposition = execute.preconditions[0]!.value = "escalated";
+		execute.arguments[3] = { name: "disposition", value: "escalated", token: "--disposition=escalated" };
+		const escalation = { cause, finding_ids: ["R3-001"] };
+		const finding = { id: "R3-002", severity: "WARNING", disposition: "informational" };
+		const warnings = (claim: string) => ({ statement: "Non-blocking", findings: [{ ...finding, claim }] });
+		const first = response({ ...predecessor, escalation, non_blocking_findings: warnings("predecessor claim") });
+		const committed = { ...receipt, state: "escalated", recovery: { ...receipt.recovery, disposition: "escalated" } };
+		const next = { ...successorStatus, authority: { ...successorStatus.authority, state: "escalated" },
+			escalation: { cause: "unknown_causality", finding_ids: ["R3-001"] }, non_blocking_findings: warnings("successor claim") };
+		const { details, calls } = await runRecovery([first, technicalHelp, first, first, response(committed), response(next)]);
+		assert.equal(details.outcome, "stopped");
+		assert.equal(calls.filter(args => args[1] === "recover").length, 1);
+		assert.deepEqual(details.recovery_predecessor, { lineage_id: "predecessor", escalation,
+			non_blocking_findings: { statement: "Non-blocking", findings: [finding] }, non_blocking_finding_claims: { "R3-002": "predecessor claim" } });
+		assert.deepEqual(details.result.result.escalation, next.escalation);
+		assert.deepEqual(details.non_blocking_finding_claims, { "R3-002": "successor claim" });
+	});
+}
+
+test("registered run keeps the exact committed pair through both rechecks, RECOVER and successor STATUS", async () => {
+	const range = recoveryOffer();
+	const base = "origin/main";
+	range.projection.kind = "base-diff";
+	const selectors = [{ name: "base-ref", value: base }, { name: "committed-only", value: "true" }];
+	Object.assign(range.next_transition.execute, { selector_arguments: selectors });
+	range.next_transition.execute.arguments.push(...selectors.map(arg => ({ ...arg, token: `--${arg.name}=${arg.value}` })));
+	const first = response(range);
+	const { calls, details } = await runRecovery([first, technicalHelp, first, first, response(receipt), response({ ...successorStatus, projection: range.projection })], base);
+	assert.equal(details.outcome, "stopped");
+	for (const args of calls.filter(args => args[1] !== "abandon")) {
+		const offset = args.indexOf("--base-ref");
+		assert.deepEqual(args.slice(offset, offset + 3), ["--base-ref", base, "--committed-only"]);
+	}
+	const conflict = await runRecovery([first], "different");
+	assert.equal(conflict.details.outcome, "blocked");
+	assert.equal(conflict.calls.length, 1);
+});
+
+test("registered run never mutates twice, including after a lineage change or ambiguous result", async () => {
+	for (const [result, next] of [
+		[response({ ...receipt, state: "invalidated" }), recoveryOffer("successor", SHA2, "third")],
+		[response(receipt), offer],
+		[response(receipt), { ...successorStatus, authority: { ...successorStatus.authority, revision: SHA } }],
+		[response({ ...receipt, lineage_id: "third" }), undefined],
+		[response({ ...receipt, target_identity: SHA }), undefined],
+		[response({ ...receipt, recovery: { ...receipt.recovery, predecessor_revision: SHA2 } }), undefined],
+		[response(receipt), { ...successorStatus, authority_target_identity: SHA }],
+		[{ stdout: "unknown flag", exitCode: 1 }, undefined],
+	] as const) {
+		const { calls, details } = await runRecovery([...throughRechecks, result, response(next)]);
+		assert.equal(details.outcome, "blocked");
+		assert.equal(calls.length, next === undefined ? 5 : 6);
+		assert.equal(calls.filter(args => args[1] === "recover").length, 1);
+	}
+});
+
+test("registered run refuses manual, unknown, malformed, unsupported and drifting recovery offers before mutation", async () => {
+	const manual = recoveryOffer(), duplicate = recoveryOffer(), badToken = recoveryOffer();
+	manual.next_transition.execute.preconditions[1]!.value = "provided";
+	duplicate.next_transition.execute.arguments.push(duplicate.next_transition.execute.arguments[2]!);
+	badToken.next_transition.execute.arguments[2]!.token = "--successor-lineage=other";
+	const drift = recoveryOffer("predecessor", SHA, "other");
+	const active = recoveryOffer();
+	active.authority.state = active.next_transition.execute.preconditions[0]!.value = "reviewing";
+	for (const results of [
+		...[manual, active, duplicate, badToken, recoveryOffer("predecessor", SHA, "predecessor"), { ...offer, escalation: { cause: "unknown_causality", finding_ids: ["B1"] } }].map(body => [response(body)]),
+		[response(offer), { stdout: "old provider" }],
+		[response(offer), technicalHelp, response(drift)],
+		[response(offer), technicalHelp, response(offer), response(drift)],
+	]) {
+		const { calls, details } = await runRecovery(results);
+		assert.equal(details.outcome, "blocked");
+		assert.equal(calls.length, results.length);
+		assert.doesNotMatch(JSON.stringify(details), /native-input-required/);
+		assert.ok(calls.every(args => args[1] === "status" || args[2] === "--help"));
+	}
+});
 
 test("technical RESET reclaims just one incomplete lineage with machine provenance", async () => {
 	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ lineage: "stuck" }) }]);

@@ -1,7 +1,7 @@
 # Native Design view in Gentle Shell Desktop
 
 Objective: in the desktop app, Gentle Design is a view of the app connected to its chat, not a browser showing a local address. Spans two repositories: gentle-shell (canvas page and server) and gentle-shell-gpui (the app).
-Branches: `feat/design-native-view` in both, stacked on `feat/design-canvas-smooth-reload` (23b160b04) and `feat/design-canvas-beside-chat` (ee47d84d). Delivery: `ask-on-risk`; local commits only, push and PR are the user's decision.
+Delivery: stacked pull requests to main in both repositories, accepted by the user on 2027-01-01. Canvas: `feat/design-swap-without-blank`, `feat/design-short-bar`, `feat/design-large-overview`, `feat/design-host-contract`. Desktop: `feat/design-opens-beside-chat`, `feat/design-picture-under-menus`, `feat/design-app-header`, `fix/design-address-in-chat`, `feat/design-comments-list`, `feat/design-select-element`. Merging is the user's decision.
 Test runners: gentle-shell `node --experimental-strip-types --test tests/<file>.test.ts`; gentle-shell-gpui `cargo fmt --check`, `cargo clippy -p gentle-shell-gpui --all-targets --locked -- -D warnings`, `cargo test -p gentle-shell-gpui --locked`.
 
 ## Specs
@@ -18,12 +18,12 @@ Out of scope, accepted for later (L2): direct editing of text, colors and spacin
 
 ## Tasks
 
-- T1 (S3) Menus over the page on Windows. Route: inline. Status: done, desktop d0bd0a27.
-- T2 (S1, S2, S5) Canvas: embedded mode and its host contract. Route: inline. Status: done, canvas cb0fc153a; then the language (42e7f36e2), collecting comments and the select tool's status (d585ac4a6).
-- T3 (S1, S2, S5) Desktop: Design view header and bar. Depends on T2. Route: inline. Status: done, desktop f0bbc458.
-- T4 (S2) Desktop: native comments panel. Depends on T3. Route: inline. Status: done, desktop dfe013ed.
-- T5 (S4) Element as a label in the chat composer. Depends on T2, T3. Route: inline. Status: done, desktop commit "point at an element of a design from the chat".
-- T6 (S1-S5) Live check in an isolated desktop with real designs; docs. Depends on all. Status: in progress.
+- T1 (S3) Menus over the page on Windows. Route: inline. Status: done, desktop `feat/design-picture-under-menus`.
+- T2 (S1, S2, S5) Canvas: embedded mode and its host contract. Route: inline. Status: done, canvas `feat/design-host-contract`.
+- T3 (S1, S2, S5) Desktop: Design view header and bar. Depends on T2. Route: inline. Status: done, desktop `feat/design-app-header`.
+- T4 (S2) Desktop: native comments panel. Depends on T3. Route: inline. Status: done, desktop `feat/design-comments-list`.
+- T5 (S4) Element as a label in the chat composer. Depends on T2, T3. Route: inline. Status: done, desktop `feat/design-select-element`.
+- T6 (S1-S5) Live check in an isolated desktop with real designs; docs. Depends on all. Status: done, desktop `fix/design-address-in-chat` and the last commit of `feat/design-comments-list`.
 
 ## Log
 
@@ -40,3 +40,7 @@ Out of scope, accepted for later (L2): direct editing of text, colors and spacin
 - L11 (2027-01-01) Full desktop suite on T5: app 2462 pass, 0 fail, 3 ignored; the other packages pass but for `pi-rpc` `a_cost_claude_goes_on_from_is_not_counted_twice`, which this work doesn't touch. It fails because the test replaces the home while its temporary folder is inside the real one, which has a `.claude`; with the temporary folder outside the home it passes. Separate work.
 - L12 (2027-01-01) Canvas tests: 506 pass, 83 fail, the same ones by name before and after this work, all from symbolic links Windows doesn't let this account make.
 - L13 (2027-01-01) Live in a window of 1100x760 at 90, 125 and 150 %. Found and fixed: the answer of the command showed the local address (S1; it stays when designs open outside the app), a low card left no room for a comment in the list (it goes beside the designs), and in a card of 280 px at 150 % the close button left the card (the buttons go under the title). The older canvas keeps the browser header (S5).
+- L14 (2027-01-01) Independent verifier over both branches: one blocker and four minor. Blocker: a queued message given back to the composer had only the element's name. Fixed with a test that failed first, and rechecked by the verifier: fixed, nothing new that blocks. Also fixed: pasted code taken for an element, the raw line in queued rows and titles, a pick posted by an artboard's script with no gesture of the user, no way to reload a design that didn't load. The name in the queued rows has no test of its own.
+- L15 (2027-01-01) Known limits: within seconds of a real click, a script in an artboard can still add an element to the message box (it can't send); recalling a sent message with the up arrow shows the element's whole line, as with long pastes. Not tried: an agent's answer to an element (the isolated copy has no model), macOS and Linux.
+- L16 (2027-01-01) Last run: clippy clean; core, app and server 4062 pass, 0 fail, 3 ignored; canvas host tests 11 pass. Live again after the fixes: a real click still picks. Next: push and pull requests are the owner's decision.
+- L17 (2027-01-01) User accepted pushing and opening chained pull requests. The commits were put again on the newest main of each repository, one branch per slice, so the hashes named above are those of the local branches they were written on. Example texts taken from a real design were replaced in tests and in this file; no behavior changed.

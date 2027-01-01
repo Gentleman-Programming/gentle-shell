@@ -597,3 +597,21 @@ test("#3947 an early IPC clear cannot discard evidence until the matching RPC se
 	await tick();
 	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-1 (gh)"]);
 });
+
+test("#3947 waiting for a turn-only IPC clear does not establish lost work", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.message(job("j1", 0, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	assert.equal(h.pending(2_000).length, 1);
+	h.runner.cancel(task.id);
+	child.exit(1);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.CANCELLED);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+	assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
+});

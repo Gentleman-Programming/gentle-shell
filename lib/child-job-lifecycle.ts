@@ -81,7 +81,9 @@ export class ChildJobLifecycle {
 			this.summaries = undefined;
 			return true;
 		}
-		this.phase = "awaiting-notice";
+		// A delayed clear can require waiting even when only a turn was active.
+		// Waiting is not evidence of a job: advance only confirmed work.
+		if (this.phase === "running") this.phase = "awaiting-notice";
 		return false;
 	}
 

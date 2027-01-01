@@ -253,14 +253,17 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 	left: 0;
 	padding: 0;
 	transform-origin: 0 0;
-	will-change: transform;
 }
+
+/* Its own layer only while the view moves (canvas-view.js): a layer kept for good is drawn at one zoom and looks blurred at the others. */
+.gd-world.gd-live { will-change: transform; }
 
 .gd-artboard {
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
 	flex: none;
+	--gd-lift: 0 0 0 calc(1px * var(--gd-inv-zoom, 1)) var(--gd-border), 0 calc(6px * var(--gd-inv-zoom, 1)) calc(24px * var(--gd-inv-zoom, 1)) rgba(0, 0, 0, 0.35);
+	--gd-text-scale: min(var(--gd-inv-zoom, 1), var(--gd-label-scale, 1));
 }
 
 /* Layout: each artboard where canvas-layout.js places it; the one being moved stays above the others. */
@@ -274,39 +277,64 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 	outline-offset: calc(6px * var(--gd-inv-zoom, 1));
 }
 
-/* The board is placed with no width, so it shrinks to its content: the label never adds to that width
-   (a long title or tradeoff wraps), and the board stays as wide as its frame, the size the layout places. */
+/* The board is placed with no width, so it shrinks to its content: the label never adds to that width, and the
+   board stays as wide as its frame, the size the layout places. Its height is the room canvas-layout.js reserves. */
 .gd-artboard-label {
 	position: relative;
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
+	height: var(--gd-label-room, auto);
 	contain: inline-size;
 }
 
-/* The handoff row above Implement this and the ⋯ menu beside it: anchored to the label's bottom right,
-   kept at screen size like the pins, and wrapped within the artboard's on-screen width. */
-.gd-board-actions {
+/* The title on the left and the buttons on the right, as wide as the artboard shows and at screen size from the
+   fitted overview up; zoomed further out they shrink with the artboards, so a label never covers another board. */
+.gd-artboard-head {
 	position: absolute;
-	right: 0;
+	left: 0;
 	bottom: 0;
-	display: grid;
-	grid-template-columns: auto auto;
-	justify-content: end;
-	justify-items: end;
-	align-items: center;
-	gap: 4px;
-	max-width: calc(100% / var(--gd-inv-zoom, 1));
-	transform: scale(var(--gd-inv-zoom, 1));
-	transform-origin: right bottom;
+	box-sizing: border-box;
+	display: flex;
+	align-items: flex-end;
+	gap: 8px;
+	width: calc(100% / var(--gd-text-scale));
+	padding-bottom: 8px;
+	transform: scale(var(--gd-text-scale));
+	transform-origin: left bottom;
 }
 
-.gd-board-actions > .gd-handoff { grid-column: 1 / -1; }
+.gd-artboard-text { flex: 1; min-width: 0; }
+.gd-artboard-text > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.gd-board-actions {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: 4px;
+}
+
+.gd-artboard-head > .gd-handoff { position: absolute; left: 0; right: 0; bottom: 46px; flex-wrap: nowrap; overflow: hidden; }
+
+/* Too narrow on screen for a title and its buttons: the title stays, and the buttons come over it on hover or focus. */
+.gd-compact .gd-board-actions {
+	position: absolute;
+	right: 0;
+	bottom: 8px;
+	border-radius: 6px;
+	background: var(--gd-stage);
+	opacity: 0;
+	pointer-events: none;
+}
+.gd-compact:hover .gd-board-actions, .gd-compact:focus-within .gd-board-actions, .gd-compact:has([aria-expanded="true"]) .gd-board-actions { opacity: 1; pointer-events: auto; }
+/* Its state shows; the rest of the row would be cut, and shows once the artboard is open. */
+.gd-compact .gd-handoff-feature, .gd-compact .gd-handoff-note, .gd-compact .gd-compare-start { display: none; }
+.gd-world .gd-compact:hover, .gd-world .gd-compact:focus-within { z-index: 1; }
+
+/* The open artboard's label shows whole, at screen size, and takes the height it needs. */
+.gd-focus-board .gd-artboard-label { height: auto; }
+.gd-focus-board .gd-artboard-head { position: static; flex-wrap: wrap; width: 100%; transform: none; zoom: var(--gd-focus-label, 1); }
+.gd-focus-board .gd-artboard-text > * { white-space: normal; }
+.gd-focus-board .gd-artboard-head > .gd-handoff { position: static; flex: 1 0 100%; flex-wrap: wrap; }
 
 .gd-implement { white-space: nowrap; }
-
-/* At 100% the label makes room for the handoff row above Implement this. */
-.gd-has-handoff .gd-artboard-label { padding-top: 30px; }
 
 .gd-implement-confirm {
 	display: flex;
@@ -322,12 +350,15 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 
 .gd-artboard-title {
 	margin: 0;
-	font-size: 16px;
+	font-size: 14px;
+	line-height: 18px;
 	font-weight: 600;
 }
 
 .gd-artboard-tradeoff {
 	margin: 0;
+	font-size: 12px;
+	line-height: 16px;
 	color: var(--gd-muted);
 }
 
@@ -336,7 +367,6 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	justify-content: flex-end;
 	gap: 6px;
 	font-size: 12px;
 }
@@ -362,13 +392,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 .gd-compare-start { min-height: 24px; padding: 0 10px; font-size: 12px; }
 
 /* The chosen artboard keeps an accent frame at every zoom level. */
-.gd-chosen .gd-artboard-frame { box-shadow: 0 0 0 calc(3px * var(--gd-inv-zoom, 1)) var(--gd-accent), 0 2px 16px rgba(0, 0, 0, 0.5); }
+.gd-chosen .gd-artboard-frame { box-shadow: 0 0 0 calc(3px * var(--gd-inv-zoom, 1)) var(--gd-accent), var(--gd-lift); }
 
 .gd-artboard-frame {
 	display: block;
 	border: 0;
 	background: #fff;
-	box-shadow: 0 2px 16px rgba(0, 0, 0, 0.5);
+	box-shadow: var(--gd-lift);
 }
 
 /* A reload loads here, over the page that shows, until it is ready. Not display or visibility: it must lay out and paint. */
@@ -382,8 +412,9 @@ iframe.gd-frame-ready { position: relative; background: transparent; }
 /* The system board never takes comments: no comment outline, and a note while Comment mode is on. */
 .gd-commenting .gd-system-board .gd-artboard-frame { outline: none; }
 .gd-commenting .gd-system-board .gd-artboard-frame:not(.gd-frame-next) { opacity: 0.6; }
-.gd-system-note { visibility: hidden; margin: 0; color: var(--gd-muted); font-style: italic; cursor: help; }
-.gd-commenting .gd-system-note { visibility: visible; }
+.gd-system-note { display: none; margin: 0; color: var(--gd-muted); font-size: 12px; line-height: 16px; font-style: italic; cursor: help; }
+.gd-commenting .gd-system-note { display: block; }
+.gd-commenting .gd-system-board .gd-artboard-tradeoff { display: none; }
 
 .gd-frame-box { position: relative; }
 
@@ -590,6 +621,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 .gd-tabpanel[hidden], .gd-quality[hidden] { display: none; }
 
 .gd-filter { margin-bottom: 8px; }
+.gd-send { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.gd-send .gd-group { gap: 12px; }
 .gd-filter button[aria-pressed="true"] { border-color: var(--gd-accent); color: var(--gd-accent); }
 
 .gd-panel-empty { color: var(--gd-muted); margin: 8px 0; }
@@ -621,8 +654,6 @@ button:disabled { opacity: 0.5; cursor: default; }
 	padding: 8px;
 }
 
-.gd-send { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-.gd-send .gd-group { gap: 12px; }
 .gd-comment-meta {
 	display: flex;
 	flex-wrap: wrap;
@@ -1089,6 +1120,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 
 .gd-bar > .gd-device-button { flex: none; }
+/* A size belongs to an open artboard: nothing to choose without one. */
+.gd-device-button:disabled { display: none; }
 .gd-device-button[aria-expanded="true"] { background: var(--gd-panel); border-color: var(--gd-muted); color: var(--gd-text); }
 .gd-device-button:focus-visible { outline: 2px solid var(--gd-focus); outline-offset: 2px; }
 
@@ -1120,8 +1153,6 @@ button:disabled { opacity: 0.5; cursor: default; }
 	font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-/* A size belongs to an open artboard: nothing to choose without one. */
-.gd-device-button:disabled { display: none; }
 .gd-device-check {
 	margin-left: 8px;
 	color: var(--gd-accent);
@@ -1466,8 +1497,18 @@ kbd, .gd-menu-kbd {
 @media (prefers-reduced-motion: no-preference) {
 	button { transition: border-color 120ms ease; }
 	.gd-shield-hint { transition: opacity 120ms ease; }
+	/* GLIDE in canvas-view.js is as long. */
+	.gd-gliding { transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1), --gd-inv-zoom 240ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+	.gd-gliding > .gd-artboard { transition: left 240ms cubic-bezier(0.2, 0.8, 0.2, 1), top 240ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 	.gd-check-mark { animation: gd-mark-pulse 900ms ease 2; }
 }
 
 /* Show's ring pulses twice when it appears, only with motion allowed. */
 @keyframes gd-mark-pulse { 50% { box-shadow: 0 0 0 calc(6px * var(--gd-inv-zoom, 1)) var(--gd-mark-color); } }
+
+/* 1 / zoom (canvas-view.js): a number, so what keeps its size on screen glides with the world. */
+@property --gd-inv-zoom {
+	syntax: "<number>";
+	inherits: true;
+	initial-value: 1;
+}

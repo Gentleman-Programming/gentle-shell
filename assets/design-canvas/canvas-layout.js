@@ -12,6 +12,16 @@ const ARRANGEMENTS = ["row", "column", "grid"];
 // The farthest a board may sit from the origin on each axis, as the server's layout.json rules say
 // (DESIGN_LAYOUT_COORDINATE_MAX in lib/design-layout.ts): a layout past it is none this page uses.
 const COORDINATE_MAX = 2_000_000;
+// An artboard's label in the overview keeps its size on screen (canvas.css): the height it takes there, and with the
+// handoff row over it.
+const LABEL_HEIGHT = 44;
+const HANDOFF_LABEL_HEIGHT = 72;
+// The narrowest artboard on screen whose label has room for its buttons beside the title.
+const COMPACT_WIDTH = 300;
+// How much larger another arrangement must show the artboards before it replaces the one picked for the window.
+const BETTER_FIT = 1.2;
+// The zoom the labels' room is sized for never goes under this one.
+const LABEL_ZOOM_MIN = 0.05;
 
 // Every string this module shows, in English; canvas-i18n-es.js has the Spanish. A server's reason stays as it came.
 const TEXT = Object.freeze({
@@ -56,6 +66,10 @@ export function init(ctx) {
 	// The layout error the status line was given last ({ slug, kind, text }), in the language it was shown in: an answer
 	// or a save that succeeds clears the status line only while it still shows that text, whatever the language is now.
 	let shownError = null;
+	// The labels' scale at the last fitted overview, which their room in the world is sized for.
+	let labelScale = 1;
+	// The labels' height on screen they were last given room for.
+	let labelRoom = 0;
 
 	/** A board's key in layout.json: its artboard file, or the system board's own key. */
 	function layoutKey(board) {
@@ -153,11 +167,13 @@ export function init(ctx) {
 	/**
 	 * Takes `layout` (null: none, a row) as design `slug`'s; the boards move at the next applyLayout. `saved` is what
 	 * layout.json is known to hold (this read, or later a save the server took); `unsaved` marks a layout whose last
-	 * save failed, which stays until layout.json holds something else. Each call is a new view of the layout.
+	 * save failed, which stays until layout.json holds something else. `auto` marks a design with no saved layout: the
+	 * arrangement follows the window (pickArrangement) until the artboards are arranged or moved. Each call is a new
+	 * view of the layout.
 	 */
 	function useLayout(slug, layout) {
 		views += 1;
-		store.setLayout({ layout: { slug, view: views, arrangement: layout ? layout.arrangement : "row", positions: layout ? layout.positions : {}, saved: JSON.stringify(layout) } });
+		store.setLayout({ layout: { slug, view: views, arrangement: layout ? layout.arrangement : "row", positions: layout ? layout.positions : {}, auto: !layout, saved: JSON.stringify(layout) } });
 	}
 
 	/** loadManifest's read of design `slug`'s layout: { layout, error, read }, numbered like onLayoutChange's reads. */
@@ -197,24 +213,81 @@ export function init(ctx) {
 	}
 
 	/**
-	 * Positions of `boards` in arrangement `kind`, in order, BOARD_GAP apart: a grid of roughly square columns, each as
-	 * wide as its widest board, and rows as tall as their tallest; a row is a grid of one row, a column one of one column.
+	 * The columns and rows of `boards` in arrangement `kind`, in order: a grid of roughly square columns, each as wide as
+	 * its widest board, and rows as tall as their tallest; a row is a grid of one row, a column one of one column.
 	 */
-	function arranged(kind, boards) {
+	function gridOf(kind, boards, sizeOf) {
 		const columns = Math.max(1, kind === "row" ? boards.length : kind === "column" ? 1 : Math.ceil(Math.sqrt(boards.length)));
 		const widths = [];
 		const heights = [];
 		boards.forEach((board, index) => {
-			const size = layoutSize(board.wrapper);
+			const size = sizeOf(board.wrapper);
 			const column = index % columns;
 			const row = Math.floor(index / columns);
 			widths[column] = Math.max(widths[column] ?? 0, size.width);
 			heights[row] = Math.max(heights[row] ?? 0, size.height);
 		});
+		return { columns, widths, heights };
+	}
+
+	/** Positions of `boards` in arrangement `kind`, BOARD_GAP apart. */
+	function arranged(kind, boards) {
+		const { columns, widths, heights } = gridOf(kind, boards, layoutSize);
 		const starts = (lengths) => lengths.map((_, index) => lengths.slice(0, index).reduce((sum, length) => sum + length + BOARD_GAP, 0));
 		const xs = starts(widths);
 		const ys = starts(heights);
 		return Object.fromEntries(boards.map((board, index) => [layoutKey(board), { x: xs[index % columns], y: ys[Math.floor(index / columns)] }]));
+	}
+
+	/** The height the labels take on screen: one height for the design, so the frames of a row line up. */
+	function labelHeight() {
+		return state.boards.some((board) => board.wrapper.classList.contains("gd-has-handoff")) ? HANDOFF_LABEL_HEIGHT : LABEL_HEIGHT;
+	}
+
+	/** The zoom that shows all of `boards` in `room` in arrangement `kind`, their labels at their size on screen. */
+	function fitZoom(kind, boards, room) {
+		const sizeOf = (wrapper) => wrapper.layoutSize;
+		let width;
+		let height;
+		let rows = 1;
+		if (kind === "free") {
+			const at = (board) => state.layout.positions[layoutKey(board)] ?? { x: 0, y: 0 };
+			width = Math.max(...boards.map((board) => at(board).x + sizeOf(board.wrapper).width));
+			height = Math.max(...boards.map((board) => at(board).y + sizeOf(board.wrapper).height));
+		} else {
+			const { widths, heights } = gridOf(kind, boards, sizeOf);
+			const total = (lengths) => lengths.reduce((sum, length) => sum + length, BOARD_GAP * (lengths.length - 1));
+			width = total(widths);
+			height = total(heights);
+			rows = heights.length;
+		}
+		return Math.max(LABEL_ZOOM_MIN, Math.min(1, room.width / width, (room.height - rows * labelHeight()) / height));
+	}
+
+	/** With no saved layout, the arrangement that shows the artboards largest; once one shows, only for a clear gain. */
+	function pickArrangement(boards, room) {
+		const { layout } = state;
+		const best = ARRANGEMENTS.reduce((picked, kind) => (fitZoom(kind, boards, room) > fitZoom(picked, boards, room) ? kind : picked));
+		if (layout.picked && fitZoom(best, boards, room) <= fitZoom(layout.arrangement, boards, room) * BETTER_FIT) return;
+		store.setLayout({ layout: { ...layout, arrangement: best, picked: true } });
+		renderArrange();
+	}
+
+	/** Before Fit measures the world: the arrangement and the labels' room that suit `room`, the free px of the viewport. */
+	function layoutForView(room) {
+		const boards = actions.allBoards();
+		if (moving || boards.length === 0) return sizeWorld();
+		if (state.layout && state.layout.auto) pickArrangement(boards, room);
+		labelScale = 1 / fitZoom(state.layout ? state.layout.arrangement : "row", boards, room);
+		applyLayout();
+	}
+
+	/** The labels' room in the world, and the boards too narrow on screen for their buttons, which then show on hover or focus. */
+	function sizeLabels() {
+		labelRoom = labelHeight();
+		els.world.style.setProperty("--gd-label-scale", String(labelScale));
+		els.world.style.setProperty("--gd-label-room", `${Math.ceil(labelRoom * labelScale)}px`);
+		for (const board of actions.allBoards()) board.wrapper.classList.toggle("gd-compact", !state.focus && board.artboard.width * state.zoom < COMPACT_WIDTH);
 	}
 
 	function place(wrapper, at) {
@@ -245,6 +318,7 @@ export function init(ctx) {
 	 * Without a layout (the system-only view) the boards sit in a row.
 	 */
 	function applyLayout() {
+		sizeLabels();
 		const boards = actions.allBoards();
 		const layout = state.layout;
 		const arrangement = layout ? layout.arrangement : "row";
@@ -350,7 +424,7 @@ export function init(ctx) {
 
 	/** A board moved by hand: the layout is free from now on, and it is saved once. */
 	function finishMove() {
-		store.setLayout({ layout: { ...state.layout, arrangement: "free" } });
+		store.setLayout({ layout: { ...state.layout, arrangement: "free", auto: false } });
 		applyLayout();
 		renderArrange();
 		saveLayout();
@@ -444,12 +518,14 @@ export function init(ctx) {
 	 * in use stays centered, since focus mode cannot pan.
 	 */
 	function boardsResized(options) {
-		if (!moving && (!state.layout || state.layout.arrangement !== "free")) applyLayout();
+		const grew = labelHeight() !== labelRoom;
+		if (!moving && (grew || !state.layout || state.layout.arrangement !== "free")) applyLayout();
 		else {
 			sizeWorld();
 			actions.renderMinimap();
 		}
 		if (state.focus) actions.centerFocus(options);
+		else if (grew) actions.refit();
 	}
 
 	/**
@@ -469,11 +545,10 @@ export function init(ctx) {
 	/** Lays every board out as a row, a column or a grid, saves it and shows them all. */
 	function arrange(kind) {
 		if (state.focus || state.compare || !state.manifest || state.manifest.slug !== state.slug || !state.layout) return;
-		store.setLayout({ layout: { ...state.layout, arrangement: kind } });
-		applyLayout();
+		store.setLayout({ layout: { ...state.layout, arrangement: kind, auto: false } });
+		actions.showAll();
 		renderArrange();
 		saveLayout();
-		actions.fit();
 	}
 
 	for (const kind of ARRANGEMENTS) els.arrange[kind].addEventListener("click", () => arrange(kind));
@@ -522,5 +597,5 @@ export function init(ctx) {
 		if (state.space) releaseSpace();
 	});
 
-	return { layoutSize, readLayoutNow, takeLayout, layoutError, clearLayout, sizeWorld, layoutBoards, boardsResized, beginMove, moveBy, endMove, onLayoutChange, renderArrange, selectBoard };
+	return { layoutSize, readLayoutNow, takeLayout, layoutError, clearLayout, layoutForView, sizeLabels, layoutBoards, boardsResized, beginMove, moveBy, endMove, onLayoutChange, renderArrange, selectBoard };
 }

@@ -83,6 +83,7 @@ test("minimap blocks carry no text; each names its artboard on hover", async () 
 test("blocks keep the world's aspect and are centered in the map", async () => {
 	// Wide and short bounds (3840 x 400): the width limits the scale to 0.05 and the height is centered.
 	const canvas = await loadMinimap({
+		"/t/api/designs/alpha/layout": { layout: { arrangement: "row", positions: {} } },
 		"/t/api/system": { exists: true, file: "system.html", width: 2000, height: 400 },
 		"/t/api/designs/alpha": { slug: "alpha", title: "Alpha", brief: "", artboards: [
 			{ file: "01-a.html", title: "First", tradeoff: "", width: 800, height: 400 },

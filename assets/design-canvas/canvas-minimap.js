@@ -25,6 +25,8 @@ export function init(ctx) {
 	let map = null;
 	let viewport = null;
 	let dragging = null;
+	// The minimap has a place now (renderMinimap); it still hides while every board is in view.
+	let on = false;
 
 	function measureViewport() {
 		const rect = els.viewport.getBoundingClientRect();
@@ -43,7 +45,7 @@ export function init(ctx) {
 		const width = Math.max(1, Math.max(...rects.map((rect) => rect.x + rect.width)) - minX);
 		const height = Math.max(1, Math.max(...rects.map((rect) => rect.y + rect.height)) - minY);
 		const scale = Math.min((MINIMAP.width - MINIMAP.pad * 2) / width, (MINIMAP.height - MINIMAP.pad * 2) / height);
-		return { scale, x: (MINIMAP.width - width * scale) / 2 - minX * scale, y: (MINIMAP.height - height * scale) / 2 - minY * scale };
+		return { minX, minY, width, height, scale, x: (MINIMAP.width - width * scale) / 2 - minX * scale, y: (MINIMAP.height - height * scale) / 2 - minY * scale };
 	}
 
 	function blockOf(board) {
@@ -63,9 +65,11 @@ export function init(ctx) {
 	 */
 	function renderMinimap() {
 		const boards = placedBoards();
-		const show = state.minimap && !state.focus && !state.compare && boards.length > 0;
-		els.minimap.hidden = !show;
-		if (!show) return;
+		on = state.minimap && !state.focus && !state.compare && boards.length > 0;
+		if (!on) {
+			els.minimap.hidden = true;
+			return;
+		}
 		measureViewport();
 		const rects = boards.map((board) => ({ ...board.wrapper.layoutAt, ...actions.layoutSize(board.wrapper) }));
 		map = scaleOf(rects);
@@ -105,9 +109,17 @@ export function init(ctx) {
 		return [Math.min(limit - size, Math.max(0, (from + to - size) / 2)), size];
 	}
 
+	function allInView() {
+		const left = state.x + map.minX * state.zoom;
+		const top = state.y + map.minY * state.zoom;
+		return left >= 0 && top >= 0 && left + map.width * state.zoom <= viewport.width && top + map.height * state.zoom <= viewport.height;
+	}
+
 	/** The visible area in world px, pinned inside the map so it still points the way when the view is far away. */
 	function renderMinimapView() {
-		if (!map || !viewport || els.minimap.hidden) return;
+		if (!map || !viewport || !on) return;
+		// With every board in view there is nowhere to go: the map would only cover the canvas.
+		els.minimap.hidden = !dragging && allInView();
 		const [left, width] = viewSpan(map.x - (state.x / state.zoom) * map.scale, map.x + ((viewport.width - state.x) / state.zoom) * map.scale, MINIMAP.width);
 		const [top, height] = viewSpan(map.y - (state.y / state.zoom) * map.scale, map.y + ((viewport.height - state.y) / state.zoom) * map.scale, MINIMAP.height);
 		els.minimapView.style.left = rounded(left);

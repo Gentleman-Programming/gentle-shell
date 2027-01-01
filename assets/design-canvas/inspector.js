@@ -31,6 +31,10 @@
 	const MAX_PINS = 500;
 	let enabled = false;
 	let focused = false;
+	// In the overview the wheel moves the canvas, so the page shows at its full width, with no scrollbar beside it.
+	const noScrollbar = new CSSStyleSheet();
+	noScrollbar.replaceSync("html { scrollbar-width: none !important; }");
+	document.adoptedStyleSheets = [...document.adoptedStyleSheets, noScrollbar];
 	let pins = [];
 	let reportQueued = false;
 	let overflowQueued = false;
@@ -763,7 +767,10 @@
 		}
 		// Two frames: the first one only asks for the paint.
 		else if (event.data.type === "gd:shown") requestAnimationFrame(() => requestAnimationFrame(() => post({ type: "gd:painted" })));
-		else if (event.data.type === "gd:focus") focused = event.data.enabled === true;
+		else if (event.data.type === "gd:focus") {
+			focused = event.data.enabled === true;
+			noScrollbar.disabled = focused;
+		}
 		else if (event.data.type === "gd:size") {
 			if (Number.isInteger(event.data.generation) && event.data.generation >= 0) generation = event.data.generation;
 			// The canvas dropped what this page reported (it loaded, or the frame changed size): say it again, even unchanged.

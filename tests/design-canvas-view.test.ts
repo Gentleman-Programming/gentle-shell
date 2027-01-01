@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { click, inspectorPick, loadCanvas, read, texts, type CanvasFixture, type FakeElement } from "./support/design-canvas-dom.ts";
+import { click, inspectorPick, loadCanvas, read, texts, withClass, type CanvasFixture, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // The view transform: pan, zoom, Fit and refit (canvas-view.js).
 
@@ -31,8 +31,8 @@ const panTargets: Array<[string, (canvas: CanvasFixture) => FakeElement, boolean
 	["gap between artboards", (canvas) => canvas.world, false],
 	["artboard gap", (canvas) => canvas.boards[0].wrapper, true],
 	["frame box", (canvas) => canvas.boards[0].frame.parentElement!, true],
-	["artboard title", (canvas) => canvas.boards[0].wrapper.children[0].children[0], true],
-	["actions gap", (canvas) => canvas.boards[0].wrapper.children[0].children.find((child) => child.classes.has("gd-board-actions"))!, true],
+	["artboard title", (canvas) => withClass(canvas.boards[0].wrapper, "gd-artboard-title")[0], true],
+	["actions gap", (canvas) => withClass(canvas.boards[0].wrapper, "gd-board-actions")[0], true],
 	["shield", (canvas) => canvas.boards[0].shield!, true],
 ];
 
@@ -109,8 +109,7 @@ test("navigation pan preserves implement controls, comment pins and toolbar zoom
 	const canvas = await loadCanvas(300, { "/t/api/designs/alpha/comments": { comments: [comment] } });
 	commentMode(canvas);
 	const board = canvas.boards[0];
-	const label = board.wrapper.children[0];
-	const actions = label.children.find((child) => child.classes.has("gd-board-actions"))!;
+	const actions = withClass(board.wrapper, "gd-board-actions")[0];
 	const implement = actions.children.find((child) => child.classes.has("gd-implement"))!;
 	const start = implement.children.find((child) => child.classes.has("gd-implement-start"))!;
 	const before = canvas.world.style.transform;

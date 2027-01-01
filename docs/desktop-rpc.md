@@ -2294,7 +2294,7 @@ The page sends:
 
 | `type` | Fields |
 | --- | --- |
-| `state` | Everything the host draws, whenever it changes: `designs` (`slug`, `title`), `slug`, `title`, `artboards` (`file`, `title`), `focus` (the open artboard's file, or `null`), `tool` (`move`, `select` or `comment`), `zoom` (percent), `size`, `arrangement`, `comments` (`id`, `number`, `file`, `text`, `open`, `sent`), `activeComment`, `panel` and `status` (`text`, `error`). |
+| `state` | Everything the host draws, whenever it changes: `designs` (`slug`, `title`), `slug`, `title`, `artboards` (`file`, `title`), `focus` (the open artboard's file, or `null`), `tool` (`move`, `select` or `comment`), `zoom` (percent), `size`, `arrangement`, `comments` (`id`, `number`, `file`, `text`, `open`, `sent`), `activeComment`, `collect` (new comments are only saved), `panel` and `status` (`text`, `error`). |
 | `pick` | The element clicked with the `select` tool: `slug`, `file`, `title`, `selector` (up to 500 characters), `excerpt` (up to 300) and `viewport` (`null` at the artboard's own size). |
 
 The host calls `receive` with:
@@ -2312,6 +2312,7 @@ The host calls `receive` with:
 | `panel` | `open`: whether the host's comments panel shows; the page changes it too (a pin opens it, an open artboard closes it). |
 | `comment` | `id`: shows that comment's element. |
 | `resolve` | `id`, `open`: `false` resolves the comment, `true` reopens it. |
+| `collect` | `on`: `true` saves new comments without sending them, `false` sends each one as it is made. |
 | `sendAll` | Sends every open, unsent comment. |
 | `look` | `look`: a new theme. |
 | `language` | `language`: a new interface language (`en` or `es`; another keeps the one in use). |

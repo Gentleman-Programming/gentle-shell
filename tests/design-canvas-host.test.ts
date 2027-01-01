@@ -107,6 +107,12 @@ test("the host implements an artboard, settles and sends comments, and shows the
 		{ url: "/t/api/designs/alpha/comments/send-all", body: {} },
 	]);
 	assert.deepEqual(state().status, { text: canvas.document.getElementById("gd-status").textContent, error: false });
+	assert.equal(state().collect, false);
+	await command({ type: "collect", on: true });
+	assert.equal(state().collect, true);
+	assert.equal(canvas.document.getElementById("gd-popover-send").textContent, "Save", "the comment box saves, and sends nothing");
+	await command({ type: "collect", on: false });
+	assert.equal(state().collect, false);
 	await command({ type: "comment", id: "a" });
 	assert.equal(state().activeComment, "a");
 	await command({ type: "panel", open: true });

@@ -40,6 +40,7 @@ export function init(ctx) {
 			arrangement: state.layout?.arrangement ?? null,
 			comments: state.comments.map((comment, index) => ({ id: comment.id, number: index + 1, file: comment.file, text: comment.comment, open: comment.status === "open", sent: comment.sentAt !== null })),
 			activeComment: state.activeId,
+			collect: state.mode === "collect",
 			panel: state.panel,
 			status: state.status,
 		};
@@ -124,6 +125,9 @@ export function init(ctx) {
 		},
 		resolve({ id, open }) {
 			if (state.comments.some((comment) => comment.id === id)) actions.setCommentStatus(id, open === true ? "open" : "resolved");
+		},
+		collect({ on }) {
+			actions.setMode(on === true ? "collect" : "send");
 		},
 		sendAll() {
 			actions.sendAllComments();

@@ -273,6 +273,7 @@ interface ExplicitRecovery extends RecoveryTarget {
 
 interface TechnicalRecovery extends RecoveryTarget {
 	technical: true;
+	expectedTargetIdentity: string;
 	actor?: never;
 	reason?: never;
 	maintainerAuthorization?: never;
@@ -1826,7 +1827,7 @@ class NativeReviewPlainCli {
 			["predecessorLineage", request.predecessorLineage],
 			["expectedPredecessorRevision", request.expectedPredecessorRevision],
 			["successorLineage", request.successorLineage],
-			...(request.technical ? [] : [["actor", request.actor], ["reason", request.reason]]),
+			...(request.technical ? [["expectedTargetIdentity", request.expectedTargetIdentity]] : [["actor", request.actor], ["reason", request.reason]]),
 		] as const) {
 			if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
 		}
@@ -1846,7 +1847,7 @@ class NativeReviewPlainCli {
 			"--expected-predecessor-revision", request.expectedPredecessorRevision,
 			"--successor-lineage", request.successorLineage,
 			"--disposition", request.disposition,
-			...(request.technical ? [] : ["--actor", request.actor, "--reason", request.reason]),
+			...(request.technical ? ["--expected-target-identity", request.expectedTargetIdentity] : ["--actor", request.actor, "--reason", request.reason]),
 			...(request.technical || request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
 		], true, request.signal);
 		return { record: body };

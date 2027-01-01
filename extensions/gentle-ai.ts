@@ -9378,7 +9378,7 @@ async function executeNativeRecoveryRoute(
 	nativeReviewCli: NativeReviewCli | null,
 	signal: AbortSignal | undefined,
 	targetSelectors: { baseRef?: string; committedOnly?: boolean } = {},
-	technicalRecovery = false,
+	technicalTargetIdentity?: string,
 ): Promise<Record<string, unknown>> {
 	const nativeCommand = `review ${nativeOperation}`;
 	const method = nativeOperation === "reclaim" ? nativeReviewCli?.reclaim : nativeReviewCli?.recover;
@@ -9394,7 +9394,7 @@ async function executeNativeRecoveryRoute(
 		};
 	}
 	const missing = NATIVE_RECOVERY_INPUT[nativeOperation].filter((key) => {
-		if (technicalRecovery && (key === "actor" || key === "reason")) return false;
+		if (technicalTargetIdentity !== undefined && (key === "actor" || key === "reason")) return false;
 		return key === "disposition"
 			? input[key] !== "scope_changed" && input[key] !== "invalidated" && input[key] !== "escalated"
 			: !isCanonicalProcessString(input[key]);
@@ -9422,7 +9422,7 @@ async function executeNativeRecoveryRoute(
 				expectedPredecessorRevision: String(input.expectedPredecessorRevision),
 				successorLineage: String(input.successorLineage),
 				disposition: input.disposition as "scope_changed" | "invalidated" | "escalated",
-				...(technicalRecovery ? { technical: true as const } : {
+				...(technicalTargetIdentity !== undefined ? { technical: true as const, expectedTargetIdentity: technicalTargetIdentity } : {
 					actor: String(input.actor),
 					reason: String(input.reason),
 					...(typeof input.maintainerAuthorization === "string" ? { maintainerAuthorization: input.maintainerAuthorization } : {}),
@@ -12263,7 +12263,7 @@ async function executeReviewControllerOperationImpl(
 				next_action: "reinspect-and-reauthorize-recovery",
 			};
 		}
-		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true }, technical);
+		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true }, technical ? confirmedStatus.targetIdentity : undefined);
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.RESET) {
 		const input = parseMaintenanceInput(parameters);

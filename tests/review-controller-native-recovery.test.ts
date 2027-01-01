@@ -726,7 +726,7 @@ test("technical support requires a successful help listing of the exact flag", a
 });
 
 test("technical RECOVER pins the provider disposition and frozen target without attestation", async () => {
-	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }]);
+	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }, technicalHelp, { stdout: "unknown flag: --expected-target-identity", exitCode: 1 }]);
 	const native = client(queue.adapter);
 	const requests: NativeTargetStatusRequest[] = [];
 	native.targetStatus = async request => { requests.push(request); return recoveryStatus(); };
@@ -735,7 +735,11 @@ test("technical RECOVER pins the provider disposition and frozen target without 
 	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(technicalRecovery) }, process.cwd(), native, undefined, views, headless);
 	assert.equal(result.mutation_outcome, "committed");
 	assert.deepEqual(requests, Array(2).fill({ cwd: process.cwd(), lineageId: "predecessor", baseRef: base, committedOnly: true }));
-	assert.deepEqual(queue.calls[1]?.arguments, ["review", "recover", "--cwd", process.cwd(), "--base-ref", base, "--committed-only", "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "successor", "--disposition", "invalidated"]);
+	assert.deepEqual(queue.calls[1]?.arguments, ["review", "recover", "--cwd", process.cwd(), "--base-ref", base, "--committed-only", "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "successor", "--disposition", "invalidated", "--expected-target-identity", SHA]);
+	const refused = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(technicalRecovery) }, process.cwd(), native, undefined, views, headless);
+	assert.notEqual(refused.mutation_outcome, "committed");
+	assert.equal(queue.calls.length, 4, "never retry without the target binding");
+	assert.deepEqual(queue.calls[3]?.arguments, queue.calls[1]?.arguments);
 });
 
 test("technical RECOVER rejects conflicting selectors, substituted disposition or changed target before dispatch", async () => {

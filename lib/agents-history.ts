@@ -67,12 +67,27 @@ export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Pro
 	return write;
 }
 
+// Windows refuses to rename over a file while anybody has it open, and every
+// session of the profile reads these files. A reader is gone in milliseconds,
+// so wait for it, for two seconds or so: giving up loses the task's result.
+async function replaceFile(temp: string, target: string): Promise<void> {
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return await rename(temp, target);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || attempt === 40 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+}
+
 async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 	try {
 		await writeFile(temp, serialize(task, thread), { mode: 0o600, flush: true });
-		await rename(temp, target);
+		await replaceFile(temp, target);
 		syncDirectory(dir);
 	} catch (error) {
 		await rm(temp, { force: true }).catch(() => {});

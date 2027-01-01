@@ -433,6 +433,7 @@ export class AutoPermissionRuntime {
     const target=canonicalizeTarget(args.path,ctx.cwd,event.toolName),home=canonical(this.configHome);
     // Keep policy aliases and containing directories protected, including project restrictions.
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
+     resolve(this.configHome,"additional-directories.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
     if(!within(target,home))return false;
     // A shared inode can alias policy without changing the canonical path.
@@ -446,7 +447,7 @@ export class AutoPermissionRuntime {
   }
   if (["bash","bash_background","monitor"].includes(event.toolName) && typeof args.command==="string") {
    // Best-effort shell recognition supplements classification, not OS containment.
-   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails)\.json/.test(args.command);
+   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails|additional-directories)\.json/.test(args.command);
   }
   return false;
  }

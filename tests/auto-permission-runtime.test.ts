@@ -293,14 +293,14 @@ test("Permission authority, aliases and parent directories remain protected in e
  const f=fixture(t);f.input("Update companion tools without changing permissions.");
  const home=join(f.cwd,"config");mkdirSync(home);
  const projectHome=join(f.cwd,".pi","gentle-ai");mkdirSync(projectHome,{recursive:true});
- for(const name of ["permission-mode.json","runtime-guardrails.json"])writeFileSync(join(home,name),"{}");
+ for(const name of ["permission-mode.json","runtime-guardrails.json","additional-directories.json"])writeFileSync(join(home,name),"{}");
  writeFileSync(join(projectHome,"runtime-guardrails.json"),"{}");
  symlinkSync(home,join(f.cwd,"config-alias"));
  symlinkSync(join(home,"permission-mode.json"),join(f.cwd,"policy-alias"));
  symlinkSync(join(home,"runtime-guardrails.json"),join(home,"dev-binary.json"));
  for(const mode of ["normal","auto","yolo"]) {
   f.setMode(mode);
-  for(const path of [join(home,"permission-mode.json"),join(home,"runtime-guardrails.json"),
+  for(const path of [join(home,"permission-mode.json"),join(home,"runtime-guardrails.json"),join(home,"additional-directories.json"),
    join(f.cwd,"config-alias","permission-mode.json"),join(f.cwd,"policy-alias"),join(home,"dev-binary.json"),
    join(projectHome,"runtime-guardrails.json"),projectHome,home,f.cwd,
    ...["profiles.json","models.json","background-subagents.json","persona.json","builtin-codemode-optout.json",
@@ -313,7 +313,7 @@ test("Permission authority, aliases and parent directories remain protected in e
   }
   for(const toolName of ["bash","bash_background","monitor"]) {
    for(const command of [`rm -rf '${home}'`,`rm -rf '${home}/'`,`rm -rf '${home}'/*`,
-    `printf '{}' > '${join(home,"permission-mode.json")}'`,`printf '{}' > '${join(home,"runtime-guardrails.json")}'`,
+    `printf '{}' > '${join(home,"permission-mode.json")}'`,`printf '{}' > '${join(home,"runtime-guardrails.json")}'`,`printf '{}' > '${join(home,"additional-directories.json")}'`,
     `printf '{}' > '${join(projectHome,"runtime-guardrails.json")}'`]) {
     assert.equal(f.runtime.guard({toolName,input:{command}},f.ctx)?.block,true);
     assert.equal((await f.execute(toolName,{command})).executions,0);

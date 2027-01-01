@@ -2,6 +2,8 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "nod
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gentlePiConfigHome } from "./agent-home.ts";
+import { resolveAdditionalDirectories } from "./additional-directories-policy.ts";
 
 export function isWithinPath(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -143,4 +145,14 @@ function inheritedPaths(env: NodeJS.ProcessEnv, key: string): string[] {
 export function isGrantedPathTarget(manager: object | undefined, env: NodeJS.ProcessEnv, target: string): boolean {
 	return currentGrant(manager)?.targets.has(target) === true || inheritedPaths(env, PATH_CONSENT_TARGETS_ENV).includes(target)
 		|| inheritedPaths(env, PATH_CONSENT_ROOTS_ENV).some(root => isWithinPath(root, target));
+}
+
+/**
+ * User-configured additional directories outside the session worktree, in the
+ * primary session and in its subagents. Only the Gentle user config home is
+ * consulted; repository configuration cannot widen the fence.
+ */
+export function isAdditionalDirectoryTarget(target: string, env: NodeJS.ProcessEnv): boolean {
+	return resolveAdditionalDirectories({ gentlePiConfigHome: gentlePiConfigHome(env) }).directories
+		.some(directory => isWithinPath(directory, target));
 }

@@ -38,6 +38,8 @@ test("Auto cannot bypass data-loss, configured confirmation, protected paths or 
  writeFileSync(join(h.home,"runtime-guardrails.json"),JSON.stringify({guardedCommands:{gitPush:"confirm"}}));
  assert.equal((await h.call("bash",{command:"git push origin feature"})).block,true);assert.equal(h.confirmations(),1);assert.equal(h.requests.length,0);
  assert.equal((await h.call("write",{path:join(h.home,"permission-mode.json"),content:"yolo"})).block,true);
+ assert.equal((await h.call("write",{path:join(h.home,"additional-directories.json"),content:"{}"})).block,true);
+ assert.equal((await h.call("bash",{command:`printf '{}' > '${join(h.home,"additional-directories.json")}'`})).block,true);
  for(const tool of ["gentle_review","gentle_review_capture","ask_user_choice"]){assert.equal(await h.call(tool,{}),undefined);}
  assert.equal(h.requests.length,0);
 });
@@ -52,7 +54,7 @@ test("production hook classifies companion updates without granting permission t
  assert.equal((await h.call("write",{path:join(h.home,"channel.json"),content:"unapproved"})).block,true);
  assert.equal(h.requests.length,3);
  h.setDecision("allow");
- for(const name of ["permission-mode.json","runtime-guardrails.json","models.json","persona.json"]) {
+ for(const name of ["permission-mode.json","runtime-guardrails.json","additional-directories.json","models.json","persona.json"]) {
   assert.equal((await h.call("write",{path:join(h.home,name),content:"{}"})).block,true);
  }
  assert.equal(h.requests.length,3,"a classifier allow cannot override protected authority");

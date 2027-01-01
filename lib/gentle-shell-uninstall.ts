@@ -25,6 +25,7 @@ export const SHARED_CONFIG_FILES: readonly string[] = Object.freeze([
 	"background-subagents-default-on.json",
 	"double-esc-cancel.json",
 	"runtime-guardrails.json",
+	"additional-directories.json",
 	"persona.json",
 ]);
 

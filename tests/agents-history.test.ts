@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,6 +115,21 @@ test("concurrent saves of one task land on disk in call order, so a later termin
 	assert.equal(stored?.task.status, TASK_STATUS.COMPLETED);
 	assert.deepEqual(stored?.thread.items, []);
 	assert.deepEqual(readdirSync(orderedDir).filter((name) => name.endsWith(".tmp")), []);
+});
+
+test("durable job: recovery fences surviving children and retries transient reads", t => {
+	const folder = join(root, "retry");
+	const record = task("retry", 1);
+	const key = prepareJobCheckpoint(folder, record);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	checkpointJobs(folder, key, state);
+	const fault = t.mock.method(fs, "readFileSync", () => { throw Object.assign(new Error("busy"), { code: "EBUSY" }); });
+	syncBuiltinESMExports();
+	try { assert.throws(() => readJobCheckpoint(folder, record, true), /busy/); }
+	finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.deepEqual(readJobCheckpoint(folder, record, true), state);
+	assert.throws(() => checkpointJobs(folder, key, { running: 2, pending: true }));
+	assert.deepEqual(readJobCheckpoint(folder, record, true), state);
 });
 
 test("durable job: reject foreign or invalid evidence and remove it after terminal persistence", async () => {

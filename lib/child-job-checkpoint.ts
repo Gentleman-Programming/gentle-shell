@@ -33,22 +33,39 @@ function read(dir: string, key: string): ChildJobState | undefined {
 export function prepareJobCheckpoint(dir: string, task: TaskRecord): string {
 	const key = jobKey(task);
 	writeJsonFileAtomicallySync(file(dir, key), JSON.stringify({ key, state: null }));
+	writeJsonFileAtomicallySync(file(dir, key) + ".open", key);
 	return key;
 }
 
 export function checkpointJobs(dir: string, key: string, state: ChildJobState): void {
 	// Never create a file for an unallocated key or in an unrelated profile.
+	const path = file(dir, key);
+	lstatSync(path + ".open");
 	read(dir, key);
-	writeJsonFileAtomicallySync(file(dir, key), JSON.stringify({ key, state }));
+	writeJsonFileAtomicallySync(path, JSON.stringify({ key, state }));
+	// If recovery raced the write, refuse execution. Otherwise its final
+	// snapshot necessarily follows publication of this reservation.
+	lstatSync(path + ".open");
 }
 
-export function readJobCheckpoint(dir: string, task: TaskRecord): ChildJobState | undefined {
-	try { return read(dir, jobKey(task)); }
-	catch { return undefined; } // Old tasks and unreadable snapshots have no trusted evidence.
+export function readJobCheckpoint(dir: string, task: TaskRecord, recovering = false): ChildJobState | undefined {
+	const key = jobKey(task);
+	if (recovering) rmSync(file(dir, key) + ".open", { force: true });
+	try { return read(dir, key); }
+	catch (error) {
+		// Leave history nonterminal on transient I/O errors so status can retry.
+		const code = (error as NodeJS.ErrnoException).code;
+		if (recovering && code && code !== "ENOENT") throw error;
+		return undefined;
+	}
 }
 
 export function forgetJobCheckpoint(dir: string, task: TaskRecord): void {
-	try { rmSync(file(dir, jobKey(task)), { force: true }); }
+	try {
+		const path = file(dir, jobKey(task));
+		rmSync(path + ".open", { force: true });
+		rmSync(path, { force: true });
+	}
 	catch { /* The terminal record takes precedence over leftover snapshots. */ }
 }
 

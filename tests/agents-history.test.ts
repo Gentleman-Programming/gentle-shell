@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { checkpointJobs, jobKey, prepareJobCheckpoint, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
 import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask } from "../lib/agents-history.ts";
 import { applyTaskEvent, emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 
@@ -112,4 +113,25 @@ test("concurrent saves of one task land on disk in call order, so a later termin
 	assert.equal(stored?.task.status, TASK_STATUS.COMPLETED);
 	assert.deepEqual(stored?.thread.items, []);
 	assert.deepEqual(readdirSync(orderedDir).filter((name) => name.endsWith(".tmp")), []);
+});
+
+test("durable job: reject foreign or invalid evidence and remove it after terminal persistence", async () => {
+	const folder = join(root, "durable");
+	const record = { ...task("owner", 1), status: TASK_STATUS.RUNNING };
+	const key = prepareJobCheckpoint(folder, record);
+	const file = join(folder, `${key}.jobs`);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	checkpointJobs(folder, key, state);
+	await saveTask(folder, record, emptyThread());
+	assert.deepEqual(readJobCheckpoint(folder, record), state);
+	assert.equal(readJobCheckpoint(folder, { ...record, parentSessionId: "other" }), undefined);
+	for (const text of [
+		"{", " ".repeat(9000), JSON.stringify({ key: jobKey(task("other", 1)), state }),
+		JSON.stringify({ key, state: { ...state, jobs: ["job-1 (gh secret)"] } }),
+	]) {
+		writeFileSync(file, text);
+		assert.equal(readJobCheckpoint(folder, record), undefined);
+	}
+	await saveTask(folder, { ...record, status: TASK_STATUS.FAILED }, emptyThread());
+	assert.deepEqual(readdirSync(folder), ["owner.json"]);
 });

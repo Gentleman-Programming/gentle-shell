@@ -2314,6 +2314,7 @@ The host calls `receive` with:
 | `resolve` | `id`, `open`: `false` resolves the comment, `true` reopens it. |
 | `sendAll` | Sends every open, unsent comment. |
 | `look` | `look`: a new theme. |
+| `language` | `language`: a new interface language (`en` or `es`; another keeps the one in use). |
 
 Anything else is ignored. The titles, selectors and excerpts come from the design's files: treat them as text, never as markup.
 

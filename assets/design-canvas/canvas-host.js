@@ -132,6 +132,9 @@ export function init(ctx) {
 			host.paint(look);
 			actions.allBoards().flatMap(actions.surfacesOf).forEach(actions.sendColors);
 		},
+		language({ language }) {
+			i18n.setLanguage(language);
+		},
 	};
 
 	function receive(message) {

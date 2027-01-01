@@ -131,6 +131,16 @@ test("a new look reaches the page and the outlines inside every artboard", async
 	assert.equal(canvas.boards.length, 2);
 });
 
+test("the page speaks the host's language, and follows it when it changes", async () => {
+	const { canvas, command } = await hosted({}, { language: "es" });
+	const language = () => canvas.document.documentElement.getAttribute("lang");
+	assert.equal(language(), "es");
+	await command({ type: "language", language: "en" });
+	assert.equal(language(), "en");
+	await command({ type: "language", language: "xx" });
+	assert.equal(language(), "en");
+});
+
 test("with no host, or one of another version, the canvas keeps its own controls", async () => {
 	for (const host of [undefined, { version: 2, send() { throw new Error("sent"); } }]) {
 		const canvas = await loadCanvas(300, {}, {}, { gentleDesignHost: host });

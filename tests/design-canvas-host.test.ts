@@ -289,6 +289,32 @@ test("in a canvas shorter than the comment box, the box starts at the top, whole
 	assert.match(css, /@media \(max-height: 260px\) \{\n\t\.gd-popover \{/);
 });
 
+test("the comment box stays whole in the window when a screenshot or a message makes it taller", async () => {
+	const grown = new Map<unknown, () => void>();
+	const ResizeObserver = class {
+		done: () => void;
+		constructor(done: () => void) { this.done = done; }
+		observe(element: unknown) { grown.set(element, this.done); }
+	};
+	const { canvas, command } = await hosted({}, {}, { innerHeight: 600, ResizeObserver });
+	const box = canvas.document.getElementById("gd-popover");
+	let height = 232;
+	Object.defineProperty(box, "offsetHeight", { get: () => height });
+	await command({ type: "tool", tool: "comment" });
+	pick(canvas);
+	box.style.top = "356px";
+	height = 330;
+	grown.get(box)!();
+	assert.equal(box.style.top, "258px", "12 px over the window's end");
+	height = 200;
+	grown.get(box)!();
+	assert.equal(box.style.top, "258px", "it doesn't jump back");
+	box.hidden = true;
+	height = 0;
+	grown.get(box)!();
+	assert.equal(box.style.top, "258px");
+});
+
 test("the comment box names an element without text by what it is, not by its whole path", async () => {
 	const { canvas, command } = await hosted();
 	await command({ type: "tool", tool: "comment" });
@@ -301,8 +327,8 @@ test("the comment box names an element without text by what it is, not by its wh
 test("+, - and 0 zoom with the focus on anything of the canvas, but not while typing; the arrows stay the canvas's own", async () => {
 	const { canvas } = await hosted();
 	const scale = () => canvas.world.style.transform;
-	const press = (key: string, target: unknown) => {
-		const event = { key, target, shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+	const press = (key: string, target: unknown, ctrlKey = false) => {
+		const event = { key, target, ctrlKey, shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
 		for (const listener of canvas.viewport.listeners.get("keydown") ?? []) listener(event);
 		return event.defaultPrevented;
 	};
@@ -317,5 +343,6 @@ test("+, - and 0 zoom with the focus on anything of the canvas, but not while ty
 	assert.equal(scale(), fitted);
 	assert.equal(press("-", canvas.document.createElement("textarea")), false);
 	assert.equal(press("ArrowLeft", shield), false);
+	for (const key of ["+", "-", "0"]) assert.equal(press(key, shield, true), false, `Ctrl and ${key} stays the browser's zoom`);
 	assert.equal(scale(), fitted);
 });

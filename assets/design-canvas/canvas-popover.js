@@ -66,10 +66,21 @@ export function init(ctx) {
 		if (top + height > win.innerHeight - 12) top = frameRect.top + pick.rect.y * scale - height - 8;
 		// Its start wins when it doesn't fit: that is where you write.
 		left = Math.max(12, Math.min(left, win.innerWidth - width - 12));
-		top = Math.max(12, Math.min(top, win.innerHeight - height - 12));
 		els.popover.style.left = `${left}px`;
-		els.popover.style.top = `${top}px`;
+		els.popover.style.top = `${topInside(top)}px`;
 		els.text.focus();
+	}
+
+	/** `top`, or the nearest place where the whole box is in the window. */
+	function topInside(top) {
+		return Math.max(12, Math.min(top, win.innerHeight - els.popover.offsetHeight - 12));
+	}
+
+	// A screenshot, a message or a taller text make the box grow: it moves up so its buttons stay in the window.
+	if (typeof win.ResizeObserver === "function") {
+		new win.ResizeObserver(() => {
+			if (!els.popover.hidden) els.popover.style.top = `${topInside(Number.parseFloat(els.popover.style.top))}px`;
+		}).observe(els.popover);
 	}
 
 	function clearShot() {

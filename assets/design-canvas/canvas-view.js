@@ -191,6 +191,8 @@ export function init(ctx) {
 	els.viewport.addEventListener("keydown", (event) => {
 		const { target } = event;
 		if (event.defaultPrevented || state.focus || ["input", "textarea", "select"].includes(target.localName)) return;
+		// Ctrl and + on a button is the browser's own zoom.
+		if (target !== els.viewport && (event.ctrlKey || event.metaKey || event.altKey)) return;
 		const step = event.shiftKey ? 200 : 50;
 		// A button or an artboard reached with Tab keeps the arrows for itself; the zoom works from any of them.
 		const pans = target === els.viewport && {

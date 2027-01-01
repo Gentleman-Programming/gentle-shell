@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { after } from "node:test";
 import test from "node:test";
@@ -275,7 +276,7 @@ test("P-C the child's own job output directory is removed at session shutdown", 
 	}
 });
 
-for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure", "stale disk after stop", "stale disk after consume"]) {
+for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure", "stale disk after stop", "stale disk after consume", "corrupt"]) {
 	test(`durable job: recovery, ${outcome}`, async t => {
 		const jobs = fakeJobShell();
 		t.after(jobs.cleanup);
@@ -308,7 +309,11 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 		const lost = outcome === "exit" || outcome === "early exit" || outcome === "cancel";
 		const stale = outcome.startsWith("stale disk");
 		const previous = readFileSync(path);
-		if (stale) writeFileSync(path, "invalid"); // Fail subsequent checkpoint writes, not IPC.
+		if (stale) {
+			// Fail subsequent checkpoint writes, not IPC.
+			writeFileSync(path, "invalid");
+			writeFileSync(path + ".bak", "invalid");
+		}
 		if (outcome.endsWith("consume")) {
 			const delivered = Promise.withResolvers<void>();
 			const send = pi.api.sendMessage;
@@ -319,10 +324,15 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 			if (!stale) assert.match(readFileSync(path, "utf8"), /job-1/);
 		}
 		if (outcome.endsWith("stop")) await pi.tools.get("job_stop").execute("s", { job_id: "job-1" }, undefined, undefined, ctx);
+		if (outcome === "corrupt") {
+			writeFileSync(path, "{");
+			writeFileSync(path + ".bak", "{");
+		}
 		if (outcome !== "early exit") {
 			await pi.fire("agent_settled");
 			if (stale) {
 				writeFileSync(path, previous);
+				writeFileSync(path + ".bak", previous);
 				for (const frame of wire.frames) child.message(frame);
 			}
 			child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
@@ -334,6 +344,14 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 		child.exit(0);
 		await tick();
 		const finished = h.store.get(task.id)!;
+		if (outcome === "corrupt") {
+			assert.equal(finished.status, TASK_STATUS.FAILED);
+			assert.match(finished.error!, /job state unknown/);
+			assert.deepEqual(finished.uncollectedJobs, []);
+			assert.equal(finished.result, null);
+			await pi.fire("session_shutdown");
+			return;
+		}
 		assert.equal(finished.status, !lost ? TASK_STATUS.COMPLETED : outcome === "cancel" ? TASK_STATUS.CANCELLED : TASK_STATUS.FAILED);
 		assert.deepEqual(finished.uncollectedJobs, lost ? ["job-1 (gh)"] : undefined);
 		if (lost) assert.equal(finished.result, null);
@@ -341,12 +359,26 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 	});
 }
 
-test("durable job: a missing allocation refuses shell execution", async t => {
+for (const fault of ["missing allocation", "backup replacement"]) test(`durable job: ${fault} failure refuses shell execution`, async t => {
 	const jobs = fakeJobShell();
 	t.after(jobs.cleanup);
 	const pi = fakePi();
 	const env = childEnv({ [CHILD_JOBS_ENV]: "1", GENTLE_PI_CHILD_JOB_KEY: "a".repeat(64) });
+	if (fault === "backup replacement") {
+		const dir = historyDir(jobs.dir);
+		mkdirSync(dir, { recursive: true });
+		const key = env.GENTLE_PI_CHILD_JOB_KEY;
+		const path = join(dir, `${key}.jobs`);
+		writeFileSync(path + ".open", key!);
+		const checksum = createHash("sha256").update(JSON.stringify({ key, state: null })).digest("hex");
+		writeFileSync(path, JSON.stringify({ key, state: null, checksum }));
+		mkdirSync(path + ".bak");
+	}
 	gentleAgents(pi.api, env, { home: jobs.dir, childIpc: ownedIpc().ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
 	await assert.rejects(pi.tools.get("bash_background").execute("b", { command: "gh private" }, undefined, undefined, ctx), /command was not started/);
 	assert.equal(jobs.runs.length, 0);
+	if (fault === "backup replacement") {
+		const file = join(historyDir(jobs.dir), `${env.GENTLE_PI_CHILD_JOB_KEY}.jobs`);
+		assert.equal(JSON.parse(readFileSync(file, "utf8")).state.running, 1);
+	}
 });

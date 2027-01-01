@@ -5976,8 +5976,8 @@ test("a task that finishes live stays visible as history, in both scopes, and it
 	await opened;
 });
 
-test("durable job: a fresh parent recovers a private warning once and forwards it on continuation", async t => {
-	const profile = liveProfile("child-job-restart");
+for (const both of [false, true]) test(`durable job: restart with ${both ? "two damaged copies" : "a damaged primary"}`, async t => {
+	const profile = liveProfile(`child-job-restart-${both}`);
 	writeFileSync(join(profile, "agents", "explore.md"), "---\ndescription: check\ntools: [read, bash_background]\n---\nCheck.");
 	const dir = historyDir(home, profile);
 	const original = fakePi();
@@ -6001,20 +6001,23 @@ test("durable job: a fresh parent recovers a private warning once and forwards i
 	await child.tools.get("bash_background")!.execute("job", { command: "gh run watch 7" }, undefined, undefined, ctx);
 	await child.fire("session_shutdown", ctx);
 
+	writeFileSync(file, "{");
+	if (both) writeFileSync(file + ".bak", "{");
 	// A fresh store and runner have neither the old RPC stream nor the job frames.
 	const fresh = fakePi();
 	const next = deps();
 	gentleAgents(fresh.pi, env, { ...next.deps, env, agentHome: profile });
 	await fresh.fire("session_start", ctx);
 	const status = await fresh.tools.get("subagent_status")!.execute("s", { task_id: id }, undefined, undefined, ctx);
-	assert.match(status.content[0].text, /interrupted.*output not collected.*job-1/);
+	assert.match(status.content[0].text, both ? /interrupted.*job state unknown.*output not collected/ : /interrupted.*output not collected.*job-1/);
 	assert.equal(next.children.length, 0, "restart never reruns a shell command");
 	const recovered = await loadStoredTask(dir, id);
-	assert.deepEqual(recovered?.task.uncollectedJobs, ["job-1 (gh)"]);
+	assert.deepEqual(recovered?.task.uncollectedJobs, both ? [] : ["job-1 (gh)"]);
+	assert.equal(existsSync(file + ".bak"), false);
 	assert.equal(existsSync(file), false);
 	await fresh.tools.get("subagent_continue")!.execute("r", { task_id: id, prompt: "Check effects", mode: "background" }, undefined, undefined, ctx);
 	await tick();
-	assert.match(String(next.children[0].written.find(c => c.type === "prompt")?.message), /job-1.*do not poll/);
+	assert.match(String(next.children[0].written.find(c => c.type === "prompt")?.message), both ? /do not poll/ : /job-1.*do not poll/);
 });
 
 test("an in-flight task is persisted on launch, and reconciles to interrupted if the parent dies before it finishes (#1741)", async () => {

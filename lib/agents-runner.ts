@@ -234,6 +234,8 @@ interface LiveTask {
 	lastAssistant?: AgentEndEvent;
 	child: ChildLike;
 	sawRunEvent: boolean;
+	/** Sticky across retries and model switches: never replay possible side effects. */
+	continuationOnly?: boolean;
 	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
 	verifier: boolean;
 	/** Urgent messages waiting for the aborted run to go idle (S19); while set, that run's aborted end never ends the task. */
@@ -922,6 +924,46 @@ export function promptText(request: TaskRequest): string {
 	return `${prompt}\n\nPrevious session: output not collected ${detail}. These jobs cannot be reattached. The scratch directory is new; do not poll old logs or job IDs. Check for remaining effects before retrying.`;
 }
 
+// Pi can record the original user message before a provider refuses the first
+// turn. Only that input and empty errors are safe to replay, not a transcript
+// whose final error merely hides earlier work.
+function originalInput(message: unknown, request: TaskRequest): boolean {
+	const input = message as { role?: unknown; content?: unknown } | undefined;
+	if (input?.role !== "user") return false;
+	const content = input.content;
+	if (typeof content === "string") return content === promptText(request);
+	return Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && content[0].text === promptText(request);
+}
+
+function emptyAssistant(message: unknown, starting = false): boolean {
+	const output = message as { role?: unknown; content?: unknown; stopReason?: unknown } | undefined;
+	return output?.role === "assistant" && (starting || output.stopReason === "error")
+		&& (output.content === "" || (Array.isArray(output.content)
+			&& output.content.every(block => block?.type === "text" && block.text === "")));
+}
+
+function beforeWork(raw: Record<string, unknown>, request: TaskRequest): boolean {
+	switch (raw.type) {
+		case "agent_start": case "turn_start": case "auto_retry_start": case "auto_retry_end": case "agent_settled": case "thinking_level_changed":
+			return true;
+		case "queue_update":
+			return Array.isArray(raw.steering) && !raw.steering.length && Array.isArray(raw.followUp) && !raw.followUp.length;
+		case "extension_ui_request":
+			return raw.method === "notify" || raw.method === "setStatus" || raw.method === "setWidget";
+		case "message_start": case "message_end":
+			return originalInput(raw.message, request) || emptyAssistant(raw.message, raw.type === "message_start");
+		case "turn_end":
+			return emptyAssistant(raw.message) && (raw.toolResults === undefined || (Array.isArray(raw.toolResults) && !raw.toolResults.length));
+		case "agent_end": {
+			const messages = raw.messages;
+			return Array.isArray(messages) && (messages.length === 1 || (messages.length === 2 && originalInput(messages[0], request)))
+				&& emptyAssistant(messages.at(-1));
+		}
+		default:
+			return false;
+	}
+}
+
 export class AgentRunner {
 	private readonly store: TaskStore;
 	private readonly limits: RunnerLimits;
@@ -1109,7 +1151,9 @@ export class AgentRunner {
 	}
 
 	steer(id: string, message: string): boolean {
-		if (!this.live.has(id)) return false;
+		const live = this.live.get(id);
+		if (!live) return false;
+		live.continuationOnly = true;
 		void this.send(id, { type: "steer", message });
 		this.store.apply(id, { type: TASK_EVENT.NOTE, text: `steered: ${message}` }, this.deps.now());
 		return true;
@@ -1376,7 +1420,7 @@ export class AgentRunner {
 			}
 		};
 		const lines = new JsonLines(receive, {
-			invalid: () => { live.lastAssistant = undefined; },
+			invalid: () => { live.lastAssistant = undefined; live.continuationOnly = true; },
 			omitted: (willRetry) => {
 				if (live.terminal || this.live.get(id) !== live) return;
 				if (!live.lastAssistant || (willRetry && live.lastAssistant.outcome === "success")) {
@@ -1560,7 +1604,10 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const message = initial ? promptText(request) : fallbackContinuePrompt(current, to, category!);
+			// A credential preflight rejection never recorded the assignment, even
+			// if steered. Recheck for work that arrived while switching models.
+			const replay = initial ? !live.sawRunEvent : !live.continuationOnly && !request.resumeSessionPath;
+			const message = replay ? promptText(request) : fallbackContinuePrompt(current, to, category!);
 			const resumed = await this.send(id, { type: "prompt", message });
 			if (initial && resumed.success === false) return this.rejectInitialPrompt(id, request, live, resumed.error);
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);
@@ -1750,6 +1797,7 @@ export class AgentRunner {
 		if (!live || live.terminal) return;
 		if (!value || typeof value !== "object") {
 			live.lastAssistant = undefined;
+			live.continuationOnly = true;
 			return;
 		}
 		const raw = value as Record<string, unknown>;
@@ -1767,6 +1815,7 @@ export class AgentRunner {
 		rpc.stage = "observation";
 		this.checkObservationGrant(live);
 		rpc.stage = "normalize";
+		if (request.fallbacks?.length && !live.continuationOnly && !beforeWork(raw, request)) live.continuationOnly = true;
 		live.lastAssistant = snapshotCandidate(raw, live.lastAssistant);
 		const events = recovered
 			? [{ type: TASK_EVENT.NOTE, text: "Final snapshot omitted: agent_end exceeded 16 MiB; using assistant message_end." } as const, recovered]

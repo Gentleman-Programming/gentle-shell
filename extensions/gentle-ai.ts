@@ -1559,7 +1559,7 @@ const RDD_ONLY_SENTENCES: readonly string[] = [
 	" When RDD is on and native assess returns a tier, that tier wins.",
 	" (assess `escalate` when RDD is on or unknown)",
 	" RDD on: `escalate` makes review due.",
-	"- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Provider-supported technical reset, recover and abandon need no prompt. Manual authorizations and exact-token decisions still ask.\n",
+	"- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Native technical reset/recover/abandon: no prompt. Ask for manual grants and tokens.\n",
 	" The native review candidate is a work-unit commit or a PR slice, never a TODO checkbox and never the accumulated feature branch; native review runs only under the user-owned RDD switch.",
 ];
 

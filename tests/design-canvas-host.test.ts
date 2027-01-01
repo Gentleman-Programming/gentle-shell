@@ -229,3 +229,71 @@ test("an open artboard has one way back: the host's, whose room the artboard tak
 	assert.equal(canvas.document.getElementById("gd-back").hidden, true);
 	assert.ok(inHost > alone, `${inHost} > ${alone}`);
 });
+
+test("a comment of a fitted overview leaves it fitting, so a wider canvas shows every artboard again", async () => {
+	const { canvas, command } = await hosted({ "/t/api/designs/alpha/comments": { comments: [comment("a", { file: "02-b.html" })] } });
+	canvas.document.getElementById("gd-popover").hidden = true;
+	for (const side of ["Width", "Height"]) Object.defineProperty(canvas.world, `offset${side}`, { get: () => Number.parseFloat(canvas.world.style[side.toLowerCase()]) });
+	canvas.document.getElementById("gd-fit").dispatch("click");
+	const zoom = () => Number.parseFloat(canvas.zoomLevel.textContent);
+	const resize = (width: number, height: number) => {
+		canvas.viewport.rect = { left: 0, top: 0, width, height };
+		canvas.windowEvent("resize");
+	};
+	resize(400, 300);
+	const small = zoom();
+	await command({ type: "comment", id: "a" });
+	resize(1000, 700);
+	assert.ok(zoom() > small, `${zoom()} > ${small}`);
+	// A pan of yours still stays.
+	canvas.viewport.dispatch("wheel", { deltaX: 40, deltaY: 0, deltaMode: 0, clientX: 10, clientY: 10 });
+	const yours = zoom();
+	await command({ type: "comment", id: "a" });
+	resize(400, 300);
+	assert.equal(zoom(), yours);
+});
+
+test("an empty comment is refused in the box's own words, which go once there is text", async () => {
+	const { canvas, command } = await hosted();
+	await command({ type: "tool", tool: "comment" });
+	const $ = (id: string) => canvas.document.getElementById(id);
+	assert.match(read("index.html"), /<form id="gd-popover-form" novalidate>/, "no bubble of the browser's");
+	pick(canvas);
+	$("gd-popover-text").value = "";
+	$("gd-popover-form").dispatch("submit");
+	await flush();
+	assert.equal($("gd-popover-message").textContent, "Write a comment of 1 to 2000 characters.");
+	$("gd-popover-text").value = "B";
+	$("gd-popover-text").dispatch("input");
+	assert.equal($("gd-popover-message").textContent, "");
+});
+
+test("in All sizes the artboard's title and its menu stay inside the canvas, however wide the artboard is", async () => {
+	const { canvas, command } = await hosted();
+	canvas.viewport.rect = { left: 0, top: 0, width: 316, height: 400 };
+	await command({ type: "focus", file: "01-a.html" });
+	await command({ type: "size", kind: "all" });
+	assert.equal(canvas.world.style["--gd-focus-room"], "300px");
+	assert.match(read("canvas.css"), /\.gd-all-sizes \.gd-artboard-head \{ max-width: var\(--gd-focus-room\); \}/);
+});
+
+test("in a canvas shorter than the comment box, the box starts at the top, whole or scrolling", async () => {
+	const { canvas, command } = await hosted({}, {}, { innerHeight: 185 });
+	const box = canvas.document.getElementById("gd-popover");
+	Object.defineProperty(box, "offsetHeight", { get: () => 232 });
+	await command({ type: "tool", tool: "comment" });
+	pick(canvas);
+	assert.equal(box.style.top, "12px");
+	const css = read("canvas.css");
+	assert.match(css, /\n\.gd-popover \{[^}]*max-height: calc\(100vh - 24px\);[^}]*overflow-y: auto;[^}]*\}/);
+	assert.match(css, /@media \(max-height: 260px\) \{\n\t\.gd-popover \{/);
+});
+
+test("the comment box names an element without text by what it is, not by its whole path", async () => {
+	const { canvas, command } = await hosted();
+	await command({ type: "tool", tool: "comment" });
+	const { frame } = canvas.boards[0];
+	canvas.message(frame.contentWindow, inspectorPick(frame, { type: "gd:pick", selector: "body > main > svg.bike", excerpt: "", rect: { x: 1, y: 2, width: 3, height: 4 } }));
+	const target = canvas.document.getElementById("gd-popover-target");
+	assert.deepEqual([target.textContent, target.title], ["First · svg.bike", "01-a.html · body > main > svg.bike"]);
+});

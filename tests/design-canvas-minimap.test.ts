@@ -412,3 +412,16 @@ test("canvas.css styles the minimap with tokens only, at the viewport's bottom r
 	assert.match(block(".gd-minimap-view"), /pointer-events:\s*none/);
 	assert.doesNotMatch(css, /gd-minimap-discarded|gd-minimap-placeholder/, "no discarded or placeholder styling");
 });
+
+test("the minimap leaves a small canvas to the artboards, and comes back with room", async () => {
+	const canvas = await minimapCanvas();
+	// Zoomed in, so not every board is in view.
+	for (let i = 0; i < 4; i++) canvas.document.getElementById("gd-zoom-in").dispatch("click");
+	assert.equal(miniPanel(canvas).hidden, false);
+	canvas.viewport.rect = { left: 0, top: 0, width: 420, height: 300 };
+	canvas.windowEvent("resize");
+	assert.equal(miniPanel(canvas).hidden, true);
+	canvas.viewport.rect = { left: 0, top: 50, width: 1000, height: 700 };
+	canvas.windowEvent("resize");
+	assert.equal(miniPanel(canvas).hidden, false);
+});

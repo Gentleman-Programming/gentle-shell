@@ -232,7 +232,10 @@ export function init(ctx) {
 		const viewport = els.viewport.getBoundingClientRect();
 		const rect = target.getBoundingClientRect();
 		actions.glide();
+		const { fitted } = state;
 		actions.panBy(viewport.left + viewport.width / 2 - (rect.left + rect.width / 2), viewport.top + viewport.height / 2 - (rect.top + rect.height / 2));
+		// Going to a comment isn't moving the view yourself: the next size change fits an overview again.
+		store.setView({ fitted });
 	}
 
 	async function setCommentStatus(id, status) {

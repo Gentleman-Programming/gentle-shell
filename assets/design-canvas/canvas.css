@@ -443,11 +443,11 @@ iframe.gd-frame-ready { position: relative; background: transparent; }
 
 .gd-shield-hint {
 	position: absolute;
-	top: 0;
+	bottom: 0;
 	left: 0;
 	right: 0;
 	width: max-content;
-	margin: 12px auto 0;
+	margin: 0 auto calc(12px * var(--gd-inv-zoom, 1));
 	padding: 4px 10px;
 	border: 1px solid var(--gd-border);
 	border-radius: 999px;
@@ -457,7 +457,7 @@ iframe.gd-frame-ready { position: relative; background: transparent; }
 	pointer-events: none;
 	opacity: 0;
 	transform: scale(var(--gd-inv-zoom, 1));
-	transform-origin: center top;
+	transform-origin: center bottom;
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
 
@@ -806,12 +806,17 @@ button:disabled { opacity: 0.5; cursor: default; }
 	position: fixed;
 	z-index: 10;
 	width: min(360px, calc(100vw - 24px));
+	max-height: calc(100vh - 24px);
+	overflow-y: auto;
 	padding: 12px;
 	background: var(--gd-panel);
 	border: 1px solid var(--gd-border);
 	border-radius: 8px;
 	box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
 }
+
+/* As the app's own main buttons. */
+:root[data-host] .gd-popover .gd-primary { font-weight: 600; }
 
 .gd-popover-title {
 	margin: 0 0 8px;
@@ -878,6 +883,15 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 
 .gd-popover-message.gd-error, .gd-status.gd-error { color: var(--gd-danger); }
+
+/* A short canvas, as one under the chat: two lines to write in, and the rest closer, so the box fits whole. */
+@media (max-height: 260px) {
+	.gd-popover { padding: 8px; }
+	.gd-popover-title { margin-bottom: 4px; }
+	.gd-popover textarea { display: block; height: 50px; padding: 4px 8px; }
+	.gd-popover .gd-shot, .gd-popover-actions { margin-top: 6px; }
+	.gd-popover button { padding-top: 2px; padding-bottom: 2px; }
+}
 
 /* Why Implement only this is disabled (canvas-parts.js), under the buttons. */
 .gd-popover-note { margin: 6px 0 0; color: var(--gd-muted); font-size: 12px; text-align: right; }
@@ -1211,6 +1225,7 @@ button:disabled { opacity: 0.5; cursor: default; }
    can still be wider than the viewport: it then starts at its left edge and scrolls sideways. The 4 px of padding,
    taken back by the margin, keep the frames' outlines inside the scrolling box. */
 .gd-all-sizes .gd-frame-box { visibility: hidden; }
+.gd-all-sizes .gd-artboard-head { max-width: var(--gd-focus-room); }
 
 .gd-sizes-all {
 	position: absolute;
@@ -1296,14 +1311,19 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 /* Too narrow for its measures whole: the name alone, and the label's title has them. */
 @container (max-width: 160px) {
-	.gd-size-dim, .gd-size-scale { display: none; }
+	.gd-size-head > .gd-i, .gd-size-dim, .gd-size-scale { display: none; }
+	.gd-size-head > .gd-i + * { margin-left: 0; }
 }
 
-/* A phone's frame in a narrow canvas: its name and its warning take the frame's whole width. */
+/* A phone's frame in a narrow canvas: its warning takes the frame's whole width. */
 @container (max-width: 90px) {
-	.gd-size-head > .gd-i { display: none; }
-	.gd-size-head > .gd-i + * { margin-left: 0; }
 	.gd-overflow-flag { right: 0; bottom: 0; left: 0; justify-content: center; padding: 1px 0; font-size: 11px; }
+}
+
+/* Too narrow for the word: the mark alone, whose tooltip says the same. */
+@container (max-width: 60px) {
+	.gd-overflow-text { font-size: 0; }
+	.gd-overflow-text::before { content: "!"; font-size: 12px; font-weight: 700; }
 }
 
 .gd-exporting .gd-overflow-flag { visibility: hidden; }

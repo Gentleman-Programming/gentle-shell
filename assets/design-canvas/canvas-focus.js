@@ -111,6 +111,8 @@ export function init(ctx) {
 		// The label above the frame wraps at the frame's width, at its size on screen: apply both before measuring it.
 		setFrameSize(board, width, board.viewHeight);
 		els.world.style.setProperty("--gd-focus-label", String(1 / zoom));
+		// At All sizes the label is as wide as the artboard, which can be wider than the canvas.
+		els.world.style.setProperty("--gd-focus-room", `${focusRoom()}px`);
 		// Layout offsets inside the world ignore its transform, so re-centering is idempotent
 		// (a scaled bounding rect carries sub-pixel error that shifted the board by 1 px). The artboard
 		// sits where the layout put it, and its frame box below its label, inside it.

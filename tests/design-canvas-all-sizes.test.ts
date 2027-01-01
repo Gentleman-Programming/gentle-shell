@@ -631,5 +631,7 @@ test("index.html has the All sizes icon, and canvas.css styles the frames, the c
 	assert.ok(!/border-radius:\s*50%/.test(section), "S4: no dots");
 	// A phone's frame in a narrow canvas is about 60 px wide: its name and its warning still read.
 	assert.match(block(".gd-size-frame"), /container-type: inline-size;/);
-	assert.match(section, /@container \(max-width: 90px\) \{\n\t\.gd-size-head > \.gd-i \{ display: none; \}\n\t\.gd-size-head > \.gd-i \+ \* \{ margin-left: 0; \}\n\t\.gd-overflow-flag \{[^}]*right: 0;[^}]*\}/);
+	assert.match(section, /@container \(max-width: 160px\) \{\n\t\.gd-size-head > \.gd-i, \.gd-size-dim, \.gd-size-scale \{ display: none; \}\n\t\.gd-size-head > \.gd-i \+ \* \{ margin-left: 0; \}\n\}/, "the three names alone, all alike");
+	assert.match(section, /@container \(max-width: 90px\) \{\n\t\.gd-overflow-flag \{[^}]*right: 0;[^}]*\}/);
+	assert.match(section, /@container \(max-width: 60px\) \{\n\t\.gd-overflow-text \{ font-size: 0; \}\n\t\.gd-overflow-text::before \{ content: "!";/);
 });

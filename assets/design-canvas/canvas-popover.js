@@ -49,8 +49,8 @@ export function init(ctx) {
 		const previous = state.pick && state.pick.surface;
 		if (previous && previous !== surface) previous.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 		store.setPopover({ pick: { board, surface, viewport: actions.viewportOf(surface), ...pick } });
-		// Named by its artboard and its text; an element without text, by its selector. The tooltip has the file.
-		els.target.textContent = `${board.artboard.title} · ${pick.excerpt || pick.selector}`;
+		// Named by its artboard and its text; an element without text, by what it is. The tooltip has the file.
+		els.target.textContent = `${board.artboard.title} · ${pick.excerpt || pick.selector.split(" > ").at(-1)}`;
 		els.target.title = `${board.artboard.file} · ${pick.selector}`;
 		showMessage("", false);
 		els.send.disabled = false;
@@ -64,8 +64,9 @@ export function init(ctx) {
 		let left = frameRect.left + pick.rect.x * scale;
 		let top = frameRect.top + (pick.rect.y + pick.rect.height) * scale + 8;
 		if (top + height > win.innerHeight - 12) top = frameRect.top + pick.rect.y * scale - height - 8;
-		left = Math.min(Math.max(12, left), win.innerWidth - width - 12);
-		top = Math.min(Math.max(12, top), win.innerHeight - height - 12);
+		// Its start wins when it doesn't fit: that is where you write.
+		left = Math.max(12, Math.min(left, win.innerWidth - width - 12));
+		top = Math.max(12, Math.min(top, win.innerHeight - height - 12));
 		els.popover.style.left = `${left}px`;
 		els.popover.style.top = `${top}px`;
 		els.text.focus();
@@ -199,6 +200,9 @@ export function init(ctx) {
 			actions.exitFocus();
 		} else if (state.commenting && els.popover.hidden && event.target === doc.body) actions.setCommenting(false);
 	});
+
+	// What was wrong with the text goes as the text changes.
+	els.text.addEventListener("input", () => { if (els.message.classList.contains("gd-error")) showMessage("", false); });
 
 	els.form.addEventListener("submit", async (event) => {
 		event.preventDefault();

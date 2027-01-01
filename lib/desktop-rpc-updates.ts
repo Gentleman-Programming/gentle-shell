@@ -27,7 +27,9 @@ export const DESKTOP_UPDATES_VERSION_LIMIT = 64;
  * prefix (`runningBundledPrefix`), gentle-pi loaded as a Pi package
  * (`npm:gentle-pi`, the way the Gentle AI managed stack declares it), or the
  * release/main channel record `gentle-shell upgrade` keeps (`readChannel`).
- * `unknown` when the channel record cannot be read.
+ * `unknown` when the channel record cannot be read, or when neither pnpm nor
+ * npm owns the install (`installationOwner`, a linked source checkout for
+ * example): `gentle-shell upgrade` refuses it, so no command is offered.
  */
 export type ShellChannel = "release" | "main" | "bundled" | "gentle-ai-managed" | "unknown";
 export type ItemState = "update_available" | "up_to_date" | "unknown";

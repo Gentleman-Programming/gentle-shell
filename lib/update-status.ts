@@ -5,7 +5,9 @@
 //   channel comes from `runningBundledPrefix` (a bundled prefix), Pi's own
 //   package listing (gentle-pi loaded as the `npm:gentle-pi` Pi package, the
 //   way the Gentle AI managed stack declares it), or `readChannel` (the
-//   release/main record `gentle-shell upgrade` keeps).
+//   release/main record `gentle-shell upgrade` keeps). A release or main
+//   install that neither pnpm nor npm owns is `unknown`: `gentle-shell upgrade`
+//   refuses it, by the same `installationOwner` decision (#3863).
 // - Gentle Shell's latest release is `latestRelease` (the lookup `gentle-shell
 //   upgrade` and the bundled startup notice use) and the latest main commit is
 //   `resolveMainCommit`; the cached answer is the launcher's
@@ -150,7 +152,14 @@ export interface DefaultUpdateSourcesInput {
 	packageRoot?: string;
 	platform?: string;
 	fetch?: typeof globalThis.fetch;
+	/** The npm/pnpm adapters the owner is decided with; `gentle-shell upgrade`'s own (`packageManagerAdapters`) by default. */
+	packageManagers?: object;
 }
+
+// The owner of an installation does not change while this process runs it, so
+// its probe (the user's `npm root -g`) runs once per installation and every
+// later status read reuses the answer, as the installer memoizes `npm root -g`.
+const owners = new Map<string, Promise<string | null>>();
 
 /** The production sources for one request, bound to this session's working directory. */
 export function defaultUpdateSources(input: DefaultUpdateSourcesInput): UpdateSources {
@@ -194,9 +203,23 @@ export function defaultUpdateSources(input: DefaultUpdateSourcesInput): UpdateSo
 				/* An unreadable package listing says nothing about the channel. */
 			}
 			try {
-				const { readChannel } = await import("../scripts/main-channel.mjs");
+				const { installationOwner, packageManagerAdapters, readChannel } = await import("../scripts/main-channel.mjs");
 				const state = await readChannel({ env, home: input.home }, { readFile });
-				return state?.channel === "main" ? "main" : state?.channel === "release" ? "release" : "unknown";
+				const channel = state?.channel === "main" ? "main" : state?.channel === "release" ? "release" : "unknown";
+				if (channel === "unknown") return channel;
+				// `gentle-shell upgrade` moves only an install pnpm or npm owns and refuses any
+				// other (a linked source checkout, for example): never offer it there.
+				let owner = owners.get(packageRoot);
+				if (owner === undefined) {
+					owner = (async () => (await installationOwner({ ctx: { env, home: input.home }, platform, packageRoot,
+						adapters: input.packageManagers ?? await packageManagerAdapters() })).name)().catch(() => {
+						// A probe that failed says nothing about the owner: answer unknown now, ask again next time.
+						owners.delete(packageRoot);
+						return null;
+					});
+					owners.set(packageRoot, owner);
+				}
+				return (await owner) === null ? "unknown" : channel;
 			} catch {
 				return "unknown";
 			}

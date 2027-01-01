@@ -141,6 +141,7 @@ export function boot(win, doc) {
 		modeCollect: $("gd-mode-collect"),
 		sendAll: $("gd-send-all"),
 		panelToggle: $("gd-panel-toggle"),
+		toggleCount: $("gd-toggle-count"),
 		panel: $("gd-panel"),
 		tabs: $("gd-tabs"),
 		tabComments: $("gd-tab-comments"),

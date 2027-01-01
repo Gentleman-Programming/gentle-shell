@@ -56,13 +56,8 @@
 		</div>
 		<button type="button" id="gd-device" class="gd-device-button" aria-haspopup="menu" aria-expanded="false" aria-controls="gd-device-menu" aria-label="Preview size: Desktop" title="Open an artboard to choose its preview size" data-i18n-aria-label="previewDesktop" data-i18n-title="previewOff" disabled><svg class="gd-i gd-i-s" aria-hidden="true"><use id="gd-device-icon" href="#i-monitor"/></svg><span id="gd-device-name" data-i18n="desktop">Desktop</span><span id="gd-device-size" class="gd-device-size"></span></button>
 		<p id="gd-nav-mode" class="gd-nav-mode" role="status" aria-live="polite" data-i18n="navigating">Navigating</p>
-		<div class="gd-group" role="radiogroup" aria-label="When a comment is sent to the session" data-i18n-aria-label="sendMode">
-			<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-send" value="send"> <span data-i18n="sendNow">Send now</span></label>
-			<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-collect" value="collect"> <span data-i18n="collect">Collect</span></label>
-		</div>
-		<button type="button" id="gd-send-all" data-i18n="sendAll" disabled>Send all (0)</button>
-		<button type="button" id="gd-panel-toggle" class="gd-toggle" aria-pressed="true" aria-controls="gd-panel" aria-keyshortcuts="]" title="Comments panel (])" data-i18n-title="panelTitle" data-i18n="comments">Comments</button>
 		<p id="gd-status" class="gd-status" role="status" aria-live="polite"></p>
+		<button type="button" id="gd-panel-toggle" class="gd-toggle" aria-pressed="false" aria-controls="gd-panel" aria-keyshortcuts="]" title="Comments panel (])" data-i18n-title="panelTitle"><span data-i18n="comments">Comments</span> <span id="gd-toggle-count" class="gd-count" hidden>0</span></button>
 	</header>
 	<div class="gd-main">
 		<nav id="gd-rail" class="gd-rail" aria-label="Tools" data-i18n-aria-label="tools">
@@ -93,13 +88,20 @@
 				</div>
 			</section>
 		</main>
-		<aside id="gd-panel" class="gd-panel" aria-labelledby="gd-panel-title">
+		<aside id="gd-panel" class="gd-panel" aria-labelledby="gd-panel-title" hidden>
 			<h2 id="gd-panel-title" class="gd-visually-hidden" data-i18n="review">Review</h2>
 			<div id="gd-tabs" class="gd-tabs" role="tablist" aria-label="Review" data-i18n-aria-label="review">
 				<button type="button" role="tab" id="gd-tab-comments" class="gd-tab" aria-selected="true" aria-controls="gd-tabpanel-comments"><span data-i18n="tabComments">Comments</span> <span id="gd-count-comments" class="gd-count">0</span></button>
 				<button type="button" role="tab" id="gd-tab-quality" class="gd-tab" aria-selected="false" aria-controls="gd-quality" tabindex="-1"><span data-i18n="quality">Quality</span> <span id="gd-count-quality" class="gd-count"></span></button>
 			</div>
 			<div id="gd-tabpanel-comments" class="gd-tabpanel" role="tabpanel" aria-labelledby="gd-tab-comments">
+				<div class="gd-send">
+					<div class="gd-group" role="radiogroup" aria-label="When a comment is sent to the session" data-i18n-aria-label="sendMode">
+						<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-send" value="send"> <span data-i18n="sendNow">Send now</span></label>
+						<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-collect" value="collect"> <span data-i18n="collect">Collect</span></label>
+					</div>
+					<button type="button" id="gd-send-all" data-i18n="sendAll" disabled>Send all (0)</button>
+				</div>
 				<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">
 					<button type="button" id="gd-filter-open" aria-pressed="true" data-i18n="filterOpen">Open (0)</button>
 					<button type="button" id="gd-filter-resolved" aria-pressed="false" data-i18n="filterResolved">Resolved (0)</button>

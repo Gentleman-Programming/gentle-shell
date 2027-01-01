@@ -89,6 +89,14 @@ body {
 	max-width: 32ch;
 }
 
+/* The design's title shows once: in the selector when there is one. */
+.gd-title:has(+ .gd-field:not([hidden])) {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	clip: rect(0 0 0 0);
+}
+
 .gd-group {
 	display: flex;
 	align-items: center;
@@ -160,13 +168,51 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 }
 
 .gd-nav-mode.gd-using { color: var(--gd-accent); font-weight: 600; }
+/* Navigating is the normal state: screen readers hear it, the bar only shows the artboard in use. */
+.gd-nav-mode:not(.gd-using) {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	clip: rect(0 0 0 0);
+}
 
 .gd-status {
-	margin: 0 0 0 auto;
+	margin: 0;
 	color: var(--gd-muted);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.gd-status:empty { display: none; }
+.gd-bar > .gd-toggle { margin-left: auto; }
+
+/* Beside the chat the canvas is narrow: the bar keeps one row. */
+@media (max-width: 900px) {
+	.gd-bar { gap: 8px; }
+	.gd-feature { display: none; }
+	.gd-field { flex: 1 1 96px; min-width: 0; max-width: 28ch; }
+	.gd-field select { width: 100%; }
+	/* The open artboard's label says its name, and Back to canvas the way out. */
+	.gd-nav-mode { position: absolute; width: 1px; height: 1px; clip: rect(0 0 0 0); }
+	.gd-arrange:has(button:disabled) { display: none; }
+	/* A message that comes and goes never changes the height of the bar, which would move the canvas; an error keeps its row. */
+	.gd-status:not(.gd-error) {
+		position: fixed;
+		left: 72px;
+		bottom: 56px;
+		z-index: 6;
+		max-width: calc(100vw - 96px);
+		padding: 4px 10px;
+		border: 1px solid var(--gd-border);
+		border-radius: 999px;
+		background: var(--gd-panel);
+		pointer-events: none;
+	}
+}
+
+@media (max-width: 480px) {
+	.gd-arrange { display: none; }
 }
 
 .gd-main {
@@ -575,6 +621,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 	padding: 8px;
 }
 
+.gd-send { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.gd-send .gd-group { gap: 12px; }
 .gd-comment-meta {
 	display: flex;
 	flex-wrap: wrap;
@@ -1072,6 +1120,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 	font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
+/* A size belongs to an open artboard: nothing to choose without one. */
+.gd-device-button:disabled { display: none; }
 .gd-device-check {
 	margin-left: 8px;
 	color: var(--gd-accent);

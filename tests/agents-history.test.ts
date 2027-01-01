@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import promises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -243,3 +244,35 @@ test("durable job: both file syncs precede rename, unsupported directory sync is
 	const publication = process.platform === "win32" ? ["file", "rename"] : ["file", "rename", "directory"];
 	assert.deepEqual(events, [...publication, ...publication]);
 });
+
+for (const stage of ["file", "directory"]) {
+	test(`durable job: failed terminal ${stage} sync retains both copies until retry`, {
+		skip: stage === "directory" && process.platform === "win32",
+	}, async t => {
+		const folder = join(root, "terminal-" + stage);
+		const record = task("terminal", 1);
+		const key = prepareJobCheckpoint(folder, record);
+		const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+		checkpointJobs(folder, key, state);
+		const primary = join(folder, `${key}.jobs`);
+		const before = readFileSync(primary, "utf8");
+		const fault = stage === "file"
+			? t.mock.method(promises, "writeFile", async (_path: string, _data: string, options: { flush?: boolean }) => {
+				assert.equal(options.flush, true);
+				throw new Error("terminal flush failed");
+			})
+			: t.mock.method(fs, "fsyncSync", (fd: number) => {
+				assert.ok(fs.fstatSync(fd).isDirectory());
+				assert.ok(fs.existsSync(join(folder, "terminal.json")));
+				throw Object.assign(new Error("terminal flush failed"), { code: "EIO" });
+			});
+		syncBuiltinESMExports();
+		try { await assert.rejects(saveTask(folder, record, emptyThread()), /terminal flush failed/); }
+		finally { fault.mock.restore(); syncBuiltinESMExports(); }
+		for (const path of [primary, primary + ".bak"]) assert.equal(readFileSync(path, "utf8"), before);
+		assert.ok(!readdirSync(folder).some(name => name.endsWith(".tmp")));
+		await saveTask(folder, record, emptyThread());
+		assert.deepEqual(readdirSync(folder), ["terminal.json"]);
+		assert.equal((await loadStoredTask(folder, record.id))?.task.status, TASK_STATUS.COMPLETED);
+	});
+}

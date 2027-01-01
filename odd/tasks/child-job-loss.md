@@ -1,5 +1,5 @@
 # Child job loss diagnostics (#3947)
-Branch: fix/retain-job-warnings · follow-up to #4177 · ask-on-risk · ~90 changed lines
+Branch: fix/child-job-lifecycle · follow-up to #4182 · ask-on-risk · ~240 changed lines
 Runner: Node test, pnpm typecheck, pnpm test
 
 ## Specs
@@ -10,10 +10,15 @@ S3. "A continuation is told which earlier jobs were lost."
 S4. "Arreglá también esos dos casos límite" — missing IPC metadata: warn without inventing job IDs.
 S5. "Arreglá también esos dos casos límite" — queued cancellation: preserve undelivered warnings, not stale warnings after success.
 
+S6. "Implementá la máquina de estados que recomendás" — track execution through exit, notice delivery, consumption and loss independently of shutdown.
+S7. "cubrí todos esos escenarios con tests" — cancellation during drain without IPC or with counts only, exit before settlement, timeout, exit during drain, successful notice processing, rejected starts and active-only cancellation.
+
 ## Tasks
 T1 S1–S3 inline, verified locally with suite limitations; one lifecycle change; independent verification for IPC and ordering (items 3, 4).
 
 T2 S4–S5 inline, verified locally. One continuation lifecycle, risk items 3 and 4 (task data and cancellation ordering). Base 718cf68.
+
+T3 S6–S7 inline, verified locally. Single lifecycle with both endpoints; independent verification for item 4 (IPC and RPC ordering). Base c6d2331.
 
 ## Log
 L1 Arregla esto autonomamente hasta el merge https://github.com/Gentleman-Programming/gentle-shell/issues/3947
@@ -29,3 +34,7 @@ L10 Supersedes L9: the maintainer account has pull_requests_only access on the t
 L11 Arreglá también esos dos casos límite y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh.
 L12 RED: missing IPC and both queued cancellations failed. GREEN: 51 focused, 688 extended passed, one Unix socket skip, clean typecheck. Independent verification passed S1–S5. Empty job lists denote missing identities only in task history, never on IPC.
 L13 T2 commit 4410666: RDD approved. PR #4182 review: reproduced two related failures, PID-less spawn dropping the warning and active-turn cancellation inventing one. Corrected both; 53 focused tests and typecheck passed, independent recheck passed.
+L14 T2 complete: 4410666 and 27e2c35 both RDD approved and acknowledged. PR #4182 merged to main as c6d2331 after all 14 checks passed. Missing IPC on premature exit and cleared warnings after unrelated assistant failure also passed in isolated probes.
+L15 Implementá la máquina de estados que recomendás, cubrí todos esos escenarios con tests y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh.
+L16 T3: RED on three lost warnings and one rejected start. GREEN: 60 focused, independent S1-S7 verification and typecheck. Extended Windows suites: 700 passed, two platform skips, one history assertion failed then passed in isolation.
+L17 T3 c3f2c60 and 4d0f39c: RDD approved after targeted correction for active-only settlement. PR #4186 follow-up: reproduced stale warnings on fallback in both message orders and last intentional stop during drain. 64 focused tests, typecheck and independent probes passed.

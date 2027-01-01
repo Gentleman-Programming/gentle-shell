@@ -18,7 +18,7 @@ import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validJobSummaries, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { CHILD_JOB_KEY, lossMessage, prepareJobCheckpoint, readJobCheckpoint } from "./child-job-checkpoint.ts";
-import { saveJobLaunch } from "./agents-history.ts";
+import { ensureJobLaunch, saveJobLaunch, saveTask } from "./agents-history.ts";
 import { ChildJobLifecycle } from "./child-job-lifecycle.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
@@ -1298,7 +1298,7 @@ export class AgentRunner {
 			request.checkSpawnWorkspace?.();
 			if (jobHistoryDir) {
 				const task = this.store.get(id)!;
-				saveJobLaunch(jobHistoryDir, task, this.store.thread(id));
+				ensureJobLaunch(jobHistoryDir, task, this.store.thread(id));
 				env[CHILD_JOB_KEY] = prepareJobCheckpoint(jobHistoryDir, task);
 			}
 			child = this.deps.spawn(pi.command, args, {
@@ -1426,7 +1426,13 @@ export class AgentRunner {
 			if (resolved.sessionPath && jobHistoryDir) {
 				const task = this.store.update(id, { sessionPath: resolved.sessionPath });
 				try { if (task) saveJobLaunch(jobHistoryDir, task, this.store.thread(id)); }
-				catch { this.requestStop(id, TASK_STATUS.FAILED, "could not persist child session path"); return; }
+				catch {
+					// This process may be reading the record, and only a save that does
+					// not block lets that read end.
+					void saveTask(jobHistoryDir, task!, this.store.thread(id)).catch(() => {
+						if (this.live.get(id) === live) this.requestStop(id, TASK_STATUS.FAILED, "could not persist child session path");
+					});
+				}
 			}
 			if (switching) {
 				if (resolved.sessionPath && !jobHistoryDir) this.store.update(id, { sessionPath: resolved.sessionPath });

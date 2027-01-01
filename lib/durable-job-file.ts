@@ -14,8 +14,27 @@ export function syncDirectory(dir: string): void {
 	} finally { closeSync(fd); }
 }
 
+// Windows refuses to rename over a file while anybody has it open.
+export function heldByReader(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+}
+
+function replaceFileSync(temp: string, target: string, attempts: number): void {
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return renameSync(temp, target);
+		} catch (error) {
+			if (attempt >= attempts || !heldByReader(error)) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
+	}
+}
+
 // The child must not enter the executor until the reservation is published.
-export function publishJobFile(path: string, text: string): void {
+// More attempts block this process while another one reads the file. A read of
+// this same process cannot end meanwhile, so they do not help with that.
+export function publishJobFile(path: string, text: string, attempts = 1): void {
 	const dir = resolve(dirname(path));
 	const first = mkdirSync(dir, { recursive: true });
 	if (first && process.platform !== "win32") {
@@ -30,7 +49,7 @@ export function publishJobFile(path: string, text: string): void {
 			writeFileSync(fd, text);
 			fsyncSync(fd);
 		} finally { closeSync(fd); }
-		renameSync(temp, path);
+		replaceFileSync(temp, path, attempts);
 		syncDirectory(dir);
 	} catch (error) {
 		try { rmSync(temp, { force: true }); } catch { /* Preserve the publication error. */ }

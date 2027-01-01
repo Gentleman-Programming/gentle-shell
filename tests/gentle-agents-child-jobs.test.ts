@@ -2,14 +2,17 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { after } from "node:test";
 import test from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import installGentleAgents from "../extensions/gentle-agents.ts";
 import { AGENT_MODE, type AgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore } from "../lib/agents-protocol.ts";
 import { AgentRunner, CHILD_JOBS_ENV, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
-import { historyDir, loadStoredTask } from "../lib/agents-history.ts";
+import { historyDir, loadStoredTask, saveJobLaunch } from "../lib/agents-history.ts";
 import { fakeChild } from "./agents-fake-child.ts";
 import { isolatedConfigEnv, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -26,10 +29,10 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // --- Runner admission (P-D) ------------------------------------------------
 
-function build(child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false })) {
+function build(child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false }), onSpawn = () => {}) {
 	const spawned: Array<{ env: NodeJS.ProcessEnv }> = [];
 	const deps: RunnerDeps = {
-		spawn: (_command, _args, options) => { spawned.push({ env: options.env }); return child.child; },
+		spawn: (_command, _args, options) => { spawned.push({ env: options.env }); onSpawn(); return child.child; },
 		now: () => Date.now(),
 		schedule: () => () => undefined,
 		pi: { command: "pi", args: [] },
@@ -274,6 +277,64 @@ test("P-C the child's own job output directory is removed at session shutdown", 
 		rmSync(root, { recursive: true, force: true });
 		jobs.cleanup();
 	}
+});
+
+// The history of every task is read again when any task finishes, in this same
+// process, so a save that blocks it can never outwait that read.
+test("durable job: a task goes on when its record is being read as its session path arrives", async t => {
+	const jobs = fakeJobShell();
+	t.after(jobs.cleanup);
+	const child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false });
+	const dir = historyDir(jobs.dir);
+	let reader: number | undefined;
+	const h = build(child, () => { reader = openSync(join(dir, readdirSync(dir).find((name) => name.endsWith(".json"))!), "r"); });
+	const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: dir });
+	const waits = t.mock.method(Atomics, "wait");
+	for (let turn = 0; turn < 200 && !h.store.get(task.id)?.sessionPath; turn += 1) await tick();
+	assert.equal(h.store.get(task.id)?.sessionPath, "/sessions/child.jsonl");
+	assert.equal(waits.mock.callCount(), 0, "the app never freezes for this");
+	assert.notEqual(reader, undefined);
+	closeSync(reader!);
+	for (let wait = 0; wait < 100 && !(await loadStoredTask(dir, task.id))?.task.sessionPath; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal((await loadStoredTask(dir, task.id))?.task.sessionPath, "/sessions/child.jsonl");
+	assert.deepEqual(child.killed, []);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+});
+
+test("durable job: a task whose session path cannot be saved is stopped", async t => {
+	const jobs = fakeJobShell();
+	t.after(jobs.cleanup);
+	const child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false });
+	const full = () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+	const h = build(child, () => {
+		t.mock.method(fs, "renameSync", full);
+		t.mock.method(promises, "rename", async () => full());
+		syncBuiltinESMExports();
+	});
+	const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: historyDir(jobs.dir) });
+	for (let wait = 0; wait < 100 && !child.killed.length; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	child.exit(0, "SIGTERM");
+	for (let turn = 0; turn < 200 && h.store.get(task.id)?.status === TASK_STATUS.RUNNING; turn += 1) await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+	assert.match(h.store.get(task.id)?.error ?? "", /could not persist child session path/);
+});
+
+test("durable job: a task recorded on admission starts although its record is being read", async t => {
+	const jobs = fakeJobShell();
+	t.after(jobs.cleanup);
+	const dir = historyDir(jobs.dir);
+	let reader: number | undefined;
+	const h = build(fakeChild({ exitOnKill: false, exitOnStdinEnd: false }), () => closeSync(reader!));
+	const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: dir });
+	assert.equal(h.spawned.length, 0);
+	saveJobLaunch(dir, task, h.store.thread(task.id));
+	reader = openSync(join(dir, `${task.id}.json`), "r");
+	for (let turn = 0; turn < 200 && !h.spawned.length && !h.store.get(task.id)?.error; turn += 1) await tick();
+	if (!h.spawned.length) closeSync(reader);
+	assert.equal(h.store.get(task.id)?.error, null);
+	assert.equal(h.spawned.length, 1);
 });
 
 for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure", "stale disk after stop", "stale disk after consume", "corrupt"]) {

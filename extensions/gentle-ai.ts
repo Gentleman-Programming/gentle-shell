@@ -8890,6 +8890,25 @@ function parseControllerJson(input: string, operation: ReviewControllerOperation
 	return value;
 }
 
+function parseMaintenanceInput(parameters: ReviewControllerParameters): Record<string, unknown> {
+	const input = requiredControllerString(parameters, "input");
+	const value = parseControllerJson(input, parameters.operation);
+	// Syntax is valid, but JSON.parse silently kept only the last occurrence.
+	// Consume whole strings so punctuation in values cannot mimic a member.
+	const objects: Set<string>[] = [];
+	for (const [token, quoted, colon] of input.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(\s*:)?/g)) {
+		if (token === "{") objects.push(new Set());
+		else if (token === "}") objects.pop();
+		else if (colon) {
+			const key = JSON.parse(quoted!) as string;
+			const keys = objects.at(-1)!;
+			if (keys.has(key)) throw new Error("Review maintenance input contains a duplicate JSON member");
+			keys.add(key);
+		}
+	}
+	return value;
+}
+
 // Explicit cancellation uses the AbortError convention so observers can tell it from failure.
 function reviewCancellation(message: string): Error {
 	return Object.assign(new Error(message), { name: "AbortError" });
@@ -11921,7 +11940,7 @@ async function executeReviewControllerOperationImpl(
 		return { operation: parameters.operation, ...details, ...(includeWorkspaceRoot ? { workspace_root: defaultCwd } : {}) };
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ABANDON) {
-		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
+		const input = parseMaintenanceInput(parameters);
 		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context, candidateViews);
 	}
 	if (
@@ -12146,7 +12165,7 @@ async function executeReviewControllerOperationImpl(
 	}
 
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.RECOVER) {
-		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
+		const input = parseMaintenanceInput(parameters);
 		// The authorization binding is Pi-derived, never caller-carried. It is
 		// recorded verbatim as a maintainer attestation, so accepting one the
 		// caller composed would let an unapproved actor sign the recovery edge.
@@ -12160,6 +12179,9 @@ async function executeReviewControllerOperationImpl(
 				mutation_outcome: "none",
 				next_action: "resubmit-without-maintainer-authorization",
 			};
+		}
+		if (input.actor === undefined && input.reason === undefined && parameters.lineageId !== undefined && parameters.lineageId !== input.predecessorLineage) {
+			return { operation: parameters.operation, status: "blocked", outcome: "native-input-invalid", native_operation: "review recover", mutation_performed: false, mutation_outcome: "none", next_action: "match-lineageId-to-predecessorLineage" };
 		}
 		const technical = Object.keys(input).every(key => ["predecessorLineage", "expectedPredecessorRevision", "successorLineage", "disposition"].includes(key))
 			&& isCanonicalProcessString(input.predecessorLineage) && isCanonicalProcessString(input.expectedPredecessorRevision)
@@ -12244,7 +12266,7 @@ async function executeReviewControllerOperationImpl(
 		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true }, technical);
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.RESET) {
-		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
+		const input = parseMaintenanceInput(parameters);
 		if (Object.keys(input).length === 1 && isCanonicalProcessString(input.lineage)
 			&& (parameters.lineageId === undefined || parameters.lineageId === input.lineage)
 			&& await supportsTechnicalMaintenance(nativeReviewCli, defaultCwd, signal)) {

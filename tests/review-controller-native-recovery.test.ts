@@ -693,6 +693,19 @@ const technicalHelp = { stdout: "Flags:\n  --technical   audited technical maint
 const headless = { ...interactiveContext(false), hasUI: false } as ExtensionContext;
 const technicalRecovery = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor" };
 
+for (const [operation, input] of [
+	["reset", '{"lineage":"other","lineage":"stuck"}'],
+	["abandon", '{"lineage":"other","line\\u0061ge":"stranded"}'],
+	["recover", `{"predecessorLineage":"other",${JSON.stringify(technicalRecovery).slice(1)}`],
+]) {
+	test(`${operation} rejects duplicate serialized selectors before any provider call`, async () => {
+		const queue = queuedAdapter([technicalHelp]);
+		const controller = registeredController(client(queue.adapter));
+		await assert.rejects(controller.execute("t", { operation, input }, undefined, undefined, headless), /duplicate JSON member/);
+		assert.equal(queue.calls.length, 0);
+	});
+}
+
 test("technical RESET reclaims just one incomplete lineage with machine provenance", async () => {
 	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ lineage: "stuck" }) }]);
 	const result = await registeredController(client(queue.adapter)).execute("t", { operation: "reset", input: { lineage: "stuck" } }, undefined, undefined, headless);
@@ -725,16 +738,19 @@ test("technical RECOVER pins the provider disposition and frozen target without 
 	assert.deepEqual(queue.calls[1]?.arguments, ["review", "recover", "--cwd", process.cwd(), "--base-ref", base, "--committed-only", "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "successor", "--disposition", "invalidated"]);
 });
 
-test("technical RECOVER rejects a substituted disposition or changed target before dispatch", async () => {
-	for (const mismatch of [true, false]) {
-		const queue = queuedAdapter([technicalHelp]);
+test("technical RECOVER rejects conflicting selectors, substituted disposition or changed target before dispatch", async () => {
+	for (const [lineageId, disposition, expected, statusReads] of [
+		["other", "invalidated", "native-input-invalid", 0], ["review-stale", "escalated", "native-recovery-disposition-mismatch", 1],
+		["review-stale", "invalidated", "native-recovery-authority-changed", 2],
+	] as const) {
+		const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }]);
 		const native = client(queue.adapter);
 		let reads = 0;
-		native.targetStatus = async () => recoveryStatus({ targetIdentity: ++reads === 1 ? SHA : SHA2 });
-		const input = { ...technicalRecovery, disposition: mismatch ? "escalated" : "invalidated" };
-		const result = await registeredController(native).execute("t", { operation: "recover", input }, undefined, undefined, headless);
-		assert.equal((result.details as { outcome: string }).outcome, mismatch ? "native-recovery-disposition-mismatch" : "native-recovery-authority-changed");
-		assert.equal(queue.calls.length, 1);
+		native.targetStatus = async () => recoveryStatus({ lineageId: "review-stale", targetIdentity: ++reads === 2 && statusReads === 2 ? SHA2 : SHA });
+		const input = { ...technicalRecovery, predecessorLineage: "review-stale", disposition };
+		const { details } = await registeredController(native).execute("t", { operation: "recover", lineageId, input }, undefined, undefined, headless);
+		assert.partialDeepStrictEqual(details, { outcome: expected, mutation_outcome: "none" });
+		assert.deepEqual([reads, queue.calls.length], [statusReads, lineageId === "other" ? 0 : 1]);
 	}
 });
 

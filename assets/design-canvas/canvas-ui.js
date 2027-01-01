@@ -9,6 +9,7 @@ export function init(ctx) {
 	function setStatus(text, isError) {
 		els.status.textContent = text;
 		els.status.classList.toggle("gd-error", Boolean(isError));
+		store.setStatus(text, Boolean(isError));
 	}
 
 	/** A confirmation that stays on screen for a few seconds, beyond the status line. */

@@ -59,6 +59,11 @@ body {
 	flex-direction: column;
 }
 
+/* An app that shows the canvas draws these itself (canvas-host.js). */
+:root[data-host] :is(.gd-bar, .gd-rail, .gd-panel, .gd-implement) {
+	display: none;
+}
+
 .gd-visually-hidden {
 	position: absolute;
 	width: 1px;

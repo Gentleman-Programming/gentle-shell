@@ -597,5 +597,5 @@ export function init(ctx) {
 		if (state.space) releaseSpace();
 	});
 
-	return { layoutSize, readLayoutNow, takeLayout, layoutError, clearLayout, layoutForView, sizeLabels, layoutBoards, boardsResized, beginMove, moveBy, endMove, onLayoutChange, renderArrange, selectBoard };
+	return { layoutSize, readLayoutNow, takeLayout, layoutError, clearLayout, layoutForView, sizeLabels, layoutBoards, boardsResized, beginMove, moveBy, endMove, onLayoutChange, renderArrange, arrange, selectBoard };
 }

@@ -8,3 +8,19 @@ try {
 } catch {
 	// Storage blocked or unavailable: Neutral.
 }
+
+// An app that shows the canvas (canvas-host.js) gives its own look: its page never shows the canvas's controls or
+// colors, not even for a frame. paint() sets it again when the app's theme changes.
+if (globalThis.gentleDesignHost?.version === 1) {
+	const TOKENS = ["bg", "stage", "panel", "border", "text", "muted", "accent", "accent-text", "accent-wash", "highlight-wash", "danger", "focus", "pin", "pin-resolved", "success"];
+	const root = document.documentElement;
+	globalThis.gentleDesignHost.paint = (look) => {
+		root.style.colorScheme = look?.scheme === "light" ? "light" : "dark";
+		for (const token of TOKENS) {
+			const color = look?.colors?.[token];
+			if (/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(color)) root.style.setProperty(`--gd-${token}`, color);
+		}
+	};
+	root.setAttribute("data-host", "");
+	globalThis.gentleDesignHost.paint(globalThis.gentleDesignHost.look);
+}

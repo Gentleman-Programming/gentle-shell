@@ -264,9 +264,10 @@ export function bundledPi(install                , input                        
 // The environment of a bundled Pi and its subagents: the user's own, unchanged
 // (S9: Pi's tools run the user's commands in the user's projects, so its PATH,
 // NODE_OPTIONS and npm settings stay the user's; Pi itself runs on our node,
-// given explicitly, and its npm through the home's npmCommand setting), plus
-// only no Pi override, subagents on the same node and Pi (the subagent runner
-// splits GENTLE_PI_AGENTS_PI on whitespace, so a spaced path is left to its
+// given explicitly with --use-system-ca (behind a proxy that inspects TLS only
+// the system trusts the company's CA, #3963), and its npm through the home's
+// npmCommand setting), plus only no Pi override, subagents on the same node and
+// Pi (the subagent runner splits GENTLE_PI_AGENTS_PI on whitespace, so a spaced path is left to its
 // default, the running node and cli.js), and no separate Pi update check, since
 // Shell handles Pi updates. S9: the prefix (GENTLE_SHELL_PREFIX, from
 // which gentle-pi derives its config folder and gives its own gentle-ai runs
@@ -561,7 +562,7 @@ export function bundledChildEnv(base     , input                                
 	delete env.GENTLE_SHELL_PI;
 	delete env[BUNDLED_VERIFY_ENV];
 	if (/\s/.test(`${input.node}${input.cli}`)) delete env.GENTLE_PI_AGENTS_PI;
-	else env.GENTLE_PI_AGENTS_PI = `${input.node} ${input.cli}`;
+	else env.GENTLE_PI_AGENTS_PI = `${input.node} --use-system-ca ${input.cli}`;
 	const memory = input.memory;
 	if (memory === undefined) {
 		if (input.engram !== undefined && !base.ENGRAM_BIN?.trim()) env.ENGRAM_BIN = input.engram;

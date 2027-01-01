@@ -1253,7 +1253,8 @@ export async function rollbackBundled({ layout, home, platform = layout.platform
 }
 
 /** The launcher text: our Node running the current gentle-pi's
- * bin/gentle-shell.mjs, passing every argument and the exit code. Without an
+ * bin/gentle-shell.mjs, passing every argument and the exit code. Node trusts
+ * the certificates the system trusts (--use-system-ca, #3963). Without an
  * active version it says so and exits 1. The Windows one reads the pointer file
  * with delayed expansion off, so `!`, `%`, `^` or `&` in the prefix path stay
  * literal inside its quotes.
@@ -1264,13 +1265,13 @@ export function launcherText(layout) {
 		const entry = "%~dp0..\\versions\\%GENTLE_SHELL_CURRENT%\\node_modules\\gentle-pi\\bin\\gentle-shell.mjs";
 		return ["@echo off", `rem ${LAUNCHER_MARK}`, "setlocal DisableDelayedExpansion", 'set "GENTLE_SHELL_CURRENT="',
 			'if exist "%~dp0..\\current" set /p GENTLE_SHELL_CURRENT=<"%~dp0..\\current"', "if not defined GENTLE_SHELL_CURRENT goto missing",
-			`if not exist "${entry}" goto missing`, `"%~dp0..\\${node}" "${entry}" %*`, "exit /b %errorlevel%", ":missing",
+			`if not exist "${entry}" goto missing`, `"%~dp0..\\${node}" --use-system-ca "${entry}" %*`, "exit /b %errorlevel%", ":missing",
 			`>&2 echo ${LAUNCHER_MISSING}`, "exit /b 1", ""].join("\r\n");
 	}
 	const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 	const entry = posix.join(layout.current, "node_modules/gentle-pi/bin/gentle-shell.mjs");
 	return ["#!/bin/sh", `# ${LAUNCHER_MARK}`, `if [ ! -f ${quote(entry)} ]; then`, `\techo '${LAUNCHER_MISSING}' >&2`, "\texit 1", "fi",
-		`exec ${quote(layout.node)} ${quote(entry)} "$@"`, ""].join("\n");
+		`exec ${quote(layout.node)} --use-system-ca ${quote(entry)} "$@"`, ""].join("\n");
 }
 /** Writes bin/gentle-shell (bin/gentle-shell.cmd on Windows). A launcher this
  * module wrote is refreshed; any other file there is never replaced.

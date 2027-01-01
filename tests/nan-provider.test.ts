@@ -417,15 +417,17 @@ test("thinking maps are isolated across snapshots, providers, and live catalog r
 	assert.deepEqual(provider.getModels(), baseline);
 	assert.deepEqual(createNativeProvider().getModels(), baseline);
 	await provider.refreshModels!(refreshContext({ type: "api_key", key: "map-key" }));
-	assert.deepEqual(provider.getModels(), baseline);
+	// Live discovery verifies the catalog, which only drops the unverified marker from names.
+	const verified = baseline.map((model) => ({ ...model, name: model.name.replace(" (unverified)", "") }));
+	assert.deepEqual(provider.getModels(), verified);
 	for (const model of provider.getModels()) {
 		const map = levelMap(model);
 		assert.ok(map);
 		map.xhigh = "mutated";
 	}
-	assert.deepEqual(provider.getModels(), baseline);
+	assert.deepEqual(provider.getModels(), verified);
 	await provider.refreshModels!(refreshContext({ type: "api_key", key: "map-key" }));
-	assert.deepEqual(provider.getModels(), baseline);
+	assert.deepEqual(provider.getModels(), verified);
 });
 
 test("catalog snapshots cannot mutate the offline baseline or another provider", async () => {
@@ -701,4 +703,15 @@ test("completions API loader falls back to compat on ESM and CommonJS missing-su
 	]) {
 		assert.equal(shouldFallbackToCompatCompletionsApi(error), false);
 	}
+});
+
+test("an unverified catalog is marked, and a verified one is not", async () => {
+	const failing = createNativeProvider({ fetchImpl: async () => jsonResponse({}, 500) });
+	await failing.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.deepEqual(failing.getModels().map((model) => model.id), DOCUMENTED_CHAT_IDS);
+	assert.ok(failing.getModels().every((model) => model.name.endsWith(" (unverified)")));
+
+	const live = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "hy4" }, { id: "glm5.3" }] }) });
+	await live.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.deepEqual(live.getModels().map((model) => model.name), ["Hy4", "GLM 5.3"]);
 });

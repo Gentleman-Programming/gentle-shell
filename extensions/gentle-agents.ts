@@ -53,8 +53,9 @@ import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOL
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ChildJobNotices } from "../lib/child-job-lifecycle.ts";
-import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
-import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
+import { ActiveSessionClientError, PeerPausedError, SessionPresenceError, type PresenceRecord } from "../lib/agents-session-transport.ts";
+import { WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode } from "../lib/windows-session-transport.ts";
+import { createDefaultSessionTransport, AGENTS_ORCHESTRATOR_MESSAGE_TYPE, type SessionTransportRegistry, type SessionTransportFactory, type SessionTransportListener, type SessionTransportClient, acceptedPeerMessage, incomingPeerMessage, validTransportSessionId } from "../lib/orchestrator-peer-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
 import { CHILD_JOB_KEY, checkpointJobs, lossMessage, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
@@ -111,7 +112,7 @@ export const AGENTS_COMMAND_NAME = "gentle:agents";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
 export const AGENTS_RESULT_TYPE = "gentle-agents.result";
 export const AGENTS_MESSAGE_TYPE = "gentle-agents.message";
-export const AGENTS_ORCHESTRATOR_MESSAGE_TYPE = "gentle-agents.orchestrator-message";
+export { createDefaultSessionTransport, AGENTS_ORCHESTRATOR_MESSAGE_TYPE, type SessionTransportRegistry, type SessionTransportFactory, type SessionTransportListener, type SessionTransportClient };
 
 // Display labels are best-effort local snapshots, never routing or authority.
 function messagePeerLabel(profile: string, sessionId: string): string | undefined {
@@ -186,31 +187,6 @@ const PARENT_DELIVERY_RETRY_LIMIT = 3;
 const HERDR_INBOUND_TTL_MS = 300_000;
 
 const retiredSddAgent = (name: string): boolean => /^sdd(?:-|$)/.test(name);
-
-export interface SessionTransportRegistry {
-	list(excludeSessionId?: string): Promise<readonly SessionPresenceCandidate[]>;
-	listActivations(excludeSessionId?: string): Promise<readonly PresenceRecord[]>;
-	close?(): Promise<void>;
-}
-
-export interface SessionTransportListener {
-	readonly record?: PresenceRecord;
-	readonly registry: SessionTransportRegistry;
-	readonly closesRegistry?: boolean;
-	start(): Promise<void>;
-	close(): Promise<void>;
-}
-
-export interface SessionTransportClient {
-	close(): void;
-	sendNotification(recipientSessionId: string, message: string, options?: { id?: string; expectedActivation?: PresenceRecord; beforeConnect?: () => boolean | Promise<boolean>; signal?: AbortSignal }): Promise<SentNotification>;
-}
-
-export interface SessionTransportFactory {
-	createRegistry(agentHome: string, observeWindowsPhase?: WindowsSessionRegistryPhaseObserver, observeWindowsBootstrap?: WindowsSessionBootstrapDiagnosticObserver): Promise<SessionTransportRegistry>;
-	createListener(registry: SessionTransportRegistry, sessionId: string, onNotification: (notification: ReceivedNotification) => Promise<void>): SessionTransportListener;
-	createClient(registry: SessionTransportRegistry, sessionId: string): SessionTransportClient;
-}
 
 /** Which Controlled Engineering section each child agent gets (controlled-engineering S3). */
 const CONTROLLED_ENGINEERING_AGENT_ROLES: Partial<Record<string, ControlledEngineeringRole>> = {
@@ -540,22 +516,6 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		outputDir = undefined;
 		try { rmSync(dir, { recursive: true, force: true }); } catch { /* A leftover temp directory is harmless. */ }
 	});
-}
-
-const posixSessionTransport: SessionTransportFactory = {
-	createRegistry(agentHome) { return SessionPresenceRegistry.create(agentHome); },
-	createListener(registry: SessionPresenceRegistry, sessionId, onNotification) { return Object.assign(new ActiveSessionListener(registry, sessionId, onNotification), { closesRegistry: false }); },
-	createClient(registry: SessionPresenceRegistry, sessionId) { return new ActiveSessionClient(registry, sessionId); },
-};
-
-const windowsSessionTransport: SessionTransportFactory = {
-	createRegistry(agentHome, observeWindowsPhase, observeWindowsBootstrap) { return WindowsSessionPresenceRegistry.create(agentHome, observeWindowsPhase, observeWindowsBootstrap); },
-	createListener(registry: WindowsSessionPresenceRegistry, sessionId, onNotification) { return Object.assign(new WindowsActiveSessionListener(registry, sessionId, onNotification), { closesRegistry: true }); },
-	createClient(registry: WindowsSessionPresenceRegistry, sessionId) { return new WindowsActiveSessionClient(registry, sessionId); },
-};
-
-export function createDefaultSessionTransport(platform: NodeJS.Platform = process.platform): SessionTransportFactory {
-	return platform === "win32" ? windowsSessionTransport : posixSessionTransport;
 }
 
 function text(value: string, details: Record<string, unknown> = {}, terminate = false): ToolText {
@@ -1119,7 +1079,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A session whose first startup failed gets exactly one later re-arm attempt.
 	let transportRearm: { sessionManager: ExtensionContext["sessionManager"]; sessionId: string; ctx: ExtensionContext } | undefined;
 	const pendingTransportStartups = new Set<Promise<void>>();
-	const validTransportSessionId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 	const closeSessionTransport = async (transport: SessionTransport | undefined) => {
 		if (!transport) return;
 		await transport.close();
@@ -1170,7 +1129,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					const active = activeSessionTransport;
 					if (!active || active.generation !== generation || active.sessionManager !== sessionManager || active.sessionId !== sessionId || sessions !== sessionManager || activeSessionId() !== sessionId) throw new Error("stale session transport");
 					if (!takesPeerMessage(notification.senderSessionId, messagePeerLabel(agentHome, notification.senderSessionId) || notification.senderSessionId)) throw new PeerPausedError();
-					deliverOrchestratorMessage({ customType: AGENTS_ORCHESTRATOR_MESSAGE_TYPE, content: `Session message from ${notification.senderSessionId} (correlation ${notification.id}): ${notification.message}`, display: true, details: { gentleAgents: { senderSessionId: notification.senderSessionId, recipientSessionId: sessionId, correlationId: notification.id, direction: "incoming", message: notification.message, senderLabel: messagePeerLabel(agentHome, notification.senderSessionId), recipientLabel: sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "") } } }, sessionId);
+					deliverOrchestratorMessage(incomingPeerMessage(notification, sessionId, messagePeerLabel(agentHome, notification.senderSessionId), sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "")), sessionId);
 				});
 				client = sessionTransport.createClient(registry, sessionId);
 				if (sessions !== sessionManager || generation !== transportGeneration || activeSessionId() !== sessionId) {
@@ -3712,7 +3671,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				let current = false;
 				try { current = activeTransportFor(ctx) === transport; } catch { /* stale ctx: the session was replaced */ }
 				if (current) emitHerdr(HERDR_DESKTOP_SEND, { sessionId: transport.sessionId, target: recipient });
-				return text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
+				return text(acceptedPeerMessage(accepted.id, transport.sessionId, recipient), { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
 			} catch (error) {
 				if (error instanceof ActiveSessionClientError && error.code === "remote_paused") return text("Error: session message was not accepted. The other session received too many in a row without its person writing there. Do not resend it; tell the user.", { error: "paused" });
 				return text("Error: session message was not accepted.", { error: "not accepted" });

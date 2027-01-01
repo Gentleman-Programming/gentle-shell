@@ -454,7 +454,7 @@ const CALLBACK_DEADLINE_MS = 2000, MAX_CALLBACKS = 8, MAX_SEEN_NOTIFICATIONS = 6
 export class ActiveSessionListener {
 	         registry                         ;
 	         sessionID        ;
-	         onNotification                                                       ;
+	         onNotification                                                                             ;
 	         sockets = new Set        ();
 	         closed               ;
 	record                 ;
@@ -472,7 +472,7 @@ export class ActiveSessionListener {
 	                 beforeEndpointCleanup                      ;
 	        resolveClosed             ;
 
-	constructor(registry                         , sessionID        , onNotification                                                       , options                               = {}) {
+	constructor(registry                         , sessionID        , onNotification                                         , options                               = {}) {
 		const deadline = options.callbackDeadlineMs ?? CALLBACK_DEADLINE_MS;
 		if (!Number.isInteger(deadline) || deadline < 1 || deadline > CALLBACK_DEADLINE_MS) throw new RangeError("invalid callback deadline");
 		this.registry = registry;
@@ -597,7 +597,8 @@ export class ActiveSessionListener {
 			} catch { settle(); }
 		});
 		socket.on("end", () => {
-			if (settled || processing) return;
+			if (settled) return;
+			if (processing) { settle(); return; }
 			try { decoder.finish(); } catch { settle(); }
 		});
 		socket.on("error", () => settle());
@@ -618,6 +619,7 @@ export class ActiveSessionListener {
 
 	        deliver(incoming                   , settle                            , setCancel                              ) {
 		const payload = Object.freeze({ id: incoming.id, senderSessionId: incoming.senderSessionId, message: incoming.message });
+		const deadline = new AbortController();
 		let timer         ;
 		const cancel = () => {
 			if (timer === undefined) return;
@@ -625,14 +627,18 @@ export class ActiveSessionListener {
 			timer = undefined;
 			try { this.scheduler.clearTimeout(handle); } catch { /* a test seam cannot interrupt settlement */ }
 		};
-		setCancel(cancel);
+		setCancel(() => {
+			if (timer !== undefined) deadline.abort();
+			cancel();
+		});
 		try {
 			timer = this.scheduler.setTimeout(() => {
 				timer = undefined;
+				deadline.abort();
 				settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: "timeout" });
 			}, this.callbackDeadlineMs);
 		} catch { settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: "timeout" }); return; }
-		void Promise.resolve().then(() => this.onNotification(payload)).then(
+		void Promise.resolve().then(() => this.onNotification(payload, deadline.signal)).then(
 			() => { cancel(); settle({ version: 1, kind: "ack", id: incoming.id, accepted: true }); },
 			(error         ) => { cancel(); settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: error instanceof PeerPausedError ? "busy" : "rejected" }); },
 		);

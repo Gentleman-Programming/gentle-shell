@@ -67,7 +67,7 @@ function scanPresence(profile: string, now: number): PresencePage {
 /** One bounded metadata page, no thread reads or transport probes. The registry
  * selects a canonical routing activation; metadata must bind to that exact one.
  * Incomplete scans and duplicate presence headers fail closed. */
-export function discoverOrchestrators(profile: string, peers: readonly PresenceRecord[], now = Date.now(), selection?: { recipientSessionId?: string; cursor?: string; consultation?: boolean; includeWork?: boolean; stateOnly?: boolean }): OrchestratorCandidate[] {
+export function discoverOrchestrators(profile: string, peers: readonly PresenceRecord[], now = Date.now(), selection?: { requiredWorkspace?: string; recipientSessionId?: string; cursor?: string; consultation?: boolean; includeWork?: boolean; stateOnly?: boolean }): OrchestratorCandidate[] {
 	const page = scanPresence(profile, now);
 	const ids = [...new Set(peers.map(peer => peer.sessionId))];
 	return ids.filter(id => selection?.recipientSessionId === undefined || selection.recipientSessionId === id).map(sessionId => {
@@ -78,7 +78,7 @@ export function discoverOrchestrators(profile: string, peers: readonly PresenceR
 		// Even a stale duplicate could represent another process with the same ID.
 		if (matches.length !== 1) return unknown;
 		const header = matches[0];
-		const metadata = readDiscovery(profile, header);
+		const metadata = readDiscovery(profile, header, selection?.requiredWorkspace);
 		if (!metadata && header.recent && discoveryAbsent(profile, header)) return { ...unknown, legacyLabel: header.label };
 		if (metadata?.activation !== activationHash(activations[0])) return unknown;
 		if (!header.recent) return { ...unknown, freshness: "stale" };

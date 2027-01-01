@@ -1913,11 +1913,13 @@ export class AgentRunner {
 
 	// A checkpoint can arrive without either tool RPC or the job IPC frame.
 	// A clear still has to match the RPC ordinal before results are publishable.
-	private restoreJobs(id: string, live: LiveTask): void {
-		if (!live.jobHistoryDir) return;
+	private restoreJobs(id: string, live: LiveTask): boolean {
+		if (!live.jobHistoryDir) return true;
 		const task = this.store.get(id);
 		const state = task && readJobCheckpoint(live.jobHistoryDir, task);
+		if (state === "unknown") return false;
 		if (state) live.jobs.observe(state);
+		return true;
 	}
 
 	private settleOrDrain(id: string, status: TaskRecord["status"], error: string | null, live: LiveTask): void {
@@ -2157,8 +2159,9 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		if (live) this.restoreJobs(id, live);
-		const uncollectedJobs = live?.jobs.terminate();
+		const unknown = live && !this.restoreJobs(id, live);
+		if (unknown) error = (error ?? "interrupted") + "; job state unknown";
+		const uncollectedJobs = live?.jobs.terminate() ?? (unknown ? [] : undefined);
 		if (uncollectedJobs) {
 			if (status === TASK_STATUS.COMPLETED) status = TASK_STATUS.FAILED;
 			error = lossMessage(error ?? status, uncollectedJobs);

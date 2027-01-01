@@ -1,4 +1,4 @@
-import { writeJsonFileAtomicallySync } from "./agent-profiles.ts";
+import { publishJobFile, syncDirectory } from "./durable-job-file.ts";
 import { forgetJobCheckpoint } from "./child-job-checkpoint.ts";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -70,14 +70,20 @@ export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Pro
 async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
-	await writeFile(temp, serialize(task, thread), "utf8");
-	await rename(temp, target);
+	try {
+		await writeFile(temp, serialize(task, thread), { mode: 0o600, flush: true });
+		await rename(temp, target);
+		syncDirectory(dir);
+	} catch (error) {
+		await rm(temp, { force: true }).catch(() => {});
+		throw error;
+	}
 	if (isFinished(task.status)) forgetJobCheckpoint(dir, task);
 }
 
 // Job-capable launches must be recoverable before the child can run a command.
 export function saveJobLaunch(dir: string, task: TaskRecord, thread: TaskThread): void {
-	writeJsonFileAtomicallySync(fileFor(dir, task.id), serialize(task, thread));
+	publishJobFile(fileFor(dir, task.id), serialize(task, thread));
 }
 
 function serialize(task: TaskRecord, thread: TaskThread): string {

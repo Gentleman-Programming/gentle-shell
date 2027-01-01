@@ -2516,8 +2516,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// reconciled into a terminal failed state and updated on disk (#1741).
 	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
-		const jobs = readJobCheckpoint(tasksDir, stored.task, true)?.jobs;
-		const reason = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
+		const snapshot = readJobCheckpoint(tasksDir, stored.task, true);
+		const jobs = snapshot === "unknown" ? [] : snapshot?.jobs;
+		const interrupted = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
+		const reason = snapshot === "unknown" ? interrupted + "; job state unknown" : interrupted;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
 			status: TASK_STATUS.FAILED,

@@ -823,9 +823,9 @@ test("Windows source publication retries a transient staging lock then reuses th
 	}
 });
 
-test("Windows publication retries EPERM, EBUSY, and EACCES through five attempts with increasing delays", async (t) => {
+test("Windows publication retries EPERM, EBUSY, and EACCES through eight attempts with increasing delays", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const delays = [200, 400, 800, 1600];
+	const delays = [500, 1000, 2000, 4000, 8000, 16000, 30000];
 	for (const code of ["EPERM", "EBUSY", "EACCES"] as const) {
 		const packageRoot = await mkdtemp(join(tmpdir(), `gentle-pi-installer-windows-retry-budget-${code}-`));
 		const fixture = await hardenedWindowsGoFixture(packageRoot);
@@ -840,22 +840,44 @@ test("Windows publication retries EPERM, EBUSY, and EACCES through five attempts
 			rename: async (from: string, to: string) => {
 				if (from.includes(".staging-") && to === versionDirectory) {
 					stagingAttempts += 1;
-					if (stagingAttempts < 5) throw codedError(code, `simulated ${code} lock`);
+					if (stagingAttempts < delays.length + 1) throw codedError(code, `simulated ${code} lock`);
 				}
 				await rename(from, to);
 			},
 		});
-		for (let attempt = 1; attempt <= 4; attempt += 1) {
+		for (let attempt = 1; attempt <= delays.length; attempt += 1) {
 			await waitForCount(() => stagingAttempts, attempt, `${code} attempt ${attempt}`);
 			t.mock.timers.tick(delays[attempt - 1] - 1);
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			assert.equal(stagingAttempts, attempt, `${code} must not retry before ${delays[attempt - 1]}ms`);
 			t.mock.timers.tick(1);
 		}
-		await waitForCount(() => stagingAttempts, 5, `${code} fifth attempt`);
-		assert.equal((await install).installed, true, `${code} must succeed on the fifth attempt without a further delay`);
-		assert.equal(stagingAttempts, 5);
+		await waitForCount(() => stagingAttempts, delays.length + 1, `${code} last attempt`);
+		assert.equal((await install).installed, true, `${code} must succeed on the last attempt without a further delay`);
+		assert.equal(stagingAttempts, delays.length + 1);
 		assert.equal(fixture.calls.filter((call) => call.file === fixture.goPath && call.arguments_[0] === "install").length, 1);
+	}
+});
+
+test("Windows source installation never executes a binary inside the tree it has to rename", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-windows-probe-"));
+	const fixture = await hardenedWindowsGoFixture(packageRoot);
+	await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable });
+	const probes = fixture.calls.filter((call) => call.file !== fixture.goPath && call.arguments_.length === 1 && call.arguments_[0] === "version");
+	assert.equal(probes.length, 1);
+	for (const probe of probes) {
+		assert.equal(probe.file.startsWith(packageRoot), false, "the version probe must not run a binary inside the package tree");
+		assert.equal((probe.options.cwd ?? "").startsWith(packageRoot), false, "the version probe must not run with a working directory inside the package tree");
+	}
+	assert.equal(await readFile(join(packageRoot, ".gentle-ai", `v${INSTALLER_VERSION}`, "gentle-ai.exe"), "utf8"), "trusted Windows source build");
+	// The published bundle is probed the same way when the next install reuses it.
+	const reuse = await hardenedWindowsGoFixture(packageRoot);
+	assert.equal((await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: reuse.run, resolveGoExecutable: reuse.resolveGoExecutable })).installed, false);
+	const reuseProbes = reuse.calls.filter((call) => call.file !== reuse.goPath && call.arguments_.length === 1 && call.arguments_[0] === "version");
+	assert.equal(reuseProbes.length, 1);
+	for (const probe of reuseProbes) {
+		assert.equal(probe.file.startsWith(packageRoot), false, "the version probe must not run a binary inside the package tree");
+		assert.equal((probe.options.cwd ?? "").startsWith(packageRoot), false, "the version probe must not run with a working directory inside the package tree");
 	}
 });
 
@@ -923,9 +945,9 @@ test("Windows source publication restores the prior bundle after exhausting a st
 				await rename(from, to);
 			},
 		})),
-		(error: unknown) => error === stagingErrors[4],
+		(error: unknown) => error === stagingErrors[7],
 	);
-	assert.equal(stagingErrors.length, 5);
+	assert.equal(stagingErrors.length, 8);
 	assert.equal(rollbackAttempts, 2);
 	assert.equal(await readFile(join(versionDirectory, "old.txt"), "utf8"), "previous bundle");
 	assert.equal((await readdir(join(packageRoot, ".gentle-ai"))).some((entry) => entry.startsWith(`.v${INSTALLER_VERSION}.backup-`)), false);
@@ -956,9 +978,9 @@ test("Windows source publication leaves the live bundle untouched when the backu
 				await rename(from, to);
 			},
 		})),
-		(error: unknown) => error === backupErrors[4],
+		(error: unknown) => error === backupErrors[7],
 	);
-	assert.equal(backupErrors.length, 5);
+	assert.equal(backupErrors.length, 8);
 	assert.equal(await readFile(join(versionDirectory, "old.txt"), "utf8"), "previous bundle");
 	assert.equal((await readdir(join(packageRoot, ".gentle-ai"))).some((entry) => entry.startsWith(`.v${INSTALLER_VERSION}.backup-`)), false);
 });
@@ -990,9 +1012,9 @@ test("Windows source publication retains the backup when rollback retries are ex
 		})),
 		(error: unknown) => error instanceof Error
 			&& error.message === "Gentle AI bundle publication failed and rollback could not restore the prior bundle"
-			&& error.cause === rollbackErrors[4],
+			&& error.cause === rollbackErrors[7],
 	);
-	assert.equal(rollbackErrors.length, 5);
+	assert.equal(rollbackErrors.length, 8);
 	assert.equal(existsSync(versionDirectory), false);
 	const backups = (await readdir(join(packageRoot, ".gentle-ai"))).filter((entry) => entry.startsWith(`.v${INSTALLER_VERSION}.backup-`));
 	assert.equal(backups.length, 1);
@@ -1125,9 +1147,9 @@ test("Windows source install with a persistent publication lock cleans staging w
 				await rename(from, to);
 			},
 		})),
-		(error: unknown) => error === stagingErrors[4],
+		(error: unknown) => error === stagingErrors[7],
 	);
-	assert.equal(stagingErrors.length, 5);
+	assert.equal(stagingErrors.length, 8);
 	assert.equal(existsSync(join(versionDirectory, "gentle-ai.exe")), false);
 	assert.equal(existsSync(versionDirectory), false);
 	assert.deepEqual(await publicationLeftovers(packageRoot), []);

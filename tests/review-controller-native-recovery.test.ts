@@ -919,18 +919,24 @@ test("registered pristine abandonment rejects START drift at every negotiation",
 	}
 });
 
-test("registered pristine abandonment preserves the audit on cancellation and cleans a retained workspace only", async () => {
-	const cleaned: unknown[][] = [];
-	const frozen = { committedOnly: false };
-	const views = { assertWorkspaceRoot() {}, resolveWorkspaceRoot: () => process.cwd(), hasProjection: () => true, resolveProjection: () => frozen,
-		cleanupTerminal: (...args: unknown[]) => cleaned.push(args) } as unknown as CandidateViewRegistry;
-	const { calls, details } = await maintenanceRun(progress, { cancelAt: 3, views });
-	assert.equal(calls.length, 2);
-	assert.partialDeepStrictEqual(details, { outcome: "cancelled", maintenance_audit: abandoned });
-	assert.deepEqual(cleaned, [["predecessor", "abandoned", process.cwd()]]);
-	const retained = await maintenanceRun([response(reclaimOffer)], { views });
+test("registered pristine abandonment preserves the audit on cancellation and cleans a retained workspace only", async (t) => {
+	const workspaceRoot = realpathSync(mkdtempSync(join(tmpdir(), "gentle-retained-")));
+	t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceRoot, encoding: "utf8" }).trim();
+	git("init", "-q");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base");
+	const views = new CandidateViewRegistry();
+	const tree = git("rev-parse", "HEAD^{tree}");
+	views.restoreProjection("predecessor", workspaceRoot, git("rev-parse", "HEAD"), tree, tree, []);
+	const extra = { workspaceRoot };
+	const retained = await maintenanceRun([response(reclaimOffer)], { views, extra });
 	assert.equal(retained.calls.length, 1);
 	assert.equal(retained.details?.outcome, "blocked");
+	assert.equal(views.hasProjection("predecessor", workspaceRoot), true);
+	const { calls, details } = await maintenanceRun(progress, { cancelAt: 3, views, extra });
+	assert.equal(calls.length, 2);
+	assert.partialDeepStrictEqual(details, { outcome: "cancelled", maintenance_audit: abandoned });
+	assert.equal(views.hasProjection("predecessor", workspaceRoot), false);
 });
 
 const throughRechecks = [response(offer), technicalHelp, response(offer), response(offer)];

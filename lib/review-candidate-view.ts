@@ -1773,6 +1773,8 @@ export class CandidateViewRegistry {
 	cleanupTerminal(lineageId: string, state: string, contributorRoot?: string): void {
 		if (state !== "approved" && state !== "escalated" && state !== "abandoned") return;
 		const key = this.uniqueKey(this.lineages, lineageId, contributorRoot);
+		// A restored workspace can have a projection without a live view.
+		if (key === undefined && state === "abandoned" && contributorRoot !== undefined) return this.consumeProjection(lineageId, contributorRoot);
 		const token = key === undefined ? undefined : this.lineages.get(key);
 		if (token) this.cleanup(token);
 		if (state !== "approved" && key !== undefined) this.projections.delete(key);

@@ -302,7 +302,9 @@ export class DesktopVoiceBridge {
 		// Installation can publish the model before staging cleanup finishes.
 		// A newer take owns the error field, even after it has stopped.
 		const take = this.takeSequence;
-		if ((await this.status()).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
+		// The engine checked here is the one installed, even if another is chosen meanwhile.
+		const engine = readVoiceEngine({ env: this.options.env }).id;
+		if ((await this.status(engine)).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
 		if (this.installTask) return { ok: false, error: VOICE_ERRORS.already_installing };
 		const onProgress = (progress: VoiceInstallProgress) => {
 			this.installProgress = { done_bytes: progress.overallReceivedBytes, total_bytes: progress.overallTotalBytes };
@@ -313,7 +315,7 @@ export class DesktopVoiceBridge {
 			}
 		};
 		const common = { voiceHome: this.options.voiceHome, env: this.options.env, onProgress };
-		const manifest = VOICE_ENGINE_MODELS[readVoiceEngine({ env: this.options.env }).id];
+		const manifest = VOICE_ENGINE_MODELS[engine];
 		const task = (async () => {
 			await (this.options.installRuntime ?? installVoiceRuntime)({ ...common, target });
 			await (this.options.installModel ?? installVoiceModel)({ ...common, manifest });

@@ -809,6 +809,7 @@ test("the chosen engine is the one checked, installed and dictated with, and nev
 	const manifests: Array<string | undefined> = [];
 	const sessions: FakeSession[] = [];
 	let tinyInstalled = false;
+	let gate = Promise.resolve();
 	const component = (kind: "model" | "runtime", installed: boolean) => ({ kind, state: installed ? "installed" as const : "missing" as const, path: "/voice" });
 	const bridge = new DesktopVoiceBridge({
 		probe: () => ({ platform: "win32", arch: "x64" }),
@@ -817,6 +818,7 @@ test("the chosen engine is the one checked, installed and dictated with, and nev
 		listMicrophones: async () => [],
 		readStatus: async (options) => {
 			checked.push(options?.model?.id);
+			await gate;
 			return { voiceHome: "/voice", model: component("model", options?.model === PARAKEET_MODEL_MANIFEST || tinyInstalled), runtime: component("runtime", true) };
 		},
 		installRuntime: async () => ({ kind: "runtime", path: "/voice", alreadyInstalled: true }),
@@ -853,6 +855,19 @@ test("the chosen engine is the one checked, installed and dictated with, and nev
 	okData(await ask("voice_install"));
 	await settle();
 	assert.equal(okData(await ask("voice_status")).installed, true);
+
+	// An install is for the engine it checked, even if another is chosen meanwhile.
+	tinyInstalled = false;
+	const check = deferred<void>();
+	gate = check.promise;
+	const install = ask("voice_install");
+	await settle();
+	gate = Promise.resolve();
+	okData(await ask("voice_set_settings", { engine: { id: "parakeet" } }));
+	check.resolve();
+	okData(await install);
+	await settle();
+	assert.deepEqual(manifests, Array(3).fill(TINYASR_MODEL_MANIFEST.id));
 	bridge.reset();
 });
 

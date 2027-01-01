@@ -1,5 +1,7 @@
 /** Host orchestration of one ordinary native review. All authority stays in the existing facade. */
 export type ReviewCoordinatorTool = "gentle_review" | "gentle_review_capture" | "gentle_review_capture_group";
+import { isDeepStrictEqual } from "node:util";
+import type { ReviewReplacement } from "./native-review-cli.ts";
 import { decodeAgentRiskEscalation, type AgentRiskEscalation } from "./review-risk-assessment.ts";
 import { technicalRecoveryOffer, type TechnicalRecoveryOffer } from "./review-integration-v2.ts";
 type Body = Record<string, unknown>;
@@ -175,7 +177,7 @@ export interface ReviewSuccessorBinding {
 export interface ReviewCoordinatorDeps {
 	/** Private native preflight. Undefined means this route has no maintenance capability. */
 	maintenance?(lineage: string, binding?: string): Promise<Body | undefined>;
-	invoke(tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding): Promise<Body>;
+	invoke(tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding, replacement?: ReviewReplacement): Promise<Body>;
 	/**
 	 * True to continue past an informational reviewer-run forecast: after the
 	 * host displayed all of it, or when the host has no display and the forecast
@@ -208,7 +210,9 @@ export function parseReviewCoordinatorInput(value: unknown): ReviewCoordinatorIn
 
 /** Follow bounded native continuations while retaining informational reviewer facts. */
 export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinatorDeps): Promise<Body> {
- const input = parseReviewCoordinatorInput(value);
+ let input = parseReviewCoordinatorInput(value);
+ let replacement: ReviewReplacement | undefined;
+ let maintenanceAudit: Body | undefined;
  const now = deps.now ?? (() => performance.now());
  const began = now();
  const steps: Body[] = [];
@@ -257,7 +261,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  const invoke = async (tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding) => {
   checkCancelled();
   const start = now();
-  const result = await deps.invoke(tool, { ...workspace, ...parameters }, successor);
+  const result = await deps.invoke(tool, { ...workspace, ...parameters }, successor, replacement);
   if (result.outcome === "reviewer-model-run-forecast") forecasts.push(structuredClone(result));
   if (tool !== "gentle_review" && result.outcome !== "reviewer-model-run-forecast") {
    // Informational snapshots only: never route or total SDK cost from these.
@@ -288,6 +292,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
    ...(closureValidatorEvidence !== undefined ? { targeted_validator_evidence: closureValidatorEvidence.value } : {}),
   ...(closureFindings !== undefined && closureClaims !== undefined ? { advisory_finding_claims: closureClaims.value, ...closureClaimMarks } : {}),
   ...structuredClone(correctionKeys),
+  ...(maintenanceAudit && { maintenance_audit: maintenanceAudit }),
   ...(recoveryPredecessor === undefined ? {} : { recovery_predecessor: recoveryPredecessor }),
   ...structuredClone(nonBlockingKeys),
   ...(outcome === "selection-required" ? { resume_input: resumeInput } : {}),
@@ -295,16 +300,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  const status = () => invoke("gentle_review", { operation: "status", lineageId: lineage, ...selectorInput });
  const drive = async (): Promise<Body> => {
  let details: Body;
- if (lineage === undefined) {
-  // The same escalate reaches assess and START (never inspect: the provider accepts it only on a fresh-START preflight) so the frozen tier and consent read high.
-  const assessInput = input.escalate === undefined ? selectorInput : { input: JSON.stringify({ ...selector, escalate: input.escalate }) };
-  const assessment = await invoke("gentle_review", { operation: "assess", ...assessInput });
-  if (assessment.reviewDue === false && input.requestContextPath !== undefined) return finish("request-context-requires-fresh-review", assessment);
-  if (assessment.reviewDue !== true) return finish(assessment.reviewDue === false ? "not-due" : "assessment-unavailable", assessment);
-  details = await invoke("gentle_review", { operation: "inspect", ...selectorInput,
-   ...(input.untrackedScope === undefined ? {} : { untrackedScope: input.untrackedScope }),
-   ...(input.intendedUntracked === undefined ? {} : { intendedUntracked: input.intendedUntracked }) });
- } else {
+ if (lineage !== undefined) {
   // Probe only the initial unscoped resume, never a successor, capture or STOP.
   if (deps.maintenance && input.baseRef === undefined && input.untrackedScope === undefined
    && input.lenses === undefined && input.escalate === undefined && input.requestContextPath === undefined) {
@@ -312,20 +308,38 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
    const offer = await deps.maintenance(lineage);
    checkCancelled();
    if (offer !== undefined && offer.operation !== "none") {
-    if (offer.operation !== "review.reclaim" || offer.lineage_id !== lineage || !nonempty(offer.binding)) return finish("blocked", offer);
+    if ((offer.operation !== "review.reclaim" && offer.operation !== "review.abandon") || offer.lineage_id !== lineage || !nonempty(offer.binding)) return finish("blocked", offer);
     maintenanceAttempted = true;
     const committed = await deps.maintenance(lineage, offer.binding);
-    checkCancelled();
     if (committed?.operation !== offer.operation || committed.lineage_id !== lineage || committed.binding !== offer.binding
-     || record(committed.record).status !== "committed") return finish("blocked", committed ?? offer);
+     || record(committed.record).status !== "committed" || !isDeepStrictEqual(committed.replacement, offer.replacement)) return finish("blocked", committed ?? offer);
+    maintenanceAudit = committed;
+    checkCancelled();
+    if (committed.cleanup !== undefined) return finish("blocked", committed);
     const progress = await deps.maintenance(lineage);
     checkCancelled();
     if (progress?.operation !== "none" || progress.lineage_id !== lineage || progress.binding !== "") {
      return finish("blocked", { audit: committed, outcome: "maintenance-progress-unverified" });
     }
-    return finish("quarantined", committed);
+    if (offer.operation === "review.reclaim") return finish("quarantined", committed);
+    replacement = offer.replacement as ReviewReplacement;
+    target = replacement.target_identity;
+    lineage = undefined;
+    input = { ...input, escalate: replacement.escalate, ...(replacement.lenses_reason && { lenses: replacement.lenses, lensesReason: replacement.lenses_reason }) };
    }
   }
+ }
+ if (lineage === undefined) {
+  // Forward the same escalation to assessment and START; replacement INSPECT also verifies the frozen offer.
+  const assessInput = input.escalate === undefined ? selectorInput : { input: JSON.stringify({ ...selector, escalate: input.escalate }) };
+  const assessment = await invoke("gentle_review", { operation: "assess", ...assessInput });
+  if (replacement && (assessment.reviewDue !== true || record(assessment.candidate).kind !== "current-changes")) return finish("blocked", assessment);
+  if (assessment.reviewDue === false && input.requestContextPath !== undefined) return finish("request-context-requires-fresh-review", assessment);
+  if (assessment.reviewDue !== true) return finish(assessment.reviewDue === false ? "not-due" : "assessment-unavailable", assessment);
+  details = await invoke("gentle_review", { operation: "inspect", ...selectorInput,
+   ...(input.untrackedScope === undefined ? {} : { untrackedScope: input.untrackedScope }),
+   ...(input.intendedUntracked === undefined ? {} : { intendedUntracked: input.intendedUntracked }) });
+ } else {
   details = await status();
  }
  for (let count = 0; count < 24; count++) {
@@ -333,6 +347,15 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   // reason codes never participate in host decisions.
   checkCancelled();
   const native = record(details.result);
+  if (replacement) {
+   const binding = record(record(record(native.next_transition).execute).binding);
+   if (native.target_identity !== target || record(native.projection).kind !== "current-changes" || record(native.projection).projection !== "workspace" || (started
+    ? native.applicability !== "current_target" || record(native.authority).lineage_id !== lineage
+     || native.authority_target_identity !== undefined && native.authority_target_identity !== target
+    : native.authority !== undefined || native.lineage_id !== undefined || native.action !== "start" || native.applicability !== "unrelated"
+     || record(native.next_transition).kind !== "execute" || record(record(native.next_transition).execute).operation !== "review.start"
+     || binding.lineage_id !== replacement.lineage_id || binding.target_identity !== target)) return finish("blocked", details);
+  }
   const offeredLineage = native.lineage_id ?? record(native.authority).lineage_id;
   if (nonempty(offeredLineage)) {
    if (input.requestContextPath !== undefined && !started) return finish("request-context-requires-fresh-review", details);
@@ -411,9 +434,9 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
     if (details.outcome === "native-review-consent-required") return finish("consent-required", details);
     const issued = record(details.result).lineage_id;
     if (!nonempty(issued)) return finish("blocked", details);
-    if (successor !== undefined) {
+    if (successor !== undefined || replacement) {
      const next = record(record(details.result).next_transition);
-     if (issued !== successor.lineageId || next.kind !== "execute" || record(next.execute).operation !== "review.status") return finish("blocked", details);
+     if (issued !== (successor?.lineageId ?? replacement?.lineage_id) || next.kind !== "execute" || record(next.execute).operation !== "review.status") return finish("blocked", details);
     }
     lineage = issued;
    } else if (operation === "review.acknowledge-approved") {
@@ -521,6 +544,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   // that a facade wait rejects with); any other error is a real failure.
   const abort = deps.signal?.aborted === true
    && ((error instanceof Error || error instanceof DOMException) && error.name === "AbortError" || error === deps.signal.reason);
+  if (maintenanceAudit && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "maintenance-continuation-interrupted" });
   if (pendingCapture === undefined || !abort) throw error;
   // The capture's status ("closed") and state ("approved") describe the
   // capture, not the run, which is neither closed nor acknowledged: drop them.

@@ -339,9 +339,9 @@ function recoveryStatus(options: {
 	} as unknown as import("../lib/review-integration-v2.ts").ReviewStatusV3;
 }
 
-function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli, name = "gentle_review") {
+function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli, name = "gentle_review", views: CandidateViewRegistry | null = null) {
 	const tools = new Map<string, { execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }>();
-	createGentleAiExtension({ nativeReviewCli, ...(name === "gentle_review_run" ? { processEnv: { GENTLE_AI_TELEMETRY: "0" }, candidateViews: null } : {}) })({
+	createGentleAiExtension({ nativeReviewCli, ...(name === "gentle_review_run" ? { processEnv: { GENTLE_AI_TELEMETRY: "0" }, candidateViews: views } : {}) })({
 		on() {},
 		registerTool(definition: { name: string; execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }) { tools.set(definition.name, definition); },
 		registerCommand() {},
@@ -730,7 +730,7 @@ const audit = { schema: "gentle-ai.review-reclaim-record/v1", status: "committed
 const reclaimed = { ...reclaimOffer, record: audit };
 const legacy = { stdout: "", stderr: 'Error: unknown review command "maintenance"\n', exitCode: 1 };
 
-async function maintenanceRun(results: QueuedResult[], options: { offAt?: number; cancelAt?: number; extra?: object } = {}) {
+async function maintenanceRun(results: QueuedResult[], options: { offAt?: number; offAfterCalls?: number; cancelAt?: number; extra?: object; views?: CandidateViewRegistry } = {}) {
 	const queue = queuedAdapter(results);
 	const native = client(queue.adapter);
 	const controller = new AbortController();
@@ -738,11 +738,11 @@ async function maintenanceRun(results: QueuedResult[], options: { offAt?: number
 	native.reviewMode = async () => {
 		gates++;
 		if (gates === options.cancelAt) controller.abort();
-		return { operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: gates === options.offAt ? "off" : "on", source: "global" } };
+		return { operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: gates === options.offAt || queue.calls.length === options.offAfterCalls ? "off" : "on", source: "global" } };
 	};
-	const run = registeredController(native, "gentle_review_run");
+	const run = registeredController(native, "gentle_review_run", options.views);
 	const promise = run.execute("r", { lineageId: "predecessor", ...options.extra }, controller.signal, undefined, headless);
-	if (options.cancelAt) {
+	if (options.cancelAt === 2) {
 		await assert.rejects(promise, { name: "AbortError" });
 		return { calls: queue.calls, details: undefined };
 	}
@@ -813,6 +813,126 @@ const receipt = { operation: "review/recover", lineage_id: "successor", target_i
 	recovery: { predecessor_lineage_id: "predecessor", predecessor_revision: SHA, disposition: "invalidated" } };
 const successorStatus = { ...offer, action: "stop", action_disposition: undefined, authority: { ...offer.authority, state: "reviewing", lineage_id: "successor", revision: SHA2 },
 	next_transition: { kind: "stop", reason_code: "native_stop_required" } };
+const replacement = { predecessor_revision: SHA, predecessor_target_identity: SHA2, lineage_id: "successor",
+	target_identity: offer.target_identity, lenses: ["review-risk"], lenses_reason: "scope" };
+const abandon = { ...reclaimOffer, operation: "review.abandon", replacement };
+const abandonment = { schema: "gentle-ai.review-pristine-maintenance/v1", lineage_id: "predecessor", revision: SHA,
+	snapshot_identity: SHA2, discarded_work: { captured_lens_results: [], findings_present: false } };
+const abandoned = { ...abandon, record: { ...audit, reason: "pristine_maintenance", residue: ["review-state.json"], abandonment } };
+const progress = [response(abandon), response(abandoned), response(maintenanceNone)];
+const due = response({ schema: "gentle-ai.review-assessment/v1", risk: "high", reasons: [], changed_paths: 1, changed_lines: 1,
+	candidate: { kind: "current-changes" }, review_due: true, review_due_reason: "high_risk" });
+const rows = (items: string[][]) => items.map(([name, value]) => ({ name, value, token: `--${name}=${value}` }));
+const contract = ["contract", "gentle-ai.review-integration/v2"], workspace = ["projection", "workspace"];
+const startArgs = rows([["cwd", process.cwd()], contract, ["target", replacement.target_identity], workspace, ["lineage", "successor"],
+	["agent", "pi"], ["consent", "relay"], ["lenses", "review-risk"], ["lenses-reason", "scope"]]);
+const ready = { ...offer, authority: undefined, frozen: undefined, applicability: "unrelated", action: "start", action_disposition: undefined,
+	replayability: "not_replayable", next_transition: { kind: "execute", reason_code: "review_start_required", execute: {
+		operation: "review.start", arguments: startArgs, preconditions: [], binding: { lineage_id: "successor", target_identity: offer.target_identity } } } };
+const fresh = response(ready);
+
+function createdStart() {
+	const start = JSON.parse(readFileSync(new URL("./fixtures/devbinary/start-v3-consent-granted.captured.json", import.meta.url), "utf8"));
+	start.schema = "gentle-ai.review-integration.start/v4";
+	start.lineage_id = "successor";
+	start.repository_context.target_identity = offer.target_identity;
+	start.selected_lenses = replacement.lenses;
+	start.artifact_subjects = start.artifact_subjects.slice(0, 1);
+	Object.assign(start.artifact_subjects[0], { target_identity: offer.target_identity, lineage_id: "successor" });
+	start.next_transition = { kind: "execute", reason_code: "review_status_required", execute: { operation: "review.status",
+		arguments: rows([contract, ["next-transition", "true"], ["lineage", "successor"], ["agent", "pi"], workspace]),
+		selector_arguments: rows([workspace]), preconditions: [], binding: { target_identity: offer.target_identity } } };
+	return response(start);
+}
+
+test("registered pristine abandonment replaces once with frozen settings and keeps the audit", async () => {
+	for (const [next, outcome] of [[successorStatus, "stopped"], [ready, "blocked"], [recoveryOffer("successor", SHA2, "third"), "blocked"]] as const) {
+		const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh, createdStart(), response(next)]);
+		assert.deepEqual(calls.map(call => call.arguments[1]), ["maintenance", "maintenance", "maintenance", "assess", "status", "status", "status", "status", "start", "status"], JSON.stringify(details));
+		assert.deepEqual(calls[8]?.arguments, ["review", "start", ...startArgs.map(row => row.token)]);
+		assert.partialDeepStrictEqual(details, { outcome, lineage_id: "successor", maintenance_audit: abandoned });
+	}
+});
+
+test("registered pristine abandonment relays only matching record-only failure evidence and never starts", async () => {
+	for (const [status, exitCode] of [["prepared", 1], ["committed", 1], ["committed", 0]] as const) {
+		const partial = { ...reclaimOffer, operation: "review.abandon", record: { ...abandoned.record, status } };
+		const { calls, details } = await maintenanceRun([response(abandon), { ...response(partial), exitCode }]);
+		assert.equal(calls.length, 2);
+		assert.partialDeepStrictEqual(details, { outcome: "blocked", result: { mutation_outcome: "unknown", audit: partial } });
+	}
+});
+
+test("registered pristine abandonment keeps default lens selection and escalates the fresh assessment and START", async () => {
+	const settings = { ...replacement, lenses_reason: "", escalate: { item: 2, reason: "authority" } };
+	const args = startArgs.slice(0, -2);
+	const status = (tokens: typeof args) => response({ ...ready, next_transition: { ...ready.next_transition, execute: { ...ready.next_transition.execute, arguments: tokens } } });
+	const escalated = [...args, ...rows([["escalate-item", "2"], ["escalate-reason", "authority"]])];
+	const pair = [status(args), status(escalated)];
+	const { calls, details } = await maintenanceRun([response({ ...abandon, replacement: settings }), response({ ...abandoned, replacement: settings }),
+		response(maintenanceNone), due, fresh, ...pair, ...pair, ...pair, createdStart(), response(successorStatus)]);
+	assert.equal(details?.outcome, "stopped");
+	assert.ok(calls[3]?.arguments.includes("authority"));
+	assert.deepEqual(calls[11]?.arguments, ["review", "start", ...escalated.map(row => row.token)]);
+	assert.ok(calls.every(call => !call.arguments.includes("--lenses")));
+});
+
+test("registered pristine abandonment refuses malformed, uncertain and repeated evidence", async () => {
+	for (const results of [
+		...[{ lineage_id: "predecessor" }, { lenses: ["review-other"] }, { escalate: { item: 0 } }, { escalate: { item: 2, reason: "x\0y" } }, { base_ref: "main" }].map(change =>
+			[response({ ...abandon, replacement: { ...replacement, ...change } })]),
+		[response(abandon), response({ ...abandoned, replacement: { ...replacement, lenses_reason: "other" } })],
+		...[{ revision: SHA2 }, { snapshot_identity: SHA }, { discarded_work: { ...abandonment.discarded_work, findings_present: true } }].map(change =>
+			[response(abandon), response({ ...abandoned, record: { ...abandoned.record, abandonment: { ...abandonment, ...change } } })]),
+		[response(abandon), response(abandoned), response(abandon)],
+	]) {
+		const { calls, details } = await maintenanceRun(results);
+		assert.equal(details?.outcome, "blocked");
+		assert.equal(calls.length, results.length);
+	}
+});
+
+test("registered pristine abandonment refuses a committed selector in the replacement START receipt", async () => {
+	const result = JSON.parse(createdStart().stdout);
+	const execute = result.next_transition.execute;
+	execute.selector_arguments = rows([["base-ref", result.base_tree], ["committed-only", "true"]]);
+	execute.arguments = [...execute.arguments.slice(0, -1), ...execute.selector_arguments];
+	const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh, response(result), response(successorStatus)]);
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+	assert.equal(calls.filter(call => call.arguments[1] === "start").length, 1);
+});
+
+test("registered pristine abandonment checks mode after the final START negotiation", async () => {
+	const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh], { offAfterCalls: 8 });
+	assert.equal(calls.length, 8);
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+});
+
+test("registered pristine abandonment rejects START drift at every negotiation", async () => {
+	for (const index of [0, 1, 2]) for (const change of [{ binding: { target_identity: offer.target_identity } },
+		{ arguments: startArgs.slice(0, -2) }, { arguments: startArgs.map(row => row.name === "lineage" ? { ...row, token: "--lineage=other" } : row) },
+		{ arguments: [...startArgs, ...rows([["base-ref", "main"]])] }]) {
+		const drift = response({ ...ready, next_transition: { ...ready.next_transition, execute: { ...ready.next_transition.execute, ...change } } });
+		const { calls, details } = await maintenanceRun([...progress, due, fresh, ...Array(index).fill(fresh), drift]);
+		assert.equal(calls.length, 6 + index);
+		assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+	}
+});
+
+test("registered pristine abandonment preserves the audit on cancellation and cleans a retained workspace only", async () => {
+	const cleaned: unknown[][] = [];
+	const frozen = { committedOnly: false };
+	const views = { assertWorkspaceRoot() {}, resolveWorkspaceRoot: () => process.cwd(), hasProjection: () => true, resolveProjection: () => frozen,
+		cleanupTerminal: (...args: unknown[]) => cleaned.push(args) } as unknown as CandidateViewRegistry;
+	const { calls, details } = await maintenanceRun(progress, { cancelAt: 3, views });
+	assert.equal(calls.length, 2);
+	assert.partialDeepStrictEqual(details, { outcome: "cancelled", maintenance_audit: abandoned });
+	assert.deepEqual(cleaned, [["predecessor", "abandoned", process.cwd()]]);
+	const retained = await maintenanceRun([response(reclaimOffer)], { views });
+	assert.equal(retained.calls.length, 1);
+	assert.equal(retained.details?.outcome, "blocked");
+});
+
 const throughRechecks = [response(offer), technicalHelp, response(offer), response(offer)];
 
 test("registered run follows only the committed technical RECOVER successor without prompting", async () => {

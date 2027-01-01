@@ -15,7 +15,7 @@ const VERSION = 1;
 const ZOOM_STEP = { in: 1.25, out: 0.8 };
 
 export function init(ctx) {
-	const { win, store, i18n, actions } = ctx;
+	const { win, store, i18n, actions, ui } = ctx;
 	const { state } = store;
 	const offered = win.gentleDesignHost;
 	const host = offered && offered.version === VERSION && typeof offered.send === "function" ? offered : null;
@@ -110,6 +110,8 @@ export function init(ctx) {
 			clearPicked();
 			selecting = tool === "select";
 			actions.setCommenting(tool === "select" || tool === "comment");
+			// Comment mode's hint is about the comment box.
+			if (selecting) ui.setStatus("", false);
 		},
 		/** The host let go of the picked element: its label was sent or removed. */
 		clear: clearPicked,

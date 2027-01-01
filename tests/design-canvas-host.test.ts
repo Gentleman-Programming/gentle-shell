@@ -56,6 +56,7 @@ test("in select mode a clicked element goes to the host and opens no comment box
 	popover.hidden = true;
 	await command({ type: "tool", tool: "select" });
 	assert.equal(state().tool, "select");
+	assert.equal(state().status.text, "", "nothing about comments: the element goes to the chat");
 	assert.equal(posted(canvas).filter((message) => message.type === "gd:mode").at(-1).enabled, true);
 	pick(canvas);
 	assert.deepEqual(messages.filter((message) => message.type === "pick"), [{ type: "pick", slug: "alpha", file: "01-a.html", title: "First", selector: "main > button", excerpt: "Save", viewport: null }]);

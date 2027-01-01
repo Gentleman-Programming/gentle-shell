@@ -297,3 +297,25 @@ test("the comment box names an element without text by what it is, not by its wh
 	const target = canvas.document.getElementById("gd-popover-target");
 	assert.deepEqual([target.textContent, target.title], ["First · svg.bike", "01-a.html · body > main > svg.bike"]);
 });
+
+test("+, - and 0 zoom with the focus on anything of the canvas, but not while typing; the arrows stay the canvas's own", async () => {
+	const { canvas } = await hosted();
+	const scale = () => canvas.world.style.transform;
+	const press = (key: string, target: unknown) => {
+		const event = { key, target, shiftKey: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+		for (const listener of canvas.viewport.listeners.get("keydown") ?? []) listener(event);
+		return event.defaultPrevented;
+	};
+	const { shield } = canvas.boards[0];
+	Object.defineProperty(canvas.world, "offsetWidth", { get: () => 800 });
+	Object.defineProperty(canvas.world, "offsetHeight", { get: () => 600 });
+	press("0", canvas.viewport);
+	const fitted = scale();
+	assert.equal(press("+", shield), true);
+	assert.notEqual(scale(), fitted);
+	assert.equal(press("0", shield), true);
+	assert.equal(scale(), fitted);
+	assert.equal(press("-", canvas.document.createElement("textarea")), false);
+	assert.equal(press("ArrowLeft", shield), false);
+	assert.equal(scale(), fitted);
+});

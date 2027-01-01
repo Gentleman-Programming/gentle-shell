@@ -22,11 +22,15 @@ function checksum(key: string, state: unknown): string {
 	return createHash("sha256").update(JSON.stringify({ key, state })).digest("hex");
 }
 
+// The parent and other programs are done reading in milliseconds: wait for
+// them for less than a second, 20 ms at a time.
+const READ_ATTEMPTS = 25;
+
 function publish(path: string, key: string, state: ChildJobState | null): void {
 	const text = JSON.stringify({ key, state, checksum: checksum(key, state) });
 	// Mirror the current reservation, not the previous (possibly idle) state.
-	publishJobFile(path, text);
-	publishJobFile(path + ".bak", text);
+	publishJobFile(path, text, READ_ATTEMPTS);
+	publishJobFile(path + ".bak", text, READ_ATTEMPTS);
 }
 
 function readCopy(path: string, key: string, legacy: boolean): ChildJobState | undefined {

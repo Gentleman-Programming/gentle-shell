@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { after } from "node:test";
 import test from "node:test";
+import fs from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -286,14 +289,36 @@ test("durable job: a task goes on when its record is being read as its session p
 	let reader: number | undefined;
 	const h = build(child, () => { reader = openSync(join(dir, readdirSync(dir).find((name) => name.endsWith(".json"))!), "r"); });
 	const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: dir });
+	const waits = t.mock.method(Atomics, "wait");
 	for (let turn = 0; turn < 200 && !h.store.get(task.id)?.sessionPath; turn += 1) await tick();
 	assert.equal(h.store.get(task.id)?.sessionPath, "/sessions/child.jsonl");
+	assert.equal(waits.mock.callCount(), 0, "the app never freezes for this");
 	assert.notEqual(reader, undefined);
 	closeSync(reader!);
 	for (let wait = 0; wait < 100 && !(await loadStoredTask(dir, task.id))?.task.sessionPath; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
 	assert.equal((await loadStoredTask(dir, task.id))?.task.sessionPath, "/sessions/child.jsonl");
 	assert.deepEqual(child.killed, []);
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+});
+
+test("durable job: a task whose session path cannot be saved is stopped", async t => {
+	const jobs = fakeJobShell();
+	t.after(jobs.cleanup);
+	const child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false });
+	const full = () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+	const h = build(child, () => {
+		t.mock.method(fs, "renameSync", full);
+		t.mock.method(promises, "rename", async () => full());
+		syncBuiltinESMExports();
+	});
+	const task = h.runner.run({ ...request(jobs.dir, { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" }), jobHistoryDir: historyDir(jobs.dir) });
+	for (let wait = 0; wait < 100 && !child.killed.length; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	child.exit(0, "SIGTERM");
+	for (let turn = 0; turn < 200 && h.store.get(task.id)?.status === TASK_STATUS.RUNNING; turn += 1) await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+	assert.match(h.store.get(task.id)?.error ?? "", /could not persist child session path/);
 });
 
 test("durable job: a task recorded on admission starts although its record is being read", async t => {

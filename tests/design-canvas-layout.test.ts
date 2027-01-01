@@ -55,8 +55,8 @@ function keyAt(canvas: Canvas, type: "keydown" | "keyup", key: string, target: F
 
 // ---- where the boards sit (S3)
 
-test("without layout.json the artboards sit in a row, 80 px apart and top-aligned, the system board first", async () => {
-	const canvas = await loadLayout(SYSTEM_REPLY);
+test("a saved row sits 80 px apart and top-aligned, the system board first", async () => {
+	const canvas = await loadLayout({ ...SYSTEM_REPLY, [LAYOUT_URL]: { layout: { arrangement: "row", positions: {} } } });
 	assert.ok(canvas.fetched.includes(LAYOUT_URL), "the canvas asks for the saved layout");
 	assert.deepEqual(canvas.world.children.map(placed), [["0px", "0px"], ["880px", "0px"], ["1360px", "0px"]]);
 	assert.deepEqual(worldBox(canvas), ["1760px", "600px"], "the world is as big as the boards' bounds");
@@ -710,9 +710,9 @@ test("Row, Column and Grid arrange every artboard with 80 px between them, save 
 	assert.deepEqual(worldBox(canvas), ["800px", "2020px"]);
 	assert.deepEqual(pressedArrangements(canvas), ["false", "true", "false"]);
 	assert.deepEqual(layoutPosts(canvas).at(-1)!.body, { arrangement: "column", positions: positionsOf(column) });
-	// Fit shows the whole column: 604 / 2020 of the 700 px viewport, 48 px from the top.
-	assert.equal(canvas.zoomLevel.textContent, "30%");
-	assert.match(canvas.world.style.transform, /^translate\([\d.]+px, 48px\) scale\(0\.29900990099/);
+	// Fit shows the whole column: 644 / 2020 of the 700 px viewport, 28 px from the top.
+	assert.equal(canvas.zoomLevel.textContent, "32%");
+	assert.match(canvas.world.style.transform, /^translate\([\d.]+px, 28px\) scale\(0\.31881188118/);
 	// Row: side by side, top-aligned.
 	await arrange("gd-arrange-row");
 	const row = [[0, 0], [880, 0], [1360, 0], [1640, 0], [2020, 0]];
@@ -722,7 +722,7 @@ test("Row, Column and Grid arrange every artboard with 80 px between them, save 
 	// After an arrangement each artboard can still be moved by hand: the layout becomes free and the others stay.
 	await arrange("gd-arrange-column");
 	await dragFrom(boardTitle(canvas.world.children[2]), [300, 300], [[330, 300]]);
-	assert.deepEqual(layoutPosts(canvas).at(-1)!.body, { arrangement: "free", positions: positionsOf([[0, 0], [0, 680], [100, 1060], [0, 1640], [0, 1820]]) });
+	assert.deepEqual(layoutPosts(canvas).at(-1)!.body, { arrangement: "free", positions: positionsOf([[0, 0], [0, 680], [94, 1060], [0, 1640], [0, 1820]]) });
 	assert.deepEqual(pressedArrangements(canvas), ["false", "false", "false"]);
 });
 

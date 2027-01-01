@@ -104,8 +104,12 @@ export function init(ctx) {
 		if (!keep) actions.hideInspector();
 		const viewport = els.viewport.getBoundingClientRect();
 		const { width, height } = actions.focusSize(board);
-		// The label above the frame wraps at the frame's width: apply the width before measuring it.
+		const all = state.size.kind === "all";
+		// Screen pixels per artboard pixel: 1 when it fits beside the margins.
+		const zoom = all ? 1 : Math.min(1, (viewport.width - FOCUS_MARGIN * 2) / width);
+		// The label above the frame wraps at the frame's width, at its size on screen: apply both before measuring it.
 		setFrameSize(board, width, board.viewHeight);
+		els.world.style.setProperty("--gd-focus-label", String(1 / zoom));
 		// Layout offsets inside the world ignore its transform, so re-centering is idempotent
 		// (a scaled bounding rect carries sub-pixel error that shifted the board by 1 px). The artboard
 		// sits where the layout put it, and its frame box below its label, inside it.
@@ -113,9 +117,6 @@ export function init(ctx) {
 		const left = board.wrapper.offsetLeft + box.offsetLeft;
 		const top = board.wrapper.offsetTop + box.offsetTop;
 		const labelSpace = box.offsetTop;
-		const all = state.size.kind === "all";
-		// Screen pixels per artboard pixel: 1 when it fits beside the margins.
-		const zoom = all ? 1 : Math.min(1, (viewport.width - FOCUS_MARGIN * 2) / width);
 		const minTop = FOCUS_MARGIN + labelSpace * zoom;
 		const available = viewport.height - minTop - BACK_SPACE;
 		const tall = all || height * zoom > available;
@@ -179,6 +180,9 @@ export function init(ctx) {
 		setHoverBoard(null);
 		actions.selectBoard(null);
 		store.setFocus({ focus: board, size: DESKTOP });
+		// The label shows whole in focus mode: centerFocus measures it.
+		for (const candidate of allBoards()) candidate.wrapper.classList.toggle("gd-focus-board", candidate === board);
+		actions.glide();
 		centerFocus();
 		applyFocusState();
 		board.frame.focus();
@@ -192,8 +196,11 @@ export function init(ctx) {
 		store.setFocus({ savedPanel: null });
 		if (state.savedView) store.setView(state.savedView);
 		store.setFocus({ savedView: null });
+		actions.glide();
 		actions.applyView();
 		applyFocusState();
+		// The label of the artboard left takes its room in the overview again.
+		actions.boardsResized();
 		els.viewport.focus();
 	}
 

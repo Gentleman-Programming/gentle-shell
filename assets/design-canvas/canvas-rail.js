@@ -82,7 +82,7 @@ export function init(ctx) {
 	const SHORTCUTS = [
 		{ id: "navigate", key: "v", run: () => actions.setCommenting(false) },
 		{ id: "comment", key: "c", run: () => actions.setCommenting(true) },
-		{ id: "fit", key: "f", run: () => actions.fit() },
+		{ id: "fit", key: "f", run: () => actions.showAll() },
 		{ id: "panel", key: "]", run: () => actions.setPanel(els.panel.hidden) },
 		{ id: "minimap", key: "m", run: () => actions.toggleMinimap() },
 		{ id: "help", key: "?", run: () => openShortcuts() },
@@ -285,7 +285,7 @@ export function init(ctx) {
 	}
 
 	els.toolNavigate.addEventListener("click", () => actions.setCommenting(false));
-	els.railFit.addEventListener("click", () => actions.fit());
+	els.railFit.addEventListener("click", () => actions.showAll());
 
 	// The browser closes the modal list on Esc too (not while a Change waits: that Esc only cancels the wait).
 	els.shortcuts.addEventListener("close", stopKeyWait);

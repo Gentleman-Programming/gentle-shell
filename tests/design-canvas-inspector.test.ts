@@ -49,6 +49,7 @@ function loadInspector({ fonts = false, name = "" } = {}) {
 		documentElement,
 		body: makeNode(),
 		scrollingElement: scrolling,
+		adoptedStyleSheets: [] as Array<{ css: string; disabled: boolean }>,
 		createElement: () => {
 			const node = makeNode();
 			created.push(node);
@@ -70,6 +71,11 @@ function loadInspector({ fonts = false, name = "" } = {}) {
 	const context: Record<string, any> = {
 		setTimeout: (callback: () => void, ms = 0) => timeouts.push({ callback, ms, done: false }),
 		clearTimeout: (id: number) => { if (timeouts[id - 1]) timeouts[id - 1].done = true; },
+		CSSStyleSheet: class {
+			css = "";
+			disabled = false;
+			replaceSync(css: string) { this.css = css; }
+		},
 		innerWidth: 100,
 		name,
 		document,
@@ -1044,4 +1050,15 @@ test("the measure reports the page's root font size, so rem tokens are compared 
 	inspector.fire("scroll", {});
 	inspector.runFrames();
 	assert.equal(inspector.posted.at(-1).element.rootFontSize, 16, "no readable root font size: the browser default");
+});
+
+test("the page has no scrollbar in the overview, and its own while the artboard is in use", () => {
+	const inspector = loadInspector();
+	const [sheet] = inspector.document.adoptedStyleSheets;
+	assert.match(sheet.css, /scrollbar-width: none/);
+	assert.equal(sheet.disabled, false);
+	inspector.fromParent({ type: "gd:focus", enabled: true });
+	assert.equal(sheet.disabled, true);
+	inspector.fromParent({ type: "gd:focus", enabled: false });
+	assert.equal(sheet.disabled, false);
 });

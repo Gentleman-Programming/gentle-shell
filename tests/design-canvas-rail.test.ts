@@ -104,10 +104,10 @@ test("the rail's Overview fits the canvas, and is off in focus mode and in Compa
 	const canvas = await loadRail({ replies: { "/t/api/designs/alpha/handoffs": handoffDoc("01-a.html", { "01-a.html": { status: "implemented", previewUrl: "http://localhost:5173/" } }) } });
 	fitWorld(canvas);
 	zoomIn(canvas);
-	assert.notEqual(canvas.zoomLevel.textContent, "45%");
+	assert.notEqual(canvas.zoomLevel.textContent, "47%");
 	const fit = $(canvas, "gd-rail-fit");
 	fit.dispatch("click");
-	assert.equal(canvas.zoomLevel.textContent, "45%");
+	assert.equal(canvas.zoomLevel.textContent, "47%");
 
 	click(canvas.boards[0].shield!, 200, 200);
 	assert.equal(fit.disabled, true, "off while an artboard is in focus");
@@ -163,7 +163,7 @@ test("V, C, F, ] and ? drive the tools from the keyboard, without letter case", 
 
 	zoomIn(canvas);
 	press(canvas, "f");
-	assert.equal(canvas.zoomLevel.textContent, "45%");
+	assert.equal(canvas.zoomLevel.textContent, "47%");
 
 	press(canvas, "]");
 	assert.equal(panel.hidden, true);

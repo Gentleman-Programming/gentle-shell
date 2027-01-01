@@ -125,14 +125,20 @@ export function init(ctx) {
 		label.className = "gd-artboard-label";
 		const title = doc.createElement("h2");
 		title.className = "gd-artboard-title";
-		label.append(title);
+		// The title and the tradeoff on the left, the buttons on the right, kept at screen size (canvas.css).
+		const head = doc.createElement("div");
+		head.className = "gd-artboard-head";
+		const text = doc.createElement("div");
+		text.className = "gd-artboard-text";
+		text.append(title);
+		head.append(text);
+		label.append(head);
 		const tradeoff = artboard.tradeoff ? doc.createElement("p") : null;
 		if (tradeoff) {
 			tradeoff.className = "gd-artboard-tradeoff";
-			label.append(tradeoff);
+			text.append(tradeoff);
 		}
-		// The handoff state, the chosen badge and Compare (rendered by renderHandoff) stack above
-		// Implement this, at screen size, so neither covers the other at any zoom.
+		// The handoff state, the chosen badge and Compare (rendered by renderHandoff) have their own row over the title.
 		const handoff = doc.createElement("div");
 		handoff.className = "gd-handoff";
 		handoff.hidden = true;
@@ -141,13 +147,13 @@ export function init(ctx) {
 		if (implement) {
 			boardActions = doc.createElement("div");
 			boardActions.className = "gd-board-actions";
-			boardActions.append(handoff, implement.box);
-			label.append(boardActions);
+			boardActions.append(implement.box);
+			head.append(handoff, boardActions);
 		}
 		const note = system ? doc.createElement("p") : null;
 		if (note) {
 			note.className = "gd-system-note";
-			label.append(note);
+			text.append(note);
 		}
 		const frame = doc.createElement("iframe");
 		frame.className = "gd-artboard-frame";
@@ -169,6 +175,8 @@ export function init(ctx) {
 			wrapper.setAttribute("aria-label", artboard.title);
 			title.textContent = artboard.title;
 			if (tradeoff) tradeoff.textContent = artboard.tradeoff;
+			// The overview shows one line of each.
+			text.title = [artboard.title, artboard.tradeoff].filter(Boolean).join("\n");
 			if (note) {
 				label.title = T.systemNote;
 				note.title = T.systemNote;
@@ -365,7 +373,8 @@ export function init(ctx) {
 		const notice = warnings.length > 0 ? `design.json: ${warnings.join("; ")}` : "";
 		if (layoutError || notice) setStatus([layoutError, notice].filter(Boolean).join("; "), true);
 		else setStatus(state.boards.length === 0 ? T.noArtboards : "", false);
-		if (!keepView) win.requestAnimationFrame(actions.fit);
+		// A fitted overview still shows every artboard after one is added or removed.
+		win.requestAnimationFrame(() => (keepView ? actions.refit() : actions.fit()));
 		await actions.loadHandoffs();
 		await actions.loadComments();
 		await actions.loadParts();

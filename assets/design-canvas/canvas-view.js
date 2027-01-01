@@ -3,24 +3,46 @@
 
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 4;
-const FIT_PADDING = 48;
+const FIT_PADDING = 28;
+// As long as the .gd-gliding transition in canvas.css, in ms.
+const GLIDE = 240;
+// How long after its last move the view is at rest, in ms: past a glide, and past the pause between two wheel events.
+const REST = 300;
 const CLICK_SLOP = 4;
 
 export function init(ctx) {
-	const { els, store, actions } = ctx;
+	const { win, els, store, actions } = ctx;
 	const { state } = store;
 
 	function clampZoom(value) {
 		return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
 	}
 
+	let resting = null;
 	function applyView() {
+		els.world.classList.add("gd-live");
+		win.clearTimeout(resting);
+		resting = win.setTimeout(() => els.world.classList.remove("gd-live"), REST);
 		els.world.style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.zoom})`;
 		els.world.style.setProperty("--gd-inv-zoom", String(1 / state.zoom));
+		actions.sizeLabels();
 		els.zoomLevel.textContent = `${Math.round(state.zoom * 100)}%`;
 		actions.renderMinimapView();
 		// An artboard's ⋯ menu would stay behind while its button moves away.
 		actions.closeBoardMenu();
+	}
+
+	/** The next view glides into place (a button, a key, an artboard opened), so the eye keeps track of the artboards. */
+	let gliding = null;
+	function glide() {
+		els.world.classList.add("gd-gliding");
+		win.clearTimeout(gliding);
+		gliding = win.setTimeout(endGlide, GLIDE);
+	}
+
+	/** The wheel, a drag and a press act at once, also in the middle of a glide. */
+	function endGlide() {
+		els.world.classList.remove("gd-gliding");
 	}
 
 	/** Zoom so the world point under (px, py) in viewport coordinates stays put. */
@@ -38,6 +60,7 @@ export function init(ctx) {
 
 	function zoomAtCenter(factor) {
 		const rect = els.viewport.getBoundingClientRect();
+		glide();
 		zoomAt(state.zoom * factor, rect.width / 2, rect.height / 2);
 	}
 
@@ -49,16 +72,22 @@ export function init(ctx) {
 
 	function fit() {
 		if (state.focus) return;
-		// A label may have grown (a handoff row, a wrapped tradeoff) since the boards were placed.
-		actions.sizeWorld();
 		const rect = els.viewport.getBoundingClientRect();
+		actions.layoutForView({ width: rect.width - FIT_PADDING * 2, height: rect.height - FIT_PADDING * 2 });
 		const width = els.world.offsetWidth;
 		const height = els.world.offsetHeight;
 		if (!width || !height) return;
 		const zoom = clampZoom(Math.min((rect.width - FIT_PADDING * 2) / width, (rect.height - FIT_PADDING * 2) / height, 1));
-		store.setView({ zoom, x: (rect.width - width * zoom) / 2, y: Math.max(FIT_PADDING, (rect.height - height * zoom) / 2), fitted: true });
+		// Whole pixels: the labels are text, which a fraction of one blurs.
+		store.setView({ zoom, x: Math.round((rect.width - width * zoom) / 2), y: Math.round(Math.max(FIT_PADDING, (rect.height - height * zoom) / 2)), fitted: true });
 		applyView();
 		actions.closePopover();
+	}
+
+	/** Fit as the user asks for it: the camera glides there. */
+	function showAll() {
+		glide();
+		fit();
 	}
 
 	/**
@@ -76,6 +105,7 @@ export function init(ctx) {
 	/** Shared by native wheel events and wheel events forwarded from artboards. */
 	function handleWheel(deltaX, deltaY, deltaMode, zooming, shift, clientX, clientY) {
 		if (state.focus) return;
+		endGlide();
 		const dx = wheelPixels(deltaX, deltaMode);
 		const dy = wheelPixels(deltaY, deltaMode);
 		if (zooming) {
@@ -114,6 +144,7 @@ export function init(ctx) {
 		// Anything else in the viewport (the minimap) keeps its own press.
 		if (!shield && !wrapper && target !== els.viewport && target !== els.world) return;
 		event.preventDefault();
+		endGlide();
 		const space = state.space;
 		const board = space ? null : shield ? actions.boardOfShield(shield) : wrapper ? actions.allBoards().find((candidate) => candidate.wrapper === wrapper) ?? null : null;
 		const moving = Boolean(board && !state.commenting && actions.beginMove(board));
@@ -168,7 +199,7 @@ export function init(ctx) {
 			"+": () => zoomAtCenter(1.25),
 			"=": () => zoomAtCenter(1.25),
 			"-": () => zoomAtCenter(0.8),
-			"0": fit,
+			"0": showAll,
 		};
 		const action = actions[event.key];
 		if (!action) return;
@@ -178,7 +209,7 @@ export function init(ctx) {
 
 	els.zoomIn.addEventListener("click", () => zoomAtCenter(1.25));
 	els.zoomOut.addEventListener("click", () => zoomAtCenter(0.8));
-	els.fit.addEventListener("click", fit);
+	els.fit.addEventListener("click", showAll);
 
-	return { applyView, zoomAt, panBy, fit, refit, handleWheel };
+	return { applyView, glide, zoomAt, panBy, fit, showAll, refit, handleWheel };
 }

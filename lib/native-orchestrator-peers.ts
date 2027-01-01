@@ -58,10 +58,10 @@ export default function install(pi: PeerHost) {
 		}
 		const activations = () => registry.listActivations(sessionId);
 		try {
-			listener = factory.createListener(registry, sessionId, async notification => {
+			listener = factory.createListener(registry, sessionId, async (notification, signal) => {
 				const sender = notification.senderSessionId;
 				const [peer] = local(await activations(), sender);
-				if (!current() || !presence || !peer) throw new Error("Unavailable peer");
+				if (signal?.aborted || !current() || !presence || !peer) throw new Error("Unavailable peer");
 				if (limit.left(sender) <= 0) throw new PeerPausedError();
 				limit.spend(sender);
 				pi.sendMessage(incomingPeerMessage(notification, sessionId, peer.label, label), { triggerTurn: true, deliverAs: "followUp" });

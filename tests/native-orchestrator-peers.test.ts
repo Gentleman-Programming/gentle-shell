@@ -129,6 +129,45 @@ test("native tools require explicit local recipients and reasons, reject cancell
 	assert.deepEqual(c.incoming, []);
 });
 
+for (const expires of ["sender", "receiver"]) test(`${expires} timeout during discovery cannot deliver a native follow-up or spend the sender's budget`, { skip: process.platform === "win32" }, async t => {
+	const { start } = fixture(t);
+	// Wait for the receiver to clear its callback timer on disconnect before releasing discovery.
+	const disconnected = Promise.withResolvers<void>();
+	const clear = clearTimeout;
+	const watch = t.mock.method(globalThis, "clearTimeout", (handle: NodeJS.Timeout) => {
+		clear(handle);
+		disconnected.resolve();
+	});
+	const first = await start();
+	watch.mock.restore();
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const second = await start();
+	const [sender, receiver] = expires === "sender" ? [second, first] : [first, second];
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const list = SessionPresenceRegistry.prototype.listActivations;
+	t.mock.method(SessionPresenceRegistry.prototype, "listActivations", async function (this: SessionPresenceRegistry, exclude?: string) {
+		const records = await list.call(this, exclude);
+		if (exclude === receiver.id) {
+			entered.resolve();
+			await release.promise;
+		}
+		return records;
+	});
+	const pending = sender.send(receiver.id, "expired");
+	await entered.promise;
+	t.mock.timers.tick(2000);
+	assert.equal((await pending).details.error, "not accepted");
+	if (expires === "sender") await disconnected.promise;
+	release.resolve();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.deepEqual(receiver.incoming, []);
+	for (let i = 0; i < PEER_MESSAGE_LIMIT.messages; i++) {
+		assert.equal((await sender.send(receiver.id, "fresh")).details.gentleAgents?.state, "accepted");
+	}
+	assert.equal(receiver.incoming.length, PEER_MESSAGE_LIMIT.messages);
+});
+
 test("Pi transport interoperates in both directions only with a matching workspace and within the loop budget", { skip: process.platform === "win32" }, async t => {
 	const { home, start } = fixture(t);
 	const workspace = join(home, "w".repeat(121), "repo");

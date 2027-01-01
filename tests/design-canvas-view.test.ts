@@ -256,7 +256,8 @@ test("a comment being written keeps its element and view when the panel toggles 
 	canvas.viewport.rect = { left: 0, top: 50, width: 1800, height: 900 };
 	canvas.document.getElementById("gd-panel-toggle").dispatch("click");
 	assert.equal(popover.hidden, false, "the comment box stays open");
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "01-a.html · #cta");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "01-a.html · Buy now", "named by its text");
+	assert.equal(canvas.document.getElementById("gd-popover-target").title, "01-a.html · #cta", "the selector in the tooltip");
 	assert.equal(canvas.world.style.transform, view, "the view waits until the comment box closes");
 	// Once it closes, the next size change fits again.
 	canvas.document.getElementById("gd-popover-cancel").dispatch("click");
@@ -276,7 +277,7 @@ test("a pick on another artboard clears the previous artboard's pick; a new pick
 	canvas.message(second.frame.contentWindow, inspectorPick(second.frame, pick));
 	assert.equal(clears(first), 1, "the first artboard's highlight is cleared");
 	assert.equal(clears(second), 0);
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "02-b.html · #cta");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "02-b.html · Buy now");
 });
 
 test("a comment whose element reports a 0x0 rect (hidden or not rendered) gets no pin", async () => {
@@ -295,4 +296,11 @@ test("a comment whose element reports a 0x0 rect (hidden or not rendered) gets n
 	const items = canvas.document.getElementById("gd-comment-list").children;
 	assert.equal(items.length, 2, "the hidden element's comment stays in the list");
 	assert.ok(items.every((item) => texts(item, "gd-badge-detached").length === 0), "a hidden element is not a detached comment");
+});
+
+test("the comment box's message sits beside Attach screenshot, never among the buttons", () => {
+	const html = read("index.html");
+	const at = html.indexOf('id="gd-popover-message"');
+	assert.ok(html.indexOf('<div class="gd-shot">') < at && at < html.indexOf('<div class="gd-popover-actions">'));
+	assert.match(read("canvas.css"), /\n\.gd-popover-message \{[^}]*flex: 1;[^}]*min-width: 0;/);
 });

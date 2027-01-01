@@ -30,7 +30,7 @@ const TEXT = Object.freeze({
 	error: "error",
 	save: "Save",
 	send: "Send",
-	commentMode: "Comment mode: click an element in an artboard",
+	commentMode: "Click an element",
 });
 
 const LIMITS = { pins: 500 };

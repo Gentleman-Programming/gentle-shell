@@ -186,7 +186,7 @@ export const ES = Object.freeze({
 		error: "error",
 		save: "Guardar",
 		send: "Enviar",
-		commentMode: "Modo Comentar: haz clic en un elemento de una propuesta",
+		commentMode: "Haz clic en un elemento",
 	},
 	popover: {
 		shotType: "Adjunta una imagen PNG, JPEG, WebP o GIF.",

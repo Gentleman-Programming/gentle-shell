@@ -867,8 +867,13 @@ button:disabled { opacity: 0.5; cursor: default; }
 	margin-top: 8px;
 }
 
+/* Beside Attach screenshot, where it has room: among the buttons it would squeeze them. */
 .gd-popover-message {
-	margin-right: auto;
+	flex: 1;
+	min-width: 0;
+	align-self: center;
+	overflow-wrap: anywhere;
+	text-align: right;
 	color: var(--gd-muted);
 }
 
@@ -1224,6 +1229,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 	flex: none;
 	flex-direction: column;
 	gap: 8px;
+	container-type: inline-size;
 }
 
 /* The label is as wide as its scaled frame (canvas-sizes.js): a longer one ends in an ellipsis, its title keeps the whole. */
@@ -1287,6 +1293,14 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 
 .gd-overflow-flag[hidden] { display: none; }
+
+/* A phone's frame in a narrow canvas: its name and its warning take the frame's whole width. */
+@container (max-width: 90px) {
+	.gd-size-head > .gd-i { display: none; }
+	.gd-size-head > .gd-i + * { margin-left: 0; }
+	.gd-overflow-flag { right: 0; bottom: 0; left: 0; justify-content: center; padding: 1px 0; font-size: 11px; }
+}
+
 .gd-exporting .gd-overflow-flag { visibility: hidden; }
 
 /* The size a comment was made at, on its card: a mono chip like the size on the device button. */

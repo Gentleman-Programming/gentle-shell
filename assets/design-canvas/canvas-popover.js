@@ -49,7 +49,9 @@ export function init(ctx) {
 		const previous = state.pick && state.pick.surface;
 		if (previous && previous !== surface) previous.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 		store.setPopover({ pick: { board, surface, viewport: actions.viewportOf(surface), ...pick } });
-		els.target.textContent = `${board.artboard.file} · ${pick.selector}`;
+		// Named by its text, as the chat names it; an element without text, by its selector.
+		els.target.textContent = `${board.artboard.file} · ${pick.excerpt || pick.selector}`;
+		els.target.title = `${board.artboard.file} · ${pick.selector}`;
 		showMessage("", false);
 		els.send.disabled = false;
 		actions.renderPartButton();

@@ -93,6 +93,11 @@ const ANTHROPIC_WINDOWS: ReadonlyArray<[key: string, seconds: number]> = [
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 // The NaN Cloud dashboard backend; not part of NaN's published OpenAPI, so the
 // fetch that uses it is fixed-origin, redirect-refusing, and schema-validated.
+// The Claude subscription usage endpoint is what Claude Code's /usage reads,
+// with the subscription OAuth token pi already holds. It is undocumented, so
+// every field is optional and an unexpected answer yields no snapshot.
+export const ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+export const ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20";
 export const NAN_QUOTA_URL = "https://cloud-api.nan.builders/api/usage/quota";
 // The model's own allowance for the billing period carries no label: the model
 // id names it in the bar, and the reset text says what the window is in the
@@ -318,7 +323,7 @@ export function parseCodexHeaders(headers: Record<string, string>, now: number):
 }
 
 // Claude Pro/Max sends utilization as a 0..1 fraction per window and reset
-// times in Unix seconds on every response; there is no usage endpoint.
+// times in Unix seconds on every response.
 export function parseAnthropicHeaders(headers: Record<string, string>, now: number): ProviderUsage | undefined {
 	const windows: UsageWindow[] = [];
 	for (const [key, seconds] of ANTHROPIC_WINDOWS) {
@@ -330,6 +335,30 @@ export function parseAnthropicHeaders(headers: Record<string, string>, now: numb
 	if (windows.length === 0) return undefined;
 	const status = headers[`${ANTHROPIC_PREFIX}status`];
 	return { provider: ANTHROPIC_PROVIDER, plan: undefined, limits: [{ name: ANTHROPIC_MAIN_LIMIT, windows, limitReached: status === "rejected" }], fetchedAt: now };
+}
+
+// The usage endpoint reports the same two windows as the headers, but as a
+// 0..100 percentage with an ISO reset time; the limit and labels match the
+// header snapshot so both sources draw the same `claude` rows.
+const ANTHROPIC_ENDPOINT_WINDOWS: ReadonlyArray<[key: string, seconds: number]> = [
+	["five_hour", 18_000],
+	["seven_day", 604_800],
+];
+
+export function parseAnthropicUsage(payload: unknown, now: number): ProviderUsage | undefined {
+	if (!payload || typeof payload !== "object") return undefined;
+	const raw = payload as Record<string, unknown>;
+	const windows: UsageWindow[] = [];
+	for (const [key, seconds] of ANTHROPIC_ENDPOINT_WINDOWS) {
+		const entry = raw[key];
+		if (!entry || typeof entry !== "object") continue;
+		const { utilization, resets_at: resetsAt } = entry as Record<string, unknown>;
+		if (!isFiniteNumber(utilization)) continue;
+		const reset = typeof resetsAt === "string" ? Date.parse(resetsAt) : Number.NaN;
+		windows.push({ label: windowLabel(seconds), usedPercent: utilization, windowSeconds: seconds, resetAt: Number.isNaN(reset) ? null : reset });
+	}
+	if (windows.length === 0) return undefined;
+	return { provider: ANTHROPIC_PROVIDER, plan: undefined, limits: [{ name: ANTHROPIC_MAIN_LIMIT, windows, limitReached: windows.some((window) => window.usedPercent >= 100) }], fetchedAt: now };
 }
 
 export function parseUsageHeaders(headers: Record<string, string>, now: number): ProviderUsage | undefined {

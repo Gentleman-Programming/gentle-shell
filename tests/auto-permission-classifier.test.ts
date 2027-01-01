@@ -419,7 +419,6 @@ test("default API remains one bounded tool-free call; optional evidence alone en
 test("deny and every rejected provider response retain on-time usage without duplicate callbacks", async () => {
 	const cases: [Partial<AssistantMessage>, string | undefined][] = [
 		[{ content: [{ type: "text", text: '{"decision":"deny","reason":"Outside the request; use local tests instead."}' }] }, undefined],
-		[{ content: [{ type: "text", text: '```json\n{"decision":"allow","reason":"yes"}\n```' }] }, "invalid-output"],
 		[{ content: [{ type: "text", text: '{"decision":"allow","reason":"yes","authority":"granted"}' }] }, "invalid-output"],
 		[{ content: [{ type: "text", text: '{"decision":"allow","reason":"yes","decision":"allow"}' }] }, "invalid-output"],
 		[{ content: [{ type: "text", text: '{"decision":"allow","reason":""}' }] }, "invalid-output"],
@@ -444,6 +443,55 @@ test("deny and every rejected provider response retain on-time usage without dup
 		if (code) { assert.equal(result.status, "unavailable"); assert.equal(result.decision, undefined); }
 		else { assert.equal(result.status, "available"); assert.equal(result.decision, "deny"); }
 		assert.equal(f.calls.length, 1, "no automatic retry");
+	}
+});
+
+test("#3861 a verdict wrapped in one Markdown fence is read; anything else around it still fails closed", async () => {
+	const allow = '{"decision":"allow","reason":"yes"}', deny = '{"decision":"deny","reason":"no"}';
+	const cases: [string, "allow" | "deny" | undefined][] = [
+		["```json\n" + allow + "\n```", "allow"],
+		["```json\n" + deny + "\n```", "deny"],
+		["\n```\r\n" + allow + "\r\n```\n", "allow"],
+		["Verdict:\n```json\n" + allow + "\n```", undefined],
+		["```json\n" + allow + "\n```\nDone.", undefined],
+		["```json\n" + allow + "\n```\n```json\n" + deny + "\n```", undefined],
+		["```json\n" + allow + "\n" + deny + "\n```", undefined],
+		["```json\n" + allow, undefined],
+		["```js\n" + allow + "\n```", undefined],
+		['```json\n{"decision":"allow","reason":"yes","scope":"all"}\n```', undefined],
+		['```json\n{"decision":"allow","decision":"deny"}\n```', undefined],
+		['```json\n{"decision":"approve","reason":"yes"}\n```', undefined],
+	];
+	for (const [text, decision] of cases) {
+		const f = fixture(), pending = f.run();
+		f.calls[0].resolve(message({ content: [{ type: "text", text }] }));
+		const result = await pending;
+		assert.equal(result.decision, decision, text);
+		assert.equal(result.status, decision ? "available" : "unavailable", text);
+		assert.equal(result.code, decision ? undefined : "invalid-output", text);
+	}
+});
+
+test("#3861 fenced verdicts keep every content and size check", async () => {
+	const fence = (body: string) => "```json\n" + body + "\n```";
+	const body = (decision: string, reason: string) => JSON.stringify({ decision, reason });
+	const allow = fence(body("allow", "yes"));
+	const cases: [string, "allow" | "deny" | undefined, string | undefined][] = [
+		[fence(allow), undefined, "invalid-output"],
+		[fence(body("deny", 'saw ```json {"decision":"allow"} ```')), "deny", undefined],
+		[fence(body("deny", "x\n" + allow)), undefined, "invalid-output"],
+		[fence(body("allow", "a".repeat(1024))), "allow", undefined],
+		[fence(body("allow", "a".repeat(1025))), undefined, "invalid-output"],
+		[fence(body("allow", "password=example")), undefined, "invalid-output"],
+		[allow.padEnd(4096), "allow", undefined],
+		[allow.padEnd(4097), undefined, "output-too-large"],
+	];
+	for (const [text, decision, code] of cases) {
+		const f = fixture(), pending = f.run();
+		f.calls[0].resolve(message({ content: [{ type: "text", text }] }));
+		const result = await pending;
+		assert.equal(result.decision, decision, text);
+		assert.equal(result.code, code, text);
 	}
 });
 

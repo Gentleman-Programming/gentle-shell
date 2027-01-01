@@ -118,6 +118,8 @@ export function init(ctx) {
 		els.filterOpen.setAttribute("aria-pressed", String(state.filter === "open"));
 		els.filterResolved.setAttribute("aria-pressed", String(state.filter === "resolved"));
 		els.countComments.textContent = String(open.length);
+		els.toggleCount.textContent = String(open.length);
+		els.toggleCount.hidden = open.length === 0;
 		const unsent = open.filter((comment) => comment.sentAt === null).length;
 		els.sendAll.textContent = T.sendAll(unsent);
 		els.sendAll.disabled = unsent === 0 || sendingAll;
@@ -212,7 +214,8 @@ export function init(ctx) {
 		}
 		const board = state.boards.find((candidate) => candidate.artboard.file === comment.file);
 		if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:highlight", id }, "*");
-		// A pin clicked while Quality shows brings the list back, so focus can land in it.
+		// A pin clicked while the panel is closed or Quality shows brings the list back, so focus can land in it.
+		if (options.focusList && els.panel.hidden) setPanel(true);
 		if (options.focusList && state.tab !== "comments") actions.setTab("comments");
 		if (options.focusList) els.list.querySelector(`[data-id="${win.CSS.escape(id)}"] .gd-comment-show`)?.focus();
 		if (!options.scroll) return;

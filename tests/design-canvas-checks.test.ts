@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { findAll, flush, heardGeneration, loadCanvas, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { findAll, flush, heardGeneration, loadCanvas, finishReloads, rebuildBoards, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // Accessibility checks (canvas-checks.js): each design artboard's own frame checks its page after it loads and
 // after a resize (inspector.js gd:checks); the panel's Quality tab lists the findings per artboard, with Show
@@ -235,9 +235,9 @@ test("a reload of an artboard drops its result until it reports again", async ()
 	openQuality(canvas);
 	assert.deepEqual(groups(canvas)[0], "01 First: 1 check");
 	await canvas.serverEvent("change", { slug: "alpha", file: "01-a.html" });
-	first.frame.dispatch("load");
+	finishReloads(canvas);
 	assert.deepEqual([groups(canvas)[0], count(canvas), cards(canvas).length], ["01 First: Not checked yet", "", 0]);
-	report(canvas, first.frame, []);
+	report(canvas, canvas.frames()[0], []);
 	assert.deepEqual(groups(canvas)[0], "01 First: Accessible ✓");
 });
 
@@ -249,7 +249,7 @@ test("a manifest reload builds new boards: Quality re-renders, the ring goes, an
 	const staleShow = showButton(canvas, 0);
 	const staleFix = fixButton(canvas, 0);
 	assert.equal(marks(canvas).length, 1);
-	await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+	await rebuildBoards(canvas);
 	assert.deepEqual([groups(canvas), count(canvas), marks(canvas).length], [["01 First: Not checked yet", "02 Second: Not checked yet"], "", 0]);
 	const fresh = canvas.frames();
 	const posted = fresh.map((frame) => frame.contentWindow!.posted.length);

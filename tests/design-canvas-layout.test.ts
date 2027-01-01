@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "../lib/design-canvas-assets.ts";
-import { click, flush, handoffDoc, loadCanvas, read, setHandoffs, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { click, flush, handoffDoc, loadCanvas, rebuildBoards, read, setHandoffs, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // Where the artboards sit (canvas-layout.js): design/<slug>/layout.json through the
 // api/designs/<slug>/layout routes, Row / Column / Grid (Free once moved by hand),
@@ -912,7 +912,7 @@ test("a design.json reload during a move hands the move to the rebuilt artboard,
 	const canvas = await loadLayout(NO_LAYOUT);
 	boardTitle(canvas.world.children[1]).dispatch("pointerdown", { button: 0, pointerId: 3, clientX: 500, clientY: 100 });
 	onViewport(canvas, "pointermove", 540, 100);
-	await canvas.serverEvent("change", DESIGN_CHANGE);
+	await rebuildBoards(canvas);
 	await settle();
 	onViewport(canvas, "pointermove", 560, 100);
 	assert.deepEqual(placed(canvas.world.children[1]), ["540px", "0px"], "the rebuilt artboard follows the pointer");
@@ -925,7 +925,7 @@ test("a design.json reload during a move in an arrangement keeps the dragged pos
 	const canvas = await loadLayout(NO_LAYOUT);
 	boardTitle(canvas.world.children[1]).dispatch("pointerdown", { button: 0, pointerId: 3, clientX: 500, clientY: 100 });
 	onViewport(canvas, "pointermove", 540, 100);
-	await canvas.serverEvent("change", DESIGN_CHANGE);
+	await rebuildBoards(canvas);
 	await settle();
 	assert.deepEqual(placed(canvas.world.children[1]), ["520px", "0px"], "the rebuilt artboard stays where it was dragged");
 	onViewport(canvas, "pointerup", 540, 100);
@@ -956,7 +956,7 @@ test("a move of the system board across a design switch is cancelled and never w
 test("a still press on an artboard that a design.json reload replaced opens nothing on release", async () => {
 	const canvas = await loadLayout(NO_LAYOUT);
 	withClass(canvas.world.children[1], "gd-shield")[0].dispatch("pointerdown", { button: 0, pointerId: 3, clientX: 500, clientY: 300 });
-	await canvas.serverEvent("change", DESIGN_CHANGE);
+	await rebuildBoards(canvas);
 	await settle();
 	onViewport(canvas, "pointerup", 500, 300);
 	await settle();

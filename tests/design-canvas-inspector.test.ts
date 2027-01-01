@@ -6,7 +6,7 @@ import { findAll, loadCanvas, read, structuredCopy, withClass, type Listener } f
 // inspector.js is a classic script injected into each artboard, so it still runs
 // in a vm context with a minimal fake DOM.
 
-function loadInspector({ fonts = false } = {}) {
+function loadInspector({ fonts = false, name = "" } = {}) {
 	const posted: any[] = [];
 	const listeners = new Map<string, Listener[]>();
 	// The document's capture-phase listeners: an image's load does not bubble, so only these see it.
@@ -71,6 +71,7 @@ function loadInspector({ fonts = false } = {}) {
 		setTimeout: (callback: () => void, ms = 0) => timeouts.push({ callback, ms, done: false }),
 		clearTimeout: (id: number) => { if (timeouts[id - 1]) timeouts[id - 1].done = true; },
 		innerWidth: 100,
+		name,
 		document,
 		Element,
 		CSS: { escape: (value: string) => value },
@@ -140,6 +141,48 @@ test("the inspector reports whether its page is wider than the frame, once per c
 	inspector.fire("resize", {});
 	inspector.runFrames();
 	assert.deepEqual(inspector.posted.at(-1), { type: "gd:overflow", overflow: false, width: 820, scrollWidth: 805 }, "a new frame width is reported even when the page still fits");
+});
+
+test("the inspector says where the page and its inner scrollers are, once per frame", () => {
+	const inspector = loadInspector();
+	const page = Object.assign(new inspector.Element(), { isConnected: true, scrollLeft: 0, scrollTop: 640 });
+	(inspector.document as any).scrollingElement = page;
+	inspector.fire("scroll", { target: inspector.document });
+	page.scrollTop = 700;
+	Object.assign(inspector.button, { scrollLeft: 5, scrollTop: 90 });
+	inspector.fire("scroll", { target: inspector.button });
+	inspector.fire("scroll", { target: inspector.document });
+	assert.deepEqual(inspector.posted, [], "reports wait for the next frame");
+	inspector.runFrames();
+	assert.deepEqual(inspector.posted, [{ type: "gd:scroll", positions: [{ selector: "#cta", x: 5, y: 90 }, { selector: "", x: 0, y: 700 }] }]);
+	inspector.button.isConnected = false;
+	inspector.fire("scroll", { target: inspector.document });
+	inspector.runFrames();
+	assert.deepEqual(inspector.posted.at(-1).positions.map((position: any) => position.selector), [""], "an element that is gone is not reported");
+});
+
+test("gd:shown: the page says it painted after two frames", () => {
+	const inspector = loadInspector();
+	inspector.fromParent({ type: "gd:shown" });
+	assert.deepEqual(inspector.posted, []);
+	inspector.runFrames();
+	assert.deepEqual(inspector.posted, [{ type: "gd:painted" }]);
+});
+
+test("a reloaded page scrolls where the old one was as it loads, without animating; any other frame name is left alone", () => {
+	const inspector = loadInspector({ name: `gd-scroll:${JSON.stringify([{ selector: "", x: 0, y: 640 }, { selector: "#gone", x: 0, y: 5 }, { selector: "#cta", x: 5, y: 90 }])}` });
+	assert.equal(inspector.context.name, "", "a page the artboard opens next does not read it");
+	const moved: unknown[] = [];
+	(inspector.document as any).scrollingElement = { scrollTo: (to: object) => moved.push(["page", { ...to }]) };
+	inspector.button.scrollTo = (to: object) => moved.push(["cta", { ...to }]);
+	inspector.fire("load", {});
+	assert.deepEqual(moved, [["page", { left: 0, top: 640, behavior: "instant" }], ["cta", { left: 5, top: 90, behavior: "instant" }]]);
+
+	for (const name of ["app", "gd-scroll:{broken", "gd-scroll:{}"]) {
+		const other = loadInspector({ name });
+		other.fire("load", {});
+		assert.equal(other.context.name, name === "app" ? "app" : "");
+	}
 });
 
 test("the inspector checks the page's width again when the MutationObserver sees a page change, not its own boxes", () => {

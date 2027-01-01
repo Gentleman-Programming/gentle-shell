@@ -19,6 +19,8 @@
 // A highlight with `locate` (Show of a check) answers gd:located with where the element is once scrolled into
 // view, and again after a scroll (at most once per animation frame) while it stays the selected element,
 // until gd:clear or another highlight: the canvas keeps its ring on the element as the page scrolls.
+// It says where the page and its inner scrollers are (gd:scroll); a live reload hands that back in the new frame's
+// name, and this page scrolls there as it loads, before the canvas shows it.
 (() => {
 	"use strict";
 
@@ -50,6 +52,14 @@
 	// whether a report after a scroll waits for the next frame.
 	let locating = null;
 	let locateQueued = false;
+	// The elements scrolled so far, the latest last (the page itself is its scrollingElement), and where the page
+	// this one replaces was scrolled. The name is cleared so a page the artboard navigates to does not read it.
+	const MAX_SCROLLERS = 20;
+	const SCROLL_NAME = "gd-scroll:";
+	const scrollers = new Set();
+	let scrollQueued = false;
+	const scrolledTo = window.name.startsWith(SCROLL_NAME) ? window.name.slice(SCROLL_NAME.length) : "";
+	if (scrolledTo) window.name = "";
 
 	// The outlines' colors are the canvas theme's (gd:mode `colors`): the hover's border (accent), both fills (wash)
 	// and the selected one's border (focus). Until the canvas sends them, Neutral's.
@@ -706,6 +716,35 @@
 		requestAnimationFrame(reportLocated);
 	}
 
+	function reportScroll() {
+		scrollQueued = false;
+		const shown = [...scrollers].filter((element) => element.isConnected).slice(-MAX_SCROLLERS);
+		post({
+			type: "gd:scroll",
+			positions: shown.map((element) => ({ selector: element === document.scrollingElement ? "" : cssSelector(element), x: element.scrollLeft, y: element.scrollTop })),
+		});
+	}
+
+	/** `target` (the document for the page itself) scrolled: one report on the next frame. */
+	function queueScroll(target) {
+		const element = target === document ? document.scrollingElement : target;
+		if (!(element instanceof Element)) return;
+		scrollers.delete(element);
+		scrollers.add(element);
+		if (scrollQueued) return;
+		scrollQueued = true;
+		requestAnimationFrame(reportScroll);
+	}
+
+	/** Scrolls where the page this one replaces was; an element that is gone is skipped. */
+	function restoreScroll() {
+		if (!scrolledTo) return;
+		let positions;
+		try { positions = JSON.parse(scrolledTo); } catch { return; }
+		if (!Array.isArray(positions)) return;
+		for (const { selector, x, y } of positions.filter(Boolean)) (selector ? find(selector) : document.scrollingElement)?.scrollTo({ left: x, top: y, behavior: "instant" });
+	}
+
 	window.addEventListener("message", (event) => {
 		if (event.source !== window.parent || !event.data || typeof event.data !== "object") return;
 		if (event.data.type === "gd:mode") {
@@ -722,6 +761,8 @@
 			checking = true;
 			scheduleChecks(LOAD_DELAY);
 		}
+		// Two frames: the first one only asks for the paint.
+		else if (event.data.type === "gd:shown") requestAnimationFrame(() => requestAnimationFrame(() => post({ type: "gd:painted" })));
 		else if (event.data.type === "gd:focus") focused = event.data.enabled === true;
 		else if (event.data.type === "gd:size") {
 			if (Number.isInteger(event.data.generation) && event.data.generation >= 0) generation = event.data.generation;
@@ -826,9 +867,9 @@
 		post({ type: "gd:wheel", deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode, zoom, shift: event.shiftKey, x: event.clientX, y: event.clientY });
 	}, { passive: false, capture: true });
 
-	window.addEventListener("scroll", () => { refresh(); queueReport(); if (enabled && hovered && inspecting) queueInspect(); if (locating) queueLocate(); }, true);
+	window.addEventListener("scroll", (event) => { queueScroll(event.target); refresh(); queueReport(); if (enabled && hovered && inspecting) queueInspect(); if (locating) queueLocate(); }, true);
 	window.addEventListener("resize", () => { refresh(); queueReport(); queueOverflow(); if (checking) scheduleChecks(RESIZE_DELAY); });
-	window.addEventListener("load", () => { queueReport(); queueOverflow(); });
+	window.addEventListener("load", () => { restoreScroll(); queueReport(); queueOverflow(); });
 	// An image that loads after the page did can widen it with no mutation or resize; its load does not bubble, so the
 	// document catches it on the way down. It can also resize the hovered element: measure it again.
 	document.addEventListener("load", () => { refresh(); queueReport(); queueOverflow(); if (enabled && hovered && inspecting) queueInspect(); }, true);

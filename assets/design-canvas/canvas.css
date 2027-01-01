@@ -325,10 +325,17 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, .gd-viewport
 	box-shadow: 0 2px 16px rgba(0, 0, 0, 0.5);
 }
 
+/* A reload loads here, over the page that shows, until it is ready. Not display or visibility: it must lay out and paint. */
+iframe.gd-frame-next { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; }
+/* Loaded: over the old page, which shows through until this one paints. */
+iframe.gd-frame-ready { position: relative; background: transparent; }
+.gd-frame-old { position: absolute; top: 0; left: 0; }
+
 .gd-commenting .gd-artboard-frame { outline: 2px dashed var(--gd-accent); outline-offset: 4px; }
 
 /* The system board never takes comments: no comment outline, and a note while Comment mode is on. */
-.gd-commenting .gd-system-board .gd-artboard-frame { outline: none; opacity: 0.6; }
+.gd-commenting .gd-system-board .gd-artboard-frame { outline: none; }
+.gd-commenting .gd-system-board .gd-artboard-frame:not(.gd-frame-next) { opacity: 0.6; }
 .gd-system-note { visibility: hidden; margin: 0; color: var(--gd-muted); font-style: italic; cursor: help; }
 .gd-commenting .gd-system-note { visibility: visible; }
 

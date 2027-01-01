@@ -4,7 +4,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "../lib/design-canvas-assets.ts";
 import { injectInspector } from "../lib/design-canvas-server.ts";
-import { boardsOf, click, findAll, flush, handoffDoc, inspectorPick, loadCanvas, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { boardsOf, click, findAll, flush, handoffDoc, inspectorPick, loadCanvas, finishReloads, rebuildBoards, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // Export (canvas-export.js): a ⋯ button in each design artboard's header opens the shared
 // menu (canvas-menu.js) with the export items only: Export as PNG (the browser's tab
@@ -214,7 +214,7 @@ test("the menu is measured at a neutral position, so a stale position cannot pus
 test("a design reload closes an open artboard menu: its artboard is gone", async () => {
 	const canvas = await loadExport();
 	openMenu(canvas, 0);
-	await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+	await rebuildBoards(canvas);
 	assert.equal(menuEl(canvas).hidden, true);
 });
 
@@ -429,7 +429,7 @@ async function exportAcrossReload(focused: boolean, replies: Record<string, unkn
 	await settle();
 	assert.equal(log.calls.filter((call) => call.startsWith("capture ")).length, 1, "the browser's selector is open");
 	Object.assign(canvas.replies, replies);
-	await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+	await rebuildBoards(canvas);
 	// A replaced board leaves the page: like a browser, its frame no longer has a box.
 	canvas.boards[0].frame.rect = { left: 0, top: 0, width: 0, height: 0 };
 	const current = boardsOf(canvas);
@@ -726,10 +726,10 @@ test("S3c: a failed export also gives comment mode back to the artboard", async 
 const CHANGED = "Could not export the artboard. The artboard was reloaded or closed during the capture. Use your browser's screenshot tool instead.";
 
 for (const [name, interrupt] of [
-	["a design.json reload replaces the board", (canvas: Canvas) => canvas.serverEvent("change", { slug: "alpha", file: "design.json" })],
+	["a design.json reload replaces the board", (canvas: Canvas) => rebuildBoards(canvas)],
 	["Back closes the artboard", async (canvas: Canvas) => { $(canvas, "gd-back").dispatch("click"); }],
-	// S11(a): the artboard's file changed, so its frame reloads in place: same board object, new src.
-	["the artboard's file changes and its frame reloads in place", (canvas: Canvas) => canvas.serverEvent("change", { slug: "alpha", file: "01-a.html" })],
+	// S11(a): the artboard's file changed, so its page is replaced once the new one loads: same board object, new frame.
+	["the artboard's file changes and its frame reloads in place", async (canvas: Canvas) => { await canvas.serverEvent("change", { slug: "alpha", file: "01-a.html" }); finishReloads(canvas); }],
 ] as const) {
 	test(`S3d: when ${name} while the capture's frames are awaited, nothing is drawn or downloaded and the export fails`, async () => {
 		const { canvas, log, releaseFrames } = await pngCanvas({ held: true });
@@ -788,10 +788,10 @@ for (const [name, leave] of [
 for (const [name, interrupt] of [
 	["Back, then a design.json reload", async (canvas: Canvas) => {
 		$(canvas, "gd-back").dispatch("click");
-		await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+		await rebuildBoards(canvas);
 	}],
 	["a design.json reload, then Back", async (canvas: Canvas) => {
-		await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+		await rebuildBoards(canvas);
 		assert.match(canvas.navMode.textContent, /^Using: First/, "the reload kept focus mode on the same file");
 		$(canvas, "gd-back").dispatch("click");
 	}],

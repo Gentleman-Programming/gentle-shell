@@ -316,7 +316,7 @@ export function init(ctx) {
 		root.append(head, scaled);
 		// rects and overflow: null until this frame's page reports them (canvas-messages.js). A size frame never
 		// changes size, so its generation stays 0.
-		const surface = { board, kind, width, height, viewWidth: width, viewHeight: height, frame, pins, flag, rects: null, overflow: null, generation: 0, root, head, scaled, stage, scaleLabel, nameLabel, scale: null };
+		const surface = { board, kind, width, height, viewWidth: width, viewHeight: height, frame, pins, flag, rects: null, overflow: null, generation: 0, root, head, scaled, stage, scaleLabel, nameLabel, scale: null, scroll: null, next: null, old: null };
 		labelSizeFrame(surface);
 		frame.addEventListener("load", () => surfaceLoaded(surface));
 		frame.src = actions.boardUrl(board);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { findAll, flush, heardGeneration, inspectorPick, loadCanvas, memoryStorage, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { findAll, flush, heardGeneration, inspectorPick, loadCanvas, rebuildBoards, memoryStorage, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // The token inspector (canvas-tokens.js): with Technical details on (a checkbox in the rail's Settings,
 // off by default, saved in this browser), Comment mode shows a panel beside the frame of the hovered
@@ -742,7 +742,7 @@ test("a design switch: the old design's frames are not trusted for the panel whi
 test("a design.json reload builds new frames: a report from a replaced frame is ignored", async () => {
 	const canvas = await inspecting();
 	const [old] = canvas.boards;
-	await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
+	await rebuildBoards(canvas);
 	inspect(canvas, old.frame);
 	assert.equal(shown(canvas), false, "the replaced frame");
 	inspect(canvas, canvas.frames()[0]);

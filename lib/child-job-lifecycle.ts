@@ -54,11 +54,11 @@ type Phase = "idle" | "running" | "turn-only" | "awaiting-notice" | "consumed" |
 export class ChildJobLifecycle {
 	private phase: Phase = "idle";
 	private report?: ChildJobState;
-	private started = false;
+	private startedAfter?: number;
 	private summaries?: string[];
 
-	start(): void {
-		this.started = true;
+	start(ordinal: number): void {
+		this.startedAfter = ordinal;
 		this.phase = "running";
 	}
 
@@ -69,13 +69,15 @@ export class ChildJobLifecycle {
 		this.summaries = state.jobs;
 		if (state.running) this.phase = "running";
 		else if (state.jobs) this.phase = "awaiting-notice";
-		else if (this.phase !== "awaiting-notice") this.phase = "turn-only";
+		else this.phase = "turn-only";
 	}
 
 	settle(ordinal: number): boolean {
 		const state = this.report;
-		if (!state && !this.started) return true;
-		const matches = state?.settled === undefined ? !this.started : state.settled === ordinal;
+		if (!state && this.startedAfter === undefined) return true;
+		// A late clear from a fallback must not consume a newer RPC launch.
+		if (this.startedAfter !== undefined && ordinal <= this.startedAfter) return false;
+		const matches = state?.settled === undefined ? this.startedAfter === undefined : state.settled === ordinal;
 		if (state && !state.running && !state.pending && matches) {
 			this.phase = "consumed";
 			this.summaries = undefined;

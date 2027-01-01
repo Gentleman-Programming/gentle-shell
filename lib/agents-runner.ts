@@ -1624,7 +1624,12 @@ export class AgentRunner {
 			// Ack before the report can open a drain that closes IPC.
 			this.acknowledge(live, parsed.frame.id, true);
 			live.jobs.observe(state);
-			if (live.drain && live.drain.settled === live.settlements && live.jobs.settle(live.settlements ?? 0)) this.beginSettle(id, live);
+			// Fallback may keep the child alive without opening a drain. Reconcile
+			// a matching clear even then, but only publish an actual drain result.
+			const currentDrain = live.drain && live.drain.settled === live.settlements;
+			if (currentDrain || (state.settled !== undefined && state.settled === live.settlements)) {
+				if (live.jobs.settle(live.settlements ?? 0) && currentDrain) this.beginSettle(id, live);
+			}
 			return;
 		}
 		let query: PendingQuery | undefined;
@@ -1818,7 +1823,7 @@ export class AgentRunner {
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
 				const tool = live.inFlightTools.get(event.callId);
-				if (tool?.name === "bash_background" && request.agent.tools.includes(tool.name) && raw.isError === false) live.jobs.start();
+				if (tool?.name === "bash_background" && request.agent.tools.includes(tool.name) && raw.isError === false) live.jobs.start(live.settlements ?? 0);
 				const loopError = live.toolCycles?.complete(tool, raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
@@ -1841,7 +1846,9 @@ export class AgentRunner {
 			if (event.type === TASK_EVENT.AGENT_SETTLED) {
 				if (live.observations) live.observations.agentSettled = true;
 				const terminal = this.store.get(id);
-				if (terminal?.error && this.fallBack(id, request, live)) { /* The child keeps going on its next model. */ }
+				if (terminal?.error && this.fallBack(id, request, live)) {
+					live.jobs.settle(live.settlements ?? 0);
+				}
 				else if (terminal?.error) this.settleOrDrain(id, TASK_STATUS.FAILED, terminal.error, live);
 				else if (terminal?.result) this.settleOrDrain(id, TASK_STATUS.COMPLETED, null, live);
 				else this.settleOrDrain(id, TASK_STATUS.FAILED, "assistant settled without a final report", live);

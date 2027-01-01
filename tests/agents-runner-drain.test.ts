@@ -615,3 +615,38 @@ test("#3947 waiting for a turn-only IPC clear does not establish lost work", asy
 	assert.equal(h.finishes[0].uncollectedJobs, undefined);
 	assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
 });
+
+for (const ordering of ["ipc", "rpc"]) {
+	test(`#3947 fallback consumes a matching clear without publishing the failed turn (${ordering} first)`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ model: { provider: "fallback", id: ordering }, fallbacks: [{ model: "backup/next" }] }));
+		await tick();
+		const child = h.children[0];
+		started(child);
+		child.message({ id: "j1", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-1 (gh)"] }) });
+		const consumed = { id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' };
+		if (ordering === "ipc") child.message(consumed);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.store.get(task.id)?.model, "backup/next");
+		if (ordering === "rpc") child.message(consumed);
+		assert.equal(h.finishes.length, 0);
+		h.runner.cancel(task.id);
+		child.exit(1);
+		await tick();
+		assert.equal(h.finishes[0].uncollectedJobs, undefined);
+		assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
+	});
+}
+
+test("#3947 stopping the last job while draining leaves only an active turn", async () => {
+	const h = harness();
+	const { child, task } = await drained(h);
+	child.message(job("j2", 0, true));
+	h.runner.cancel(task.id);
+	child.exit(1);
+	await tick();
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+	assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
+});

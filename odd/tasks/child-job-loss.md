@@ -18,7 +18,7 @@ T1 S1–S3 inline, verified locally with suite limitations; one lifecycle change
 
 T2 S4–S5 inline, verified locally. One continuation lifecycle, risk items 3 and 4 (task data and cancellation ordering). Base 718cf68.
 
-T3 S6–S7 inline, in progress. Single lifecycle with both endpoints; independent verification for item 4 (IPC and RPC ordering). Base c6d2331.
+T3 S6–S7 inline, verified locally. Single lifecycle with both endpoints; independent verification for item 4 (IPC and RPC ordering). Base c6d2331.
 
 ## Log
 L1 Arregla esto autonomamente hasta el merge https://github.com/Gentleman-Programming/gentle-shell/issues/3947
@@ -37,3 +37,4 @@ L13 T2 commit 4410666: RDD approved. PR #4182 review: reproduced two related fai
 L14 T2 complete: 4410666 and 27e2c35 both RDD approved and acknowledged. PR #4182 merged to main as c6d2331 after all 14 checks passed. Missing IPC on premature exit and cleared warnings after unrelated assistant failure also passed in isolated probes.
 L15 Implementá la máquina de estados que recomendás, cubrí todos esos escenarios con tests y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh.
 L16 T3: RED on three lost warnings and one rejected start. GREEN: 60 focused, independent S1-S7 verification and typecheck. Extended Windows suites: 700 passed, two platform skips, one history assertion failed then passed in isolation.
+L17 T3 c3f2c60 and 4d0f39c: RDD approved after targeted correction for active-only settlement. PR #4186 follow-up: reproduced stale warnings on fallback in both message orders and last intentional stop during drain. 64 focused tests, typecheck and independent probes passed.

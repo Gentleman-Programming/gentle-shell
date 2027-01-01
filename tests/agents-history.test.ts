@@ -64,6 +64,15 @@ test("loadHistory skips broken files, sorts newest first, and pruneHistory keeps
 	assert.deepEqual(await loadHistory(join(root, "nowhere")), []);
 });
 
+test("a smaller project retention limit never evicts another project's history", async () => {
+	const isolated = join(root, "retention");
+	for (const [id, time, cwd] of [["a1", 1, "/a"], ["b1", 2, "/b"], ["b2", 3, "/b"]] as const) {
+		await saveTask(isolated, { ...task(id, time), cwd }, emptyThread());
+	}
+	assert.equal(await pruneHistory(isolated, 2, { cwd: "/b", maxTasks: 1 }), 1);
+	assert.deepEqual((await loadHistory(isolated)).map(({ task }) => task.id), ["b2", "a1"]);
+});
+
 test("TaskStore.restore adds a stored task without clobbering a live one", () => {
 	const store = new TaskStore();
 	const thread = applyTaskEvent(emptyThread(), { type: TASK_EVENT.NOTE, text: "restored" });

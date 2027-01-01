@@ -13,7 +13,7 @@ const AGE = ['--config.minimum-release-age-exclude=existing-fixture', `--config.
 // same store entry. npm nests the peer under the Shell package.
 function fixture({windows = false, npm = false, runtime = 'adjacent', groups = 'both', peerAfter = '1.2.0', shellVersion = '4.1.0',
  badManifest = false, failed = false, mismatch = false, linked = false, readback = true, unrelatedPeer = false, shim = '',
- artifact = true, configHome = '', latest = '1.2.0', installFailure = undefined as undefined | {stdout?: string, stderrTail?: string},
+ artifact = true, configHome = '', shellResolved = '', latest = '1.2.0', installFailure = undefined as undefined | {stdout?: string, stderrTail?: string},
  piDependencies = {} as Record<string, unknown>, manifestView = undefined as undefined | {code: number, stdout: string},
  siblingDependencies = {} as Record<string, Record<string, unknown> | null>, excludeOutput = '["existing-fixture"]\n'} = {}) {
  const base = windows ? 'C:/pnpm' : '/pnpm';
@@ -41,7 +41,7 @@ function fixture({windows = false, npm = false, runtime = 'adjacent', groups = '
  const cwds: unknown[] = [];
  const runOptions: unknown[] = [];
  const entry = (pkg: string, modules: string, extra = {}) => ({[pkg]: {path: `${modules}/${pkg}`, ...extra}});
- const shellEntry = entry('gentle-pi', g1, linked ? {link: true} : {});
+ const shellEntry = entry('gentle-pi', g1, {...(linked ? {link: true} : {}), ...(shellResolved ? {resolved: shellResolved} : {})});
  const piEntry = entry(PI, g2, linked ? {resolved: 'file:/src/pi'} : {});
  const listing = () => {
   const deps = {...(groups !== 'pi' ? shellEntry : {}), ...(groups !== 'shell' ? piEntry : {}),
@@ -343,6 +343,16 @@ for (const windows of [false, true]) test(`a main-channel Shell is reinstalled f
  assert.deepEqual(f.mutations, [['add', '-g', native(f.tarball, windows), '--allow-build=gentle-pi', ...AGE]]);
  assert.deepEqual(f.out, [`pnpm installed ${native(f.tarball, windows)}; the selected Pi is now 1.2.0 (was 1.1.0).`]);
  assert.equal(f.state.group, '1.1.0');
+});
+
+for (const windows of [false, true]) test(`a main-channel tarball listed with its file: resolved still resolves (windows: ${windows})`, async () => {
+ // pnpm writes `resolved: file:…/gentle-pi-<version>.tgz` for a local tarball, and that is how
+ // the main channel is installed. Reading file: as a linked source tree sent the resolution
+ // into sourceOwner, which requires a .git the tarball install does not have, and the whole
+ // update refused with "ownership could not be resolved".
+ const f = fixture({windows, shellVersion: MAIN, shellResolved: `file:../../../../../.pi/gentle-ai/main/packages/gentle-pi-${MAIN}.tgz`});
+ assert.equal(await updateSelectedPi(f.input), 0);
+ assert.deepEqual(f.mutations, [['add', '-g', native(f.tarball, windows), '--allow-build=gentle-pi', ...AGE]]);
 });
 
 test('npm reinstalls a main-channel Shell from its recorded tarball', async () => {

@@ -9,6 +9,17 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const succeeded = result => result?.code === 0 && !result.timedOut && result.signal == null;
 const refusal = detail => new Error(`gentle-shell update: ownership ${detail}; update Pi with the package manager or source checkout that supplies the selected runtime. No installation changed.`);
 const LINKED = /^(?:file|link|workspace):/i;
+// A packed tarball is an ARTIFACT, not a linked source tree. pnpm records a local
+// tarball install as `resolved: file:.../x.tgz`, which LINKED reads as a file:
+// dependency; the Shell then went down the source-checkout path (sourceOwner),
+// which realpaths a `.git` the tarball install does not have, and the whole
+// resolution died as "ownership could not be resolved". A main-channel build is
+// only ever distributed that way (MAIN_BUILD is never published), so excluding
+// tarballs is what lets its own `artifact` branch run.
+const TARBALL = /\.(?:tgz|tar\.gz|tar)$/i;
+const linkedDependency = dependency =>
+ dependency.link === true ||
+ [dependency.resolved, dependency.version].some(value => typeof value === 'string' && LINKED.test(value) && !TARBALL.test(value));
 const STABLE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 // A main-channel Shell (`<version>-main.<sha12>`, scripts/main-channel.mjs
 // mainVersion) is never published; it exists only as the packed tarball.
@@ -255,7 +266,7 @@ export async function resolveUpdateOwner({runtime, packageRoot, platform = proce
   const {entries, members} = await listedEntries(groups, {adapters, path, key, canonical});
   for (const {pkg, dependency, groupRoot, listingRoot} of entries) {
    if ((pkg === SHELL) !== adjacent) continue;
-   const linked = dependency.link === true || [dependency.resolved, dependency.version].some(value => typeof value === 'string' && LINKED.test(value));
+   const linked = linkedDependency(dependency);
    const root = await canonical(dependency.path);
    if (pkg === SHELL && key(root) !== key(shellRoot)) continue;
    if (linked && pkg === PI) throw refusal('listed supplier is a source or linked package');
@@ -432,7 +443,7 @@ async function suppliedPiVersion(owner, {platform, adapters, cwd}) {
   if (matches.length !== 1 || (owner.name === 'pnpm' && members.get(target)?.size !== 1)) return null;
   const {pkg, dependency, groupRoot, listingRoot} = matches[0];
   if (listingRoot !== owner.listingRoot || (owner.from !== undefined && typeof owner.from !== 'string') || dependency.from !== owner.from ||
-   dependency.link === true || [dependency.resolved, dependency.version].some(value => typeof value === 'string' && LINKED.test(value))) return null;
+   linkedDependency(dependency)) return null;
   const root = await canonical(dependency.path);
   const manifest = await manifestOf(adapters, path, root);
   if (manifest.name !== pkg || typeof manifest.version !== 'string' || !manifest.version ||

@@ -106,6 +106,8 @@ export const NATIVE_REVIEW_ERROR_CODE = {
 
 
 
+
+
 	                                                       
 
 
@@ -240,6 +242,21 @@ function stderrIsForecastNarration(stderr        )          {
 }
 
 export const NATIVE_REVIEW_RECOVER_DISPOSITION = ["scope_changed", "invalidated", "escalated"]         ;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -1810,8 +1827,7 @@ class NativeReviewPlainCli {
 			["predecessorLineage", request.predecessorLineage],
 			["expectedPredecessorRevision", request.expectedPredecessorRevision],
 			["successorLineage", request.successorLineage],
-			["actor", request.actor],
-			["reason", request.reason],
+			...(request.technical ? [] : [["actor", request.actor], ["reason", request.reason]]),
 		]         ) {
 			if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
 		}
@@ -1831,9 +1847,8 @@ class NativeReviewPlainCli {
 			"--expected-predecessor-revision", request.expectedPredecessorRevision,
 			"--successor-lineage", request.successorLineage,
 			"--disposition", request.disposition,
-			"--actor", request.actor,
-			"--reason", request.reason,
-			...(request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
+			...(request.technical ? [] : ["--actor", request.actor, "--reason", request.reason]),
+			...(request.technical || request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
 		], true, request.signal);
 		return { record: body };
 	}
@@ -1854,6 +1869,18 @@ class NativeReviewPlainCli {
 			"--reason", request.reason,
 			"--maintainer-authorization", request.maintainerAuthorization,
 		], true, request.signal);
+		return this.abandonResult(execution);
+	}
+
+	async technicalAbandon(request                         )                                      {
+		if (!isCanonicalProcessString(request.lineage) || !isCanonicalProcessString(request.expectedRevision)) throw new TypeError("Native technical ABANDON requires a lineage and revision");
+		return this.abandonResult(await this.execute(NATIVE_REVIEW_OPERATION.ABANDON, request.cwd, [
+			"review", "abandon", "--technical", "--cwd", request.cwd,
+			"--lineage", request.lineage, "--expected-revision", request.expectedRevision,
+		], true, request.signal));
+	}
+
+	        abandonResult(execution                     )                             {
 		const result = decode(NATIVE_REVIEW_OPERATION.ABANDON, true, () => decodeNativeMaintenanceResult(execution.body, NATIVE_REVIEW_OPERATION.ABANDON));
 		if (execution.exitCode !== 0) throw nativeError(NATIVE_REVIEW_ERROR_CODE.NON_ZERO, NATIVE_REVIEW_OPERATION.ABANDON, true, "native authority abandonment partially failed", execution.process, true, result.record);
 		return result;
@@ -1896,7 +1923,7 @@ export function nativeReviewAbandonAuthorization(request                        
  * the `review.recover` eligibility binding (`status.target_identity`), which is
  * the identity the successor's initial snapshot takes.
  */
-export function nativeReviewRecoverAuthorization(request                                                                                                                                          )         {
+export function nativeReviewRecoverAuthorization(request                                                                                                                                )         {
 	return [
 		"gentle-ai.review-recovery-authorization/v1",
 		`predecessor_lineage=${request.predecessorLineage}`,
@@ -2749,8 +2776,26 @@ export class NativeReviewCliV216                            {
 		return decode(NATIVE_REVIEW_OPERATION.ASSESS, false, () => decodeReviewAssessmentV1(execution.body));
 	}
 
-	// Recovery commands are version-gated plain CLI operations outside the
-	// negotiated integration-v1 contract, exactly like reviewStatus.
+	// Maintenance is outside the integration contract. Probe the installed CLI,
+	// never a guessed release number or a trial mutation.
+	async supportsTechnicalMaintenance({ cwd, signal }                           )                   {
+		try {
+			const result = await this.adapter({
+				file: this.executablePath(NATIVE_REVIEW_OPERATION.ABANDON, false),
+				arguments: ["review", "abandon", "--help"], cwd, signal,
+				timeoutMs: this.timeoutMs, maxBufferBytes: this.maxBufferBytes,
+			});
+			return result.exitCode === 0 && !result.signal && !result.timedOut && !result.outputLimitExceeded
+				&& !result.stderr.trim() && /^\s*--technical(?:\s|$)/m.test(result.stdout);
+		} catch {
+			return false;
+		}
+	}
+
+	technicalAbandon(request                         )                                      {
+		return this.plain.technicalAbandon(request);
+	}
+
 	reclaim(request                            )                                      {
 		return this.plain.reclaim(request);
 	}

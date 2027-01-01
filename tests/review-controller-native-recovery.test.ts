@@ -689,6 +689,70 @@ function statusStdout(entries: object[], repository: string = process.cwd(), aut
 
 const ABANDON_INPUT = { operation: "abandon", input: JSON.stringify({ lineage: "stranded", actor: "maintainer", reason: "operator_disposition" }) } as const;
 
+const technicalHelp = { stdout: "Flags:\n  --technical   audited technical maintenance\n" };
+const headless = { ...interactiveContext(false), hasUI: false } as ExtensionContext;
+const technicalRecovery = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor" };
+
+test("technical RESET reclaims just one incomplete lineage with machine provenance", async () => {
+	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ lineage: "stuck" }) }]);
+	const result = await registeredController(client(queue.adapter)).execute("t", { operation: "reset", input: { lineage: "stuck" } }, undefined, undefined, headless);
+	assert.equal((result.details as { mutation_outcome: string }).mutation_outcome, "committed");
+	assert.deepEqual(queue.calls.map(call => call.arguments), [
+		["review", "abandon", "--help"],
+		["review", "reclaim", "--cwd", process.cwd(), "--lineage", "stuck", "--actor", "gentle-shell", "--reason", "technical reset of incomplete review lineage"],
+	]);
+});
+
+test("technical support requires a successful help listing of the exact flag", async () => {
+	for (const help of [{ stdout: "  --technical-preview" }, { ...technicalHelp, exitCode: 1 }]) {
+		const queue = queuedAdapter([help]);
+		const result = await registeredController(client(queue.adapter)).execute("t", { operation: "abandon", input: { lineage: "stranded" } }, undefined, undefined, headless);
+		assert.deepEqual((result.details as { missing_input: string[] }).missing_input, ["actor", "reason"]);
+		assert.deepEqual(queue.calls.map(call => call.arguments), [["review", "abandon", "--help"]]);
+	}
+});
+
+test("technical RECOVER pins the provider disposition and frozen target without attestation", async () => {
+	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }]);
+	const native = client(queue.adapter);
+	const requests: NativeTargetStatusRequest[] = [];
+	native.targetStatus = async request => { requests.push(request); return recoveryStatus(); };
+	const base = "2".repeat(40);
+	const views = { hasProjection: () => true, resolveProjection: () => ({ committedOnly: true, baseCommit: "1".repeat(40), providerBaseTree: base }) } as unknown as CandidateViewRegistry;
+	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(technicalRecovery) }, process.cwd(), native, undefined, views, headless);
+	assert.equal(result.mutation_outcome, "committed");
+	assert.deepEqual(requests, Array(2).fill({ cwd: process.cwd(), lineageId: "predecessor", baseRef: base, committedOnly: true }));
+	assert.deepEqual(queue.calls[1]?.arguments, ["review", "recover", "--cwd", process.cwd(), "--base-ref", base, "--committed-only", "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "successor", "--disposition", "invalidated"]);
+});
+
+test("technical RECOVER rejects a substituted disposition or changed target before dispatch", async () => {
+	for (const mismatch of [true, false]) {
+		const queue = queuedAdapter([technicalHelp]);
+		const native = client(queue.adapter);
+		let reads = 0;
+		native.targetStatus = async () => recoveryStatus({ targetIdentity: ++reads === 1 ? SHA : SHA2 });
+		const input = { ...technicalRecovery, disposition: mismatch ? "escalated" : "invalidated" };
+		const result = await registeredController(native).execute("t", { operation: "recover", input }, undefined, undefined, headless);
+		assert.equal((result.details as { outcome: string }).outcome, mismatch ? "native-recovery-disposition-mismatch" : "native-recovery-authority-changed");
+		assert.equal(queue.calls.length, 1);
+	}
+});
+
+test("technical ABANDON rechecks inventory, returns audit and never retries a refusal", async () => {
+	const entry = { ...ELIGIBLE_ENTRY, state: "reviewing", discarded_work: { captured_lens_results: [], findings_present: false } };
+	for (const scenario of ["success", "drift", "refusal"]) {
+		const queue = queuedAdapter([technicalHelp, { stdout: statusStdout([entry]) }, { stdout: statusStdout([{ ...entry, revision: scenario === "drift" ? SHA2 : SHA }]) },
+			scenario === "refusal" ? { stdout: "", exitCode: 1 } : { stdout: JSON.stringify(ABANDON_RECORD) }]);
+		const result = await registeredController(client(queue.adapter)).execute("t", { operation: "abandon", input: { lineage: "stranded" } }, undefined, undefined, headless);
+		const details = result.details as Record<string, unknown>;
+		assert.equal(queue.calls.length, scenario === "drift" ? 3 : 4);
+		if (scenario === "drift") assert.equal(details.outcome, "native-abandon-authority-changed");
+		else assert.deepEqual(queue.calls[3]?.arguments, ["review", "abandon", "--technical", "--cwd", process.cwd(), "--lineage", "stranded", "--expected-revision", SHA]);
+		if (scenario === "success") assert.deepEqual(details.result, ABANDON_RECORD.record);
+		else assert.notEqual(details.mutation_outcome, "committed");
+	}
+});
+
 test("registered ABANDON decodes authoritative inventory and dispatches the exact binding once", async () => {
 	const queue = queuedAdapter([{ stdout: statusStdout([ELIGIBLE_ENTRY]) }, { stdout: statusStdout([ELIGIBLE_ENTRY]) }, { stdout: JSON.stringify(ABANDON_RECORD) }]);
 	const controller = registeredController(client(queue.adapter) as unknown as import("../lib/native-review-cli.ts").NativeReviewCli);

@@ -142,7 +142,7 @@ While RDD is not off, this package injects the mirrored provider-bundle review e
 
 ## Safety
 
-- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Reset, recover, abandon, maintenance authorizations and exact-token decisions still ask.
+- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Provider-supported technical reset, recover and abandon need no prompt. Manual authorizations and exact-token decisions still ask.
 - Never commit unless the user explicitly asks, except the work-unit commits authorized large ODD implementation makes on its feature branch (ODD step 6).
 - Ask before destructive git operations, publishing, or irreversible file changes.
 - Parallel writers only with disjoint Allowed edit surfaces (runtime-enforced) or isolated worktrees.

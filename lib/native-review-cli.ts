@@ -95,6 +95,8 @@ export interface NativeReviewCli {
 	reviewStatus(request: NativeReviewStatusRequest): Promise<NativeReviewStatusResult>;
 	targetStatus?(request: NativeTargetStatusRequest): Promise<ReviewStatusV3>;
 	answerConsent?(request: NativeReviewConsentAnswerRequest): Promise<NativeReviewConsentAnswerResult>;
+	supportsTechnicalMaintenance?(request: NativeReviewStatusRequest): Promise<boolean>;
+	technicalAbandon?(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult>;
 	reclaim?(request: NativeReviewReclaimRequest): Promise<NativeReviewRecoveryResult>;
 	recover?(request: NativeReviewRecoverRequest): Promise<NativeReviewRecoveryResult>;
 	abandon?(request: NativeReviewAbandonRequest): Promise<NativeReviewRecoveryResult>;
@@ -249,7 +251,9 @@ export interface NativeReviewReclaimRequest {
 	signal?: AbortSignal;
 }
 
-export interface NativeReviewRecoverRequest {
+type TechnicalAbandonRequest = Pick<NativeReviewAbandonRequest, "cwd" | "lineage" | "expectedRevision" | "signal">;
+
+interface RecoveryTarget {
 	cwd: string;
 	baseRef?: string;
 	committedOnly?: boolean;
@@ -257,11 +261,24 @@ export interface NativeReviewRecoverRequest {
 	expectedPredecessorRevision: string;
 	successorLineage: string;
 	disposition: NativeReviewRecoverDisposition;
+	signal?: AbortSignal;
+}
+
+interface ExplicitRecovery extends RecoveryTarget {
+	technical?: false;
 	actor: string;
 	reason: string;
 	maintainerAuthorization?: string;
-	signal?: AbortSignal;
 }
+
+interface TechnicalRecovery extends RecoveryTarget {
+	technical: true;
+	actor?: never;
+	reason?: never;
+	maintainerAuthorization?: never;
+}
+
+export type NativeReviewRecoverRequest = ExplicitRecovery | TechnicalRecovery;
 
 export const NATIVE_REVIEW_ABANDON_REASONS = ["operator_disposition", "retired_schema"] as const;
 export type NativeReviewAbandonReason = (typeof NATIVE_REVIEW_ABANDON_REASONS)[number];
@@ -1809,8 +1826,7 @@ class NativeReviewPlainCli {
 			["predecessorLineage", request.predecessorLineage],
 			["expectedPredecessorRevision", request.expectedPredecessorRevision],
 			["successorLineage", request.successorLineage],
-			["actor", request.actor],
-			["reason", request.reason],
+			...(request.technical ? [] : [["actor", request.actor], ["reason", request.reason]]),
 		] as const) {
 			if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
 		}
@@ -1830,9 +1846,8 @@ class NativeReviewPlainCli {
 			"--expected-predecessor-revision", request.expectedPredecessorRevision,
 			"--successor-lineage", request.successorLineage,
 			"--disposition", request.disposition,
-			"--actor", request.actor,
-			"--reason", request.reason,
-			...(request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
+			...(request.technical ? [] : ["--actor", request.actor, "--reason", request.reason]),
+			...(request.technical || request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
 		], true, request.signal);
 		return { record: body };
 	}
@@ -1853,6 +1868,18 @@ class NativeReviewPlainCli {
 			"--reason", request.reason,
 			"--maintainer-authorization", request.maintainerAuthorization,
 		], true, request.signal);
+		return this.abandonResult(execution);
+	}
+
+	async technicalAbandon(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult> {
+		if (!isCanonicalProcessString(request.lineage) || !isCanonicalProcessString(request.expectedRevision)) throw new TypeError("Native technical ABANDON requires a lineage and revision");
+		return this.abandonResult(await this.execute(NATIVE_REVIEW_OPERATION.ABANDON, request.cwd, [
+			"review", "abandon", "--technical", "--cwd", request.cwd,
+			"--lineage", request.lineage, "--expected-revision", request.expectedRevision,
+		], true, request.signal));
+	}
+
+	private abandonResult(execution: NativeJsonExecution): NativeReviewRecoveryResult {
 		const result = decode(NATIVE_REVIEW_OPERATION.ABANDON, true, () => decodeNativeMaintenanceResult(execution.body, NATIVE_REVIEW_OPERATION.ABANDON));
 		if (execution.exitCode !== 0) throw nativeError(NATIVE_REVIEW_ERROR_CODE.NON_ZERO, NATIVE_REVIEW_OPERATION.ABANDON, true, "native authority abandonment partially failed", execution.process, true, result.record);
 		return result;
@@ -1895,7 +1922,7 @@ export function nativeReviewAbandonAuthorization(request: Pick<NativeReviewAband
  * the `review.recover` eligibility binding (`status.target_identity`), which is
  * the identity the successor's initial snapshot takes.
  */
-export function nativeReviewRecoverAuthorization(request: Pick<NativeReviewRecoverRequest, "predecessorLineage" | "expectedPredecessorRevision" | "actor" | "reason"> & { targetIdentity: string }): string {
+export function nativeReviewRecoverAuthorization(request: Pick<ExplicitRecovery, "predecessorLineage" | "expectedPredecessorRevision" | "actor" | "reason"> & { targetIdentity: string }): string {
 	return [
 		"gentle-ai.review-recovery-authorization/v1",
 		`predecessor_lineage=${request.predecessorLineage}`,
@@ -2748,8 +2775,26 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 		return decode(NATIVE_REVIEW_OPERATION.ASSESS, false, () => decodeReviewAssessmentV1(execution.body));
 	}
 
-	// Recovery commands are version-gated plain CLI operations outside the
-	// negotiated integration-v1 contract, exactly like reviewStatus.
+	// Maintenance is outside the integration contract. Probe the installed CLI,
+	// never a guessed release number or a trial mutation.
+	async supportsTechnicalMaintenance({ cwd, signal }: NativeReviewStatusRequest): Promise<boolean> {
+		try {
+			const result = await this.adapter({
+				file: this.executablePath(NATIVE_REVIEW_OPERATION.ABANDON, false),
+				arguments: ["review", "abandon", "--help"], cwd, signal,
+				timeoutMs: this.timeoutMs, maxBufferBytes: this.maxBufferBytes,
+			});
+			return result.exitCode === 0 && !result.signal && !result.timedOut && !result.outputLimitExceeded
+				&& !result.stderr.trim() && /^\s*--technical(?:\s|$)/m.test(result.stdout);
+		} catch {
+			return false;
+		}
+	}
+
+	technicalAbandon(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult> {
+		return this.plain.technicalAbandon(request);
+	}
+
 	reclaim(request: NativeReviewReclaimRequest): Promise<NativeReviewRecoveryResult> {
 		return this.plain.reclaim(request);
 	}

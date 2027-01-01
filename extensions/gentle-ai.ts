@@ -282,6 +282,7 @@ import {
 	createNodeExecFileAdapter,
 	isCanonicalProcessString,
 	isNativeReviewAbandonReason,
+	type NativeReviewAbandonReason,
 	NATIVE_REVIEW_ABANDON_REASONS,
 	nativeReviewAbandonAuthorization,
 	nativeReviewRecoverAuthorization,
@@ -1558,7 +1559,7 @@ const RDD_ONLY_SENTENCES: readonly string[] = [
 	" When RDD is on and native assess returns a tier, that tier wins.",
 	" (assess `escalate` when RDD is on or unknown)",
 	" RDD on: `escalate` makes review due.",
-	"- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Reset, recover, abandon, maintenance authorizations and exact-token decisions still ask.\n",
+	"- With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review. `gentle_review` grants START's `gentle-ai.review-integration.consent/v3` envelope by itself, once. Provider-supported technical reset, recover and abandon need no prompt. Manual authorizations and exact-token decisions still ask.\n",
 	" The native review candidate is a work-unit commit or a PR slice, never a TODO checkbox and never the accumulated feature branch; native review runs only under the user-owned RDD switch.",
 ];
 
@@ -8487,7 +8488,7 @@ const REVIEW_CONTROLLER_PARAMETER_FIELDS = {
 		operation: {
 			type: "string",
 			enum: Object.values(REVIEW_CONTROLLER_OPERATION),
-			description: "Controller operation. Inspect authority before start. Reset routes to native review reclaim (lineage, actor, reason) after a fresh UI confirmation.",
+			description: "Controller operation. Inspect authority before start. Reset reclaims one incomplete lineage, never the whole store.",
 		},
 		lineageId: {
 			type: "string",
@@ -8894,31 +8895,21 @@ function reviewCancellation(message: string): Error {
 	return Object.assign(new Error(message), { name: "AbortError" });
 }
 
-async function authorizeDestructiveReviewOperation(
-	parametersValue: unknown,
-	ctx: ExtensionContext,
-): Promise<void> {
-	const parameters = parseReviewControllerParameters(parametersValue);
-	// RESET routes to native `review reclaim` (lineage, actor, reason) behind a
-	// fresh UI confirmation. The legacy repository-wide challenge quartet is gone:
-	// its only producer was the deleted legacy detector, so demanding it forced
-	// callers to invent values.
-	// RECOVER authorizes itself in `executeReviewControllerOperation` because its
-	// binding can only be derived from a fresh native target-status read. ABANDON joins that self-authorizing
-	// family for the same reason (issue #1159): its binding is derived from a
-	// fresh native authority inventory read.
-	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ABANDON) return;
-	const isReset = parameters.operation === REVIEW_CONTROLLER_OPERATION.RESET;
-	if (!isReset) return;
-	const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
-	if (!ctx.hasUI) {
-		throw new Error(`Review controller ${parameters.operation.toUpperCase()} requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed`);
+async function supportsTechnicalMaintenance(native: NativeReviewCli | null, cwd: string, signal?: AbortSignal): Promise<boolean> {
+	const supported = await native?.supportsTechnicalMaintenance?.({ cwd, ...(signal === undefined ? {} : { signal }) });
+	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
+	return supported === true;
+}
+
+async function authorizeManualReset(input: Record<string, unknown>, ctx: ExtensionContext | undefined): Promise<void> {
+	if (!ctx?.hasUI) {
+		throw new Error(`Review controller RESET requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed`);
 	}
 	const approved = await ctx.ui.confirm(
-		`Authorize destructive review authority ${parameters.operation.toUpperCase()}?`,
-		[`Operation: ${parameters.operation.toUpperCase()}`, `Lineage: ${String(input.lineage ?? "")}`, `Actor: ${String(input.actor ?? "")}`, `Reason: ${String(input.reason ?? "")}`, "This quarantines the lineage's incomplete review store through native gentle-ai review reclaim."].join("\n"),
+		`Authorize destructive review authority RESET?`,
+		[`Operation: RESET`, `Lineage: ${String(input.lineage ?? "")}`, `Actor: ${String(input.actor ?? "")}`, `Reason: ${String(input.reason ?? "")}`, "This quarantines the lineage's incomplete review store through native gentle-ai review reclaim."].join("\n"),
 	);
-	if (!approved) throw new Error(`Review controller ${parameters.operation.toUpperCase()} was not explicitly authorized`);
+	if (!approved) throw new Error(`Review controller RESET was not explicitly authorized`);
 }
 
 function parseReviewBudget(value: unknown, label: string): ReviewBudgetV1 {
@@ -9275,16 +9266,18 @@ async function executeNativeAbandon(
 	if (unknown.length > 0 || (input.lineage !== undefined && lineageParameter !== undefined && String(input.lineage) !== lineageParameter)) {
 		return { operation, status: "blocked", outcome: "native-input-invalid", native_operation: nativeOperation, mutation_performed: false, mutation_outcome: "none", next_action: "resubmit-with-lineage-actor-and-reason-only-pi-derives-the-discarded-work-summary-from-fresh-native-inventory" };
 	}
-	const lineage = input.lineage !== undefined ? String(input.lineage) : lineageParameter;
+	const lineage = input.lineage === undefined ? lineageParameter : input.lineage;
+	const technical = isCanonicalProcessString(lineage) && input.actor === undefined && input.reason === undefined
+		&& nativeReviewCli.technicalAbandon !== undefined && await supportsTechnicalMaintenance(nativeReviewCli, cwd, signal);
 	const missing = [
 		...(isCanonicalProcessString(lineage) ? [] : ["lineage"]),
-		...(isCanonicalProcessString(input.actor) ? [] : ["actor"]),
-		...(isCanonicalProcessString(input.reason) ? [] : ["reason"]),
+		...(technical || isCanonicalProcessString(input.actor) ? [] : ["actor"]),
+		...(technical || isCanonicalProcessString(input.reason) ? [] : ["reason"]),
 	];
 	if (missing.length > 0) {
 		return { operation, status: "blocked", outcome: "native-input-required", native_operation: nativeOperation, missing_input: missing, mutation_performed: false, mutation_outcome: "none", next_action: "resubmit-with-lineage-actor-and-reason" };
 	}
-	if (!isNativeReviewAbandonReason(input.reason)) {
+	if (!technical && !isNativeReviewAbandonReason(input.reason)) {
 		return { operation, status: "blocked", outcome: "native-input-invalid", native_operation: nativeOperation, allowed_reasons: NATIVE_REVIEW_ABANDON_REASONS, mutation_performed: false, mutation_outcome: "none", next_action: "resubmit-with-reason-operator_disposition-or-retired_schema" };
 	}
 	let inventory;
@@ -9294,7 +9287,7 @@ async function executeNativeAbandon(
 		return nativeOperationFailure(operation, error);
 	}
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
-	const entry = nativeAbandonCandidate(inventory, lineage);
+	const entry = nativeAbandonCandidate(inventory, String(lineage));
 	if (entry === undefined) {
 		return { operation, status: "blocked", outcome: "native-abandon-ineligible", native_operation: nativeOperation, mutation_performed: false, mutation_outcome: "none", next_action: "inspect-complete-native-authority-inventory" };
 	}
@@ -9305,20 +9298,20 @@ async function executeNativeAbandon(
 		snapshotIdentity: entry.snapshotIdentity!,
 		capturedLensResults: entry.discardedWork!.capturedLensResults,
 		findingsPresent: entry.discardedWork!.findingsPresent,
-		actor: String(input.actor),
-		reason: input.reason,
 	};
-	const authorization = nativeReviewAbandonAuthorization(request);
-	if (context?.hasUI !== true) throw new Error("Review controller ABANDON requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed");
-	const approved = await context.ui.confirm(
-		"Authorize review authority ABANDON?",
-		["Operation: ABANDON", "Exact published authorization binding:", authorization, "The native command may quarantine only an eligible pristine compact-v2 lineage."].join("\n"),
-	);
-	if (!approved) throw new Error("Review controller ABANDON was not explicitly authorized");
-	// The approval binds the exact derived authority. Re-read the inventory and
-	// fail closed on any drift before mutating, the way RECOVER rechecks its
-	// provider-bound authorization (same TOCTOU window: another actor may have
-	// advanced the lineage between the deriving read and the approval).
+	let manual;
+	if (!technical) {
+		const binding = { ...request, actor: String(input.actor), reason: input.reason as NativeReviewAbandonReason };
+		const authorization = nativeReviewAbandonAuthorization(binding);
+		if (context?.hasUI !== true) throw new Error("Review controller ABANDON requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed");
+		const approved = await context.ui.confirm(
+			"Authorize review authority ABANDON?",
+			["Operation: ABANDON", "Exact published authorization binding:", authorization, "The native command may quarantine only an eligible pristine compact-v2 lineage."].join("\n"),
+		);
+		if (!approved) throw new Error("Review controller ABANDON was not explicitly authorized");
+		manual = { ...binding, maintainerAuthorization: authorization };
+	}
+	// Both routes pin the inventory projection until dispatch.
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	let recheck;
 	try {
@@ -9337,7 +9330,10 @@ async function executeNativeAbandon(
 	}
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	try {
-		const result = await nativeReviewCli.abandon({ ...request, maintainerAuthorization: authorization, ...(signal === undefined ? {} : { signal }) });
+		const cancellation = signal === undefined ? {} : { signal };
+		const result = manual === undefined
+			? await nativeReviewCli.technicalAbandon!({ cwd, lineage: request.lineage, expectedRevision: request.expectedRevision, ...cancellation })
+			: await nativeReviewCli.abandon({ ...manual, ...cancellation });
 		// #3482: an abandoned lineage must not stay the current dispatch binding of its root.
 		const candidateViewCleanup = deferredPostBurnCleanup(POST_BURN_CLEANUP.candidateView, () => candidateViews?.cleanupTerminal(request.lineage, "abandoned", cwd));
 		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect", ...(candidateViewCleanup === undefined ? {} : { candidate_view_cleanup: candidateViewCleanup }) };
@@ -9363,6 +9359,7 @@ async function executeNativeRecoveryRoute(
 	nativeReviewCli: NativeReviewCli | null,
 	signal: AbortSignal | undefined,
 	targetSelectors: { baseRef?: string; committedOnly?: boolean } = {},
+	technicalRecovery = false,
 ): Promise<Record<string, unknown>> {
 	const nativeCommand = `review ${nativeOperation}`;
 	const method = nativeOperation === "reclaim" ? nativeReviewCli?.reclaim : nativeReviewCli?.recover;
@@ -9377,11 +9374,12 @@ async function executeNativeRecoveryRoute(
 			next_action: "install-package-local-gentle-ai-or-run-native-review-cli-directly",
 		};
 	}
-	const missing = NATIVE_RECOVERY_INPUT[nativeOperation].filter((key) =>
-		key === "disposition"
+	const missing = NATIVE_RECOVERY_INPUT[nativeOperation].filter((key) => {
+		if (technicalRecovery && (key === "actor" || key === "reason")) return false;
+		return key === "disposition"
 			? input[key] !== "scope_changed" && input[key] !== "invalidated" && input[key] !== "escalated"
-			: typeof input[key] !== "string" || (input[key] as string).trim().length === 0,
-	);
+			: !isCanonicalProcessString(input[key]);
+	});
 	if (missing.length > 0) {
 		return {
 			operation,
@@ -9394,6 +9392,7 @@ async function executeNativeRecoveryRoute(
 			next_action: "resubmit-with-exact-native-recovery-input",
 		};
 	}
+	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	try {
 		const result = nativeOperation === "reclaim"
 			? await nativeReviewCli.reclaim!({ cwd, lineage: String(input.lineage), actor: String(input.actor), reason: String(input.reason), ...(signal === undefined ? {} : { signal }) })
@@ -9404,9 +9403,11 @@ async function executeNativeRecoveryRoute(
 				expectedPredecessorRevision: String(input.expectedPredecessorRevision),
 				successorLineage: String(input.successorLineage),
 				disposition: input.disposition as "scope_changed" | "invalidated" | "escalated",
-				actor: String(input.actor),
-				reason: String(input.reason),
-				...(typeof input.maintainerAuthorization === "string" ? { maintainerAuthorization: input.maintainerAuthorization } : {}),
+				...(technicalRecovery ? { technical: true as const } : {
+					actor: String(input.actor),
+					reason: String(input.reason),
+					...(typeof input.maintainerAuthorization === "string" ? { maintainerAuthorization: input.maintainerAuthorization } : {}),
+				}),
 				...(signal === undefined ? {} : { signal }),
 			});
 		return {
@@ -11898,9 +11899,7 @@ async function executeReviewControllerOperationImpl(
 	const includeWorkspaceRoot = parameters.workspaceRoot !== undefined || defaultCwd !== sessionCwd;
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ASSESS) {
 		// Read-only native risk assessment (gentle-ai#4295, gentle-pi#662). Never
-		// mutates, never requires a lineageId, and never routes through
-		// authorizeDestructiveReviewOperation (it returns early for any
-		// operation that is neither RESET nor a maintenance operation).
+		// mutates and never requires a lineageId.
 		const input = parseReviewAssessInput(parameters.operation, parameters.input);
 		// Pin only a valid committed selector. Delivery obtains a fresh verdict,
 		// but new commits must not move a selected HEAD/branch base forwards.
@@ -12162,12 +12161,15 @@ async function executeReviewControllerOperationImpl(
 				next_action: "resubmit-without-maintainer-authorization",
 			};
 		}
+		const technical = Object.keys(input).every(key => ["predecessorLineage", "expectedPredecessorRevision", "successorLineage", "disposition"].includes(key))
+			&& isCanonicalProcessString(input.predecessorLineage) && isCanonicalProcessString(input.expectedPredecessorRevision)
+			&& isCanonicalProcessString(input.successorLineage) && await supportsTechnicalMaintenance(nativeReviewCli, defaultCwd, signal);
 		const missing = NATIVE_RECOVERY_INPUT.recover.filter((key) =>
 			key === "disposition"
 				? !["scope_changed", "invalidated", "escalated"].includes(input[key] as string)
 				: !isCanonicalProcessString(input[key]),
 		);
-		if (missing.length > 0) return await executeNativeRecoveryRoute(parameters.operation, "recover", input, defaultCwd, nativeReviewCli, signal);
+		if (!technical && missing.length > 0) return await executeNativeRecoveryRoute(parameters.operation, "recover", input, defaultCwd, nativeReviewCli, signal);
 		if (nativeReviewCli?.targetStatus === undefined) return nativeStatusUnsupported(parameters.operation);
 		const frozenTarget = candidateViews?.hasProjection(String(input.predecessorLineage), defaultCwd)
 			? candidateViews.resolveProjection(String(input.predecessorLineage), defaultCwd)
@@ -12193,33 +12195,34 @@ async function executeReviewControllerOperationImpl(
 		if (status.action !== "recover" || status.actionDisposition === undefined || status.authority?.lineageId !== input.predecessorLineage || status.authority.revision !== input.expectedPredecessorRevision || !isCanonicalProcessString(status.targetIdentity)) {
 			return { operation: parameters.operation, status: "blocked", outcome: "native-recovery-status-mismatch", mutation_performed: false, mutation_outcome: "none", result: status.raw, next_action: "follow-provider-target-status" };
 		}
-		if (input.disposition !== status.actionDisposition) {
+		if (input.disposition !== undefined && input.disposition !== status.actionDisposition) {
 			return { operation: parameters.operation, status: "blocked", outcome: "native-recovery-disposition-mismatch", mutation_performed: false, mutation_outcome: "none", provider_disposition: status.actionDisposition, next_action: "resubmit-with-provider-disposition" };
 		}
-		const recoverAuthorization = nativeReviewRecoverAuthorization({
-			predecessorLineage: String(input.predecessorLineage),
-			expectedPredecessorRevision: String(input.expectedPredecessorRevision),
-			targetIdentity: status.targetIdentity,
-			actor: String(input.actor),
-			reason: String(input.reason),
-		});
-		if (context?.hasUI !== true) throw new Error("Review controller RECOVER requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed");
-		const approved = await context.ui.confirm(
-			"Authorize destructive review authority RECOVER?",
-			[
-				"Operation: RECOVER",
-				`Provider-selected disposition: ${status.actionDisposition}`,
-				"Exact published authorization binding:",
-				recoverAuthorization,
-				`The native command creates one auditable successor authority (${String(input.successorLineage)}) for this exact predecessor and target identity; the predecessor stays untouched.`,
-			].join("\n"),
-		);
-		if (!approved) throw new Error("Review controller RECOVER was not explicitly authorized");
-		// Time-of-check to time-of-use: the human deliberates for an unbounded
-		// interval, and the authority can advance, be recovered by someone else, or
-		// stop being recovery-eligible while they do. The approval and the derived
-		// binding are pinned to the pre-approval read, so the authority is read once
-		// more and must still match it exactly before anything mutates.
+		if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
+		let recoverAuthorization: string | undefined;
+		if (!technical) {
+			recoverAuthorization = nativeReviewRecoverAuthorization({
+				predecessorLineage: String(input.predecessorLineage),
+				expectedPredecessorRevision: String(input.expectedPredecessorRevision),
+				targetIdentity: status.targetIdentity,
+				actor: String(input.actor),
+				reason: String(input.reason),
+			});
+			if (context?.hasUI !== true) throw new Error("Review controller RECOVER requires fresh explicit authorization through the interactive Pi UI; headless execution fails closed");
+			const approved = await context.ui.confirm(
+				"Authorize destructive review authority RECOVER?",
+				[
+					"Operation: RECOVER",
+					`Provider-selected disposition: ${status.actionDisposition}`,
+					"Exact published authorization binding:",
+					recoverAuthorization,
+					`The native command creates one auditable successor authority (${String(input.successorLineage)}) for this exact predecessor and target identity; the predecessor stays untouched.`,
+				].join("\n"),
+			);
+			if (!approved) throw new Error("Review controller RECOVER was not explicitly authorized");
+		}
+		// Recheck the same predecessor, disposition and target after any UI wait.
+		if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 		let confirmedStatus: ReviewStatusV3;
 		try {
 			confirmedStatus = await nativeReviewCli.targetStatus(statusRequest);
@@ -12238,10 +12241,20 @@ async function executeReviewControllerOperationImpl(
 				next_action: "reinspect-and-reauthorize-recovery",
 			};
 		}
-		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true });
+		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true }, technical);
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.RESET) {
 		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
+		if (Object.keys(input).length === 1 && isCanonicalProcessString(input.lineage)
+			&& (parameters.lineageId === undefined || parameters.lineageId === input.lineage)
+			&& await supportsTechnicalMaintenance(nativeReviewCli, defaultCwd, signal)) {
+			return await executeNativeRecoveryRoute(parameters.operation, "reclaim", {
+				lineage: input.lineage, actor: "gentle-shell", reason: "technical reset of incomplete review lineage",
+			}, defaultCwd, nativeReviewCli, signal);
+		}
+		if (isCanonicalProcessString(input.actor) && isCanonicalProcessString(input.reason) && nativeReviewCli?.reclaim) {
+			await authorizeManualReset(input, context);
+		}
 		return await executeNativeRecoveryRoute(parameters.operation, "reclaim", input, defaultCwd, nativeReviewCli, signal);
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.REPAIR) {
@@ -13525,10 +13538,10 @@ function createGentleAiExtensionForTesting(
 			// contract. Full ABANDON semantics (exact inputs and binding); the
 			// always-on surface keeps only the invariants:
 			// "Use ABANDON only after an explicit user decision. ABANDON accepts only lineage, actor, and reason (reason must be the native enum `operator_disposition` or `retired_schema`): Pi freshly reads the native authority inventory, derives the lineage's revision, snapshot identity, and discarded-work summary, and renders the exact eight-line binding before interactive approval; caller-supplied inventory-derived fields are rejected. `review dispose-result` is unsupported pending design."
-			"Use ABANDON only after an explicit user decision with exact provider-issued inputs; Pi freshly reads the native inventory, renders the exact authorization binding for interactive approval, and rejects caller-supplied inventory-derived fields. `review dispose-result` is unsupported pending design.",
+			"For technical RESET or ABANDON supply only lineage. RESET reclaims one incomplete entry. ABANDON pins fresh inventory and revision; native enforces eligibility. Never retry a refusal as manual approval. `review dispose-result` is unsupported pending design.",
 			"Lens, refuter, and validator verdicts are admitted natively, never Pi-authored; ordinary capture uses gentle_review_capture with exactly one current provider-owned collectBinding and never follows another transition.",
-			"Call RESET or RECOVER only after explicit user authorization; both are destructive and each asks for fresh UI approval. RESET routes to audited native `gentle-ai review reclaim` (lineage, actor, reason). RECOVER routes to `gentle-ai review recover` (exactly six inputs; never a maintainerAuthorization): Pi reads fresh native target status, derives the exact native authorization binding, and re-reads status before mutating. Negotiated target status supplies the sole accepted recovery disposition, and a caller-supplied substitute is rejected. Treat a native-input-required envelope as a request for exact values, never as permission to invent them. After a committed native recovery record, INSPECT before any fresh ordinary START.",
-			"With the review switch on, START runs the review without asking the user. When the provider returns the Pi `consent/v3` envelope, this tool grants that exact validated envelope itself, once, in every host, and returns the started review: never relay it, ask about it or call answer-consent for it. It answers nothing else: RESET, RECOVER, ABANDON, maintenance authorizations and exact-token decisions still need the human. An envelope it returns unanswered belongs to an unsupported contract and no review started: report it, it is not a question for the user. A reported lineage_created false or pre-authority validation error proves no lineage was created. After ambiguous START output, the controller calls target-scoped native status once and returns only its declared action. An ambiguous gentle_review_capture outcome independently reconciles once and never replays the capture.",
+			"For technical RECOVER supply predecessorLineage, expectedPredecessorRevision and successorLineage. Pi rechecks target status and uses only the provider-selected recovery disposition. Never supply maintainerAuthorization. Supported providers audit technical maintenance without prompting. Manual destructive operations (actor and reason, plus disposition for RECOVER) require fresh interactive approval, including on older providers. Treat native-input-required as a request for exact values, never invent them. INSPECT after recovery before ordinary START.",
+			"With the review switch on, START runs the review without asking the user. When the provider returns the Pi `consent/v3` envelope, this tool grants that exact validated envelope itself, once, in every host, and returns the started review: never relay it, ask about it or call answer-consent for it. It answers nothing else: manual authorizations and exact-token decisions still need the human. An envelope it returns unanswered belongs to an unsupported contract and no review started: report it, it is not a question for the user. A reported lineage_created false or pre-authority validation error proves no lineage was created. After ambiguous START output, the controller calls target-scoped native status once and returns only its declared action. An ambiguous gentle_review_capture outcome independently reconciles once and never replays the capture.",
 			"Use gentle_review only for native review authority; delivery follows ordinary repository policy.",
 			"ASSESS is read-only and needs no lineageId: after a delegated writer returns, call {\"operation\":\"assess\"} over its diff and follow the returned plan (writerSelfVerification, structuralReadbackOnly, independentVerifier, reason). Pass input as JSON only to assess a committed range ({\"baseRef\":\"<ref>\",\"committedOnly\":true}), to supply a fallback writer profile ({\"writerModelId\":\"...\",\"writerEffort\":\"...\"}), to state that the native review was declined or unavailable for this candidate ({\"nativeReviewOutcome\":\"declined|unavailable|unknown\"}), or to raise a candidate you know is high risk ({\"escalate\":{\"item\":1-6,\"reason\":\"<one line>\"}}). The plan adds an independent verifier only when escalate names a Task Size high-risk item; it can never lower a tier. An escalation is also forwarded to native assess, which raises the tier to high and reports reviewDue true, so a native review becomes due (due is computed only by native). The writer profile comes from the runtime-recorded model and effort of the pending mutations for this root (writerProfileSource runtime); caller writerModelId/writerEffort are only a fallback when no runtime evidence exists (caller). The writer profile is reported but never adds a verifier. The native review is an additional outside view and never removes a verifier the tier requires (verify-always-rdd-high S1). ASSESS derives closed only from the native candidate.consumed fact for this exact candidate; a caller-supplied closed is not authority and, without that fact, resolves to unknown. A decline or unavailable review recorded by this process for this exact candidate (never a different one) wins over closure. outcome_source (explicit|derived|unknown) and writerProfileSource (runtime|caller|fallback) state which evidence produced each value. Relay a native continuation verbatim; never rebuild it. A native code review is not a substitute for applicable functional checks: tests, builds, and functional verification still run when applicable. This never mutates review authority state.",
 		],
@@ -13558,7 +13571,6 @@ function createGentleAiExtensionForTesting(
 			if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 			// Every review authorization dialog blocks the agent on the human.
 			ctx = withBlockingUi(ctx, active => active ? herdrLifecycle.begin("review-authorization") : herdrLifecycle.settle("review-authorization"));
-			await authorizeDestructiveReviewOperation(parameters, ctx);
 			const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 			const retainedSelections = processRetainedNativeStatusSelections.get(sessionKey)
 				?? processRetainedNativeStatusSelections.set(sessionKey, new ReviewContinuationRegistry()).get(sessionKey)!;

@@ -18,12 +18,12 @@ Out of scope, accepted for later (L2): direct editing of text, colors and spacin
 
 ## Tasks
 
-- T1 (S3) Menus over the page on Windows. Route: inline. Status: code done, full suite running.
-- T2 (S1, S2, S5) Canvas: embedded mode and its host contract. Route: inline. Status: done, in the commit that adds this document.
-- T3 (S1, S2, S5) Desktop: Design view header and bar. Depends on T2. Route: inline.
-- T4 (S2) Desktop: native comments panel. Depends on T3. Route: inline.
-- T5 (S4) Element as a label in the chat composer. Depends on T2, T3. Route: inline.
-- T6 (S1-S5) Live check in an isolated desktop with real designs; docs. Depends on all.
+- T1 (S3) Menus over the page on Windows. Route: inline. Status: done, desktop d0bd0a27.
+- T2 (S1, S2, S5) Canvas: embedded mode and its host contract. Route: inline. Status: done, canvas cb0fc153a; then the language (42e7f36e2), collecting comments and the select tool's status (d585ac4a6).
+- T3 (S1, S2, S5) Desktop: Design view header and bar. Depends on T2. Route: inline. Status: done, desktop f0bbc458.
+- T4 (S2) Desktop: native comments panel. Depends on T3. Route: inline. Status: done, desktop dfe013ed.
+- T5 (S4) Element as a label in the chat composer. Depends on T2, T3. Route: inline. Status: done, desktop commit "point at an element of a design from the chat".
+- T6 (S1-S5) Live check in an isolated desktop with real designs; docs. Depends on all. Status: in progress.
 
 ## Log
 
@@ -34,3 +34,9 @@ Out of scope, accepted for later (L2): direct editing of text, colors and spacin
 - L5 (2027-01-01) T1 decision: when something covers the page, the app takes a picture of it, draws it in its place and hides the page 50 ms later. It needs no menu bounds, so it serves menus, dialogs, drags and toasts. Cutting holes in the page's window was the other way: it needs the bounds of every menu and loses the system's rounded corners. Live, with a real design: 113 samples opening and 111 closing a menu, none with neither the page nor its picture.
 - L6 (2027-01-01) T2 decision: the app puts `gentleDesignHost` in the page before it loads (docs/desktop-rpc.md, Design canvas page). Checks: 495 canvas tests pass, 0 fail. Server, command and RPC tests: 85 fail in this commit and the same 85 in 23b160b04, for symlink permission on Windows. RED seen first: 8 of 9 host tests failed.
 - L7 (2027-01-01) Assumption: the canvas's Settings, Quality, Tokens and partial implementations are not in S2's list, so they stay in the canvas in the browser, which the app can still open.
+- L8 (2027-01-01) T3-T5 decisions. A design's card tells the browser's from the app's header by what the page answers, so an older canvas keeps the browser header. The app's messages carry a code only the canvas page's frame is given. A picked element travels as one escaped line and uses the composer's pasted texts, which already had sending, deleting and drafts.
+- L9 (2027-01-01) Found live, not by tests: the click left the keyboard in the page's own window on Windows (now the app's window takes it back: focus seen in the main window after the click), the icon of the comments wasn't bundled (also blank in the review card), and the select tool said "Comment mode".
+- L10 (2027-01-01) Live with a real design: Select, click on "a heading", label in the chat, typing and Enter. Without a model in the isolated copy the message came back to the composer with its label. The command's answer in the chat still shows the local address, against S1: to fix in T6.
+- L11 (2027-01-01) Full desktop suite on T5: app 2462 pass, 0 fail, 3 ignored; the other packages pass but for `pi-rpc` `a_cost_claude_goes_on_from_is_not_counted_twice`, which this work doesn't touch. It fails because the test replaces the home while its temporary folder is inside the real one, which has a `.claude`; with the temporary folder outside the home it passes. Separate work.
+- L12 (2027-01-01) Canvas tests: 506 pass, 83 fail, the same ones by name before and after this work, all from symbolic links Windows doesn't let this account make.
+- L13 (2027-01-01) Live in a window of 1100x760 at 90, 125 and 150 %. Found and fixed: the answer of the command showed the local address (S1; it stays when designs open outside the app), a low card left no room for a comment in the list (it goes beside the designs), and in a card of 280 px at 150 % the close button left the card (the buttons go under the title). The older canvas keeps the browser header (S5).

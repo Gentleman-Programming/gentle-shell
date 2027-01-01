@@ -27,7 +27,7 @@ function refs(sha: string) {
 function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell: SHELL_SHA }, tools = ["go", "pnpm", "npm"], platform = "darwin",
 	bin = "/usr/bin", suffix = "", invocation = undefined as ((name: string) => Promise<Invocation>) | undefined, fs = fsPromises as typeof fsPromises,
 	migrate = undefined as ((input: { latest: string; owner: () => Promise<unknown> }) => Promise<unknown>) | undefined,
-	failGoInstall = false, failShellInstall = false } = {}) {
+	failGoInstall = false, failShellInstall = false, failSync = false } = {}) {
 	// owner "linked": `npm link` of a source checkout, so npm's global entry points outside npm's root.
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "upgrade-")));
 	const home = join(root, "home");
@@ -40,6 +40,7 @@ function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell
 	mkdirSync(home);
 	const ctx = { env: { PNPM_HOME: pnpmHome }, home };
 	const calls: Call[] = [];
+	const syncs: (Call & { cwd?: string })[] = [];
 	const lines: string[] = [];
 	const fetches: string[] = [];
 	const fetch = async (url: string) => {
@@ -57,6 +58,10 @@ function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell
 			return command === "/usr/bin/npm" || command.endsWith("node.exe") ? { code: 0, stdout: `${npmRoot}\n` } : { code: 1, stdout: "" };
 		}
 		calls.push({ command, argv });
+		if (argv[0] === "sync") {
+			syncs.push({ command, argv, cwd: options.cwd });
+			return { code: failSync ? 1 : 0, stdout: "" };
+		}
 		if (argv[0] === "install" && argv[1]?.includes("gentle-ai/v5/cmd/gentle-ai@")) {
 			if (failGoInstall) return { code: 1, stdout: "" };
 			mkdirSync(options.env!.GOBIN, { recursive: true });
@@ -105,7 +110,7 @@ function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell
 		.map((call) => `${call.command} ${call.argv.join(" ")}`);
 	const manager = (command?: string) => ownerManager({ ctx, platform, packageRoot, adapters: { fs, run, which, ...(invocation ? { invocation } : {}) },
 		...(command === undefined ? {} : { command }) });
-	return { root, home, ctx, calls, roots, lines, fetches, upgrade, installs, manager, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+	return { root, home, ctx, calls, syncs, roots, lines, fetches, upgrade, installs, manager, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 test("a release install that is already the latest release changes nothing", async () => {
@@ -195,6 +200,64 @@ test("a main install already at both latest main commits changes nothing", async
 		assert.equal(await w.upgrade([], "4.0.0-main.6e7e3a18f794"), 0);
 		assert.deepEqual(w.lines, ["gentle-shell is already at the latest main: Gentle Shell 6e7e3a18f794, Gentle AI 1f9d5e6423e3."]);
 		assert.deepEqual(w.calls, []);
+	} finally { w.cleanup(); }
+});
+
+function managedState(w: ReturnType<typeof world>, agents: unknown, dir = join(w.home, ".gentle-ai")) {
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "state.json"), JSON.stringify({ installed_agents: agents }));
+}
+
+test("an AI-only main upgrade syncs exactly the saved global agents with the new binary, outside the caller's project", posixOnly, async () => {
+	const w = world({ commits: { ai: NEW_AI, shell: SHELL_SHA } });
+	try {
+		await onPriorMain(w);
+		managedState(w, ["claude-code", "antigravity"]);
+		assert.equal(await w.upgrade([], "4.0.0-main.6e7e3a18f794"), 0);
+		const dir = join(w.home, ".pi", "gentle-ai", "main", "gentle-ai", NEW_AI);
+		assert.deepEqual(w.syncs, [{ command: join(dir, "gentle-ai"), argv: ["sync", "--scope", "global", "--agents", "claude-code,antigravity"], cwd: dir }]);
+		assert.deepEqual(w.installs(), []);
+		assert.deepEqual(await readChannel(w.ctx, fsPromises), { channel: "main", shellCommit: SHELL_SHA, gentleAiCommit: NEW_AI });
+	} finally { w.cleanup(); }
+});
+
+test("switching to main honors the Gentle AI state override and never discovers unselected agents", posixOnly, async () => {
+	for (const agents of [undefined, [], ["opencode"]]) {
+		const w = world();
+		try {
+			const dir = join(w.home, "custom");
+			Object.assign(w.ctx.env, { GENTLE_AI_HOME: dir });
+			managedState(w, ["claude-code"]);
+			if (agents) managedState(w, agents, dir);
+			assert.equal(await w.upgrade(["--channel", "main"]), 0);
+			assert.deepEqual(w.syncs.map(call => call.argv), agents?.length ? [["sync", "--scope", "global", "--agents", "opencode"]] : []);
+		} finally { w.cleanup(); }
+	}
+});
+
+test("invalid saved IDs cannot expand the managed selection or record a completed upgrade", posixOnly, async () => {
+	const w = world({ commits: { ai: NEW_AI, shell: SHELL_SHA } });
+	try {
+		const files = await onPriorMain(w);
+		const before = files().channel;
+		managedState(w, ["claude-code,opencode"]);
+		await assert.rejects(w.upgrade([], "4.0.0-main.6e7e3a18f794"), /main-agent-sync-failed/);
+		assert.deepEqual(w.syncs, []);
+		assert.equal(files().channel, before);
+	} finally { w.cleanup(); }
+});
+
+test("failed sync reports the active binary and leaves the channel retryable", posixOnly, async () => {
+	const w = world({ commits: { ai: NEW_AI, shell: NEW_SHELL }, failSync: true });
+	try {
+		const files = await onPriorMain(w);
+		const before = files().channel;
+		managedState(w, ["claude-code"]);
+		await assert.rejects(w.upgrade([], "4.0.0-main.6e7e3a18f794"), /main-agent-sync-failed: Gentle AI was updated.*gentle-shell upgrade --channel main/);
+		assert.equal(w.syncs.length, 1);
+		assert.equal(files().channel, before);
+		assert.equal(JSON.parse(files().registration).path, w.syncs[0].command);
+		assert.deepEqual(w.lines, []);
 	} finally { w.cleanup(); }
 });
 
@@ -433,9 +496,11 @@ test("a null rejection in the Gentle AI step is kept when the Shell install fail
 test("a main install whose Gentle AI did not move rebuilds only Gentle Shell", posixOnly, async () => {
 	const w = world({ commits: { ai: AI_SHA, shell: NEW_SHELL } });
 	try {
+		managedState(w, ["claude-code"]);
 		await writeChannel(w.ctx, { channel: "main", shellCommit: SHELL_SHA, gentleAiCommit: AI_SHA }, fsPromises);
 		assert.equal(await w.upgrade([], "4.0.0-main.6e7e3a18f794"), 0);
 		assert.equal(w.calls.some((call) => call.argv[1]?.includes("cmd/gentle-ai@")), false);
+		assert.deepEqual(w.syncs, []);
 		assert.equal(w.installs().length, 1);
 	} finally { w.cleanup(); }
 });

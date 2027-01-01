@@ -404,6 +404,10 @@ export interface TodoSection {
 	body: string[];
 }
 
+function sectionTaskTitle(task: TodoTask): string {
+	return `#${task.id} - ${task.title}`;
+}
+
 // The fullscreen rail's panel section: finished and dropped work fold into one
 // row each, every open task takes one clipped row, and the note of the task in
 // progress (or blocked) hangs under it, e.g. the job it launched.
@@ -413,9 +417,10 @@ export interface TodoSection {
 function sectionTaskRows(task: TodoTask, theme: TodoTheme, width: number): string[] {
 	const glyph = theme.fg(GLYPH_ROLE[task.status], STATUS_GLYPH[task.status]);
 	const focus = task.status === TODO_STATUS.IN_PROGRESS || task.status === TODO_STATUS.BLOCKED;
-	if (!focus) return [renderPanelRow(width, `${glyph} ${theme.fg(STATUS_ROLE[task.status], task.title)}`)];
+	const title = sectionTaskTitle(task);
+	if (!focus) return [renderPanelRow(width, `${glyph} ${theme.fg(STATUS_ROLE[task.status], title)}`)];
 	const titleWidth = Math.max(1, width - PANEL_ROW_INDENT - 2);
-	const rows = wrapTextWithAnsi(task.title, titleWidth).map((line, index) => renderPanelRow(width, `${index === 0 ? glyph : " "} ${theme.fg(STATUS_ROLE[task.status], line)}`));
+	const rows = wrapTextWithAnsi(title, titleWidth).map((line, index) => renderPanelRow(width, `${index === 0 ? glyph : " "} ${theme.fg(STATUS_ROLE[task.status], line)}`));
 	if (!task.note) return rows;
 	const noteWidth = Math.max(1, width - PANEL_ROW_INDENT - 4);
 	return [...rows, ...wrapTextWithAnsi(task.note, noteWidth).map((line, index) => renderPanelRow(width, `${index === 0 ? theme.fg("dim", "└") : " "} ${theme.fg(NOTE_ROLE, line)}`, "", PANEL_ROW_INDENT + 2))];
@@ -439,7 +444,7 @@ export function renderTodoSection(state: TodoState, theme: TodoTheme, width: num
 	if (options.collapsed) {
 		const current = [TODO_STATUS.IN_PROGRESS, TODO_STATUS.PENDING, TODO_STATUS.BLOCKED].map((status) => open.find((task) => task.status === status)).find(Boolean);
 		const row = current
-			? `${theme.fg(GLYPH_ROLE[current.status], STATUS_GLYPH[current.status])} ${theme.fg(STATUS_ROLE[current.status], current.title)}`
+			? `${theme.fg(GLYPH_ROLE[current.status], STATUS_GLYPH[current.status])} ${theme.fg(STATUS_ROLE[current.status], sectionTaskTitle(current))}`
 			: `${theme.fg(GLYPH_ROLE[TODO_STATUS.DONE], STATUS_GLYPH[TODO_STATUS.DONE])} ${theme.fg(NOTE_ROLE, `${done} done`)}`;
 		return { header, body: [renderPanelRow(width, row)] };
 	}

@@ -821,7 +821,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 	white-space: nowrap;
 }
 
-.gd-popover-title code { color: var(--gd-text); }
+.gd-popover-title code { color: var(--gd-text); font: inherit; }
 
 .gd-popover textarea {
 	width: 100%;
@@ -1293,6 +1293,11 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 
 .gd-overflow-flag[hidden] { display: none; }
+
+/* Too narrow for its measures whole: the name alone, and the label's title has them. */
+@container (max-width: 160px) {
+	.gd-size-dim, .gd-size-scale { display: none; }
+}
 
 /* A phone's frame in a narrow canvas: its name and its warning take the frame's whole width. */
 @container (max-width: 90px) {

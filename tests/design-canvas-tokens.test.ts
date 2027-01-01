@@ -541,7 +541,7 @@ test("while the panel shows, quick passes over other elements keep it, so the po
 	canvas.run();
 	assert.equal(title(), "p.or", "no report changes it while the pointer is on it");
 	$(canvas, "gd-inspector-fix").dispatch("click");
-	assert.equal($(canvas, "gd-popover-target").textContent, "01-a.html · or pay with card", "Ask the agent to fix opens the element the panel showed");
+	assert.equal($(canvas, "gd-popover-target").textContent, "First · or pay with card", "Ask the agent to fix opens the element the panel showed");
 	assert.match($(canvas, "gd-popover-text").value, /^Fix the values on main > p\.or /);
 });
 
@@ -793,7 +793,7 @@ test("Ask the agent to fix opens the comment box on that element, prefilled with
 	$(canvas, "gd-inspector-fix").dispatch("click");
 	assert.equal($(canvas, "gd-popover").hidden, false);
 	assert.equal(shown(canvas), false, "the comment box takes the panel's place");
-	assert.equal($(canvas, "gd-popover-target").textContent, "01-a.html · or pay with card");
+	assert.equal($(canvas, "gd-popover-target").textContent, "First · or pay with card");
 	const text = $(canvas, "gd-popover-text").value;
 	const lines = text.split("\n");
 	assert.equal(lines[0], "Fix the values on main > p.or that are off the design system (design/system.md):");

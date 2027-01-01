@@ -18,8 +18,9 @@ const LABEL_HEIGHT = 44;
 const HANDOFF_LABEL_HEIGHT = 72;
 // The narrowest artboard on screen whose label has room for its buttons beside the title.
 const COMPACT_WIDTH = 300;
-// How much larger another arrangement must show the artboards before it replaces the one picked for the window.
-const BETTER_FIT = 1.2;
+// How much larger another arrangement must show the artboards before it replaces the one picked for the window: enough
+// that a resize doesn't flip between two, and not so much that closing a side panel leaves the one it needed.
+const BETTER_FIT = 1.1;
 // The zoom the labels' room is sized for never goes under this one.
 const LABEL_ZOOM_MIN = 0.05;
 

@@ -227,8 +227,11 @@ export function init(ctx) {
 		const pin = board?.pins.querySelector(`[data-id="${win.CSS.escape(id)}"]`);
 		const target = pin ?? board?.frame;
 		if (!target) return;
+		// Mid-glide the artboard measures where it was, not where it is going.
+		actions.endGlide();
 		const viewport = els.viewport.getBoundingClientRect();
 		const rect = target.getBoundingClientRect();
+		actions.glide();
 		actions.panBy(viewport.left + viewport.width / 2 - (rect.left + rect.width / 2), viewport.top + viewport.height / 2 - (rect.top + rect.height / 2));
 	}
 

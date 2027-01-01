@@ -211,5 +211,5 @@ export function init(ctx) {
 	els.zoomOut.addEventListener("click", () => zoomAtCenter(0.8));
 	els.fit.addEventListener("click", showAll);
 
-	return { applyView, glide, zoomAt, zoomAtCenter, panBy, fit, showAll, refit, handleWheel };
+	return { applyView, glide, endGlide, zoomAt, zoomAtCenter, panBy, fit, showAll, refit, handleWheel };
 }

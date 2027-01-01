@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
-import { type CanvasFixture, FakeElement, flush, inspectorPick, loadCanvas, read } from "./support/design-canvas-dom.ts";
+import { type CanvasFixture, click, FakeElement, flush, inspectorPick, loadCanvas, read } from "./support/design-canvas-dom.ts";
 
 // The host contract (canvas-host.js, design-native-view S1, S2, S4, S5): an app that shows the canvas in a web view
 // puts `gentleDesignHost` in the page before it loads, draws the controls itself, and the page draws the artboards.
@@ -193,4 +193,39 @@ test("theme-early.js marks a hosted page and paints the host's colors, and nothi
 test("canvas.css hides the canvas's own bar, rail, panel and Implement only under a host", () => {
 	const css = read("canvas.css");
 	assert.match(css, /:root\[data-host\] :is\(\.gd-bar, \.gd-rail, \.gd-panel, \.gd-implement\) \{\s*display: none;/);
+});
+
+test("a comment of another artboard lands in the middle of the view, also from an open artboard that glides away", async () => {
+	const { canvas, state, command } = await hosted({ "/t/api/designs/alpha/comments": { comments: [comment("a", { file: "02-b.html" })] } });
+	canvas.viewport.rect = { left: 0, top: 0, width: 600, height: 400 };
+	// Where the second artboard is for the world's transform; while the world glides, the browser answers with where it was.
+	const placed = () => {
+		const [x, y, zoom] = canvas.world.style.transform.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
+		return { left: x + 1000 * zoom, top: y + 200 * zoom, width: 400 * zoom, height: 300 * zoom };
+	};
+	canvas.boards[1].frame.getBoundingClientRect = () => (canvas.world.classes.has("gd-gliding") ? { left: 9000, top: 9000, width: 400, height: 300 } : placed());
+	await command({ type: "focus", file: "01-a.html" });
+	await command({ type: "comment", id: "a" });
+	assert.equal(state().focus, null);
+	const { left, top, width, height } = placed();
+	assert.ok(Math.abs(left + width / 2 - 300) < 1 && Math.abs(top + height / 2 - 200) < 1, JSON.stringify(placed()));
+});
+
+test("an open artboard has one way back: the host's, whose room the artboard takes", async () => {
+	const openArtboard = async (canvas: CanvasFixture) => {
+		canvas.viewport.rect = { left: 0, top: 0, width: 600, height: 200 };
+		click(canvas.boards[0].shield!, 20, 20);
+		await flush();
+		return Number.parseFloat(canvas.boards[0].frame.style.height);
+	};
+	const browser = await loadCanvas();
+	const alone = await openArtboard(browser);
+	assert.equal(browser.document.getElementById("gd-back").hidden, false);
+	const { canvas, state, command } = await hosted();
+	await command({ type: "focus", file: "01-a.html" });
+	await command({ type: "focus", file: null });
+	const inHost = await openArtboard(canvas);
+	assert.equal(state().focus, "01-a.html");
+	assert.equal(canvas.document.getElementById("gd-back").hidden, true);
+	assert.ok(inHost > alone, `${inHost} > ${alone}`);
 });

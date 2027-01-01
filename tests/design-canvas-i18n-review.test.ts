@@ -189,12 +189,12 @@ test("the comment box in Spanish: its title, field, placeholder, screenshot cont
 		];
 	};
 	await bothWays(canvas, box, [
-		"Comment on", "01-a.html · Home Tours", "Comment", "What should change?",
+		"Comment on", "First · Home Tours", "Comment", "What should change?",
 		"Attach screenshot", "Or paste an image, or drop one here (PNG, JPEG, WebP or GIF, up to 5 MB)", "Attached screenshot", "Remove",
 		"Cancel", "Implement only this", "Build only this element in the project; the field is an optional note", "Send",
 		"Write a comment of 1 to 2000 characters.",
 	], [
-		"Comentar en", "01-a.html · Home Tours", "Comentario", "¿Qué debería cambiar?",
+		"Comentar en", "First · Home Tours", "Comentario", "¿Qué debería cambiar?",
 		"Adjuntar captura", "O pega una imagen, o suéltala aquí (PNG, JPEG, WebP o GIF, hasta 5 MB)", "Captura adjunta", "Quitar",
 		"Cancelar", "Implementar solo esto", "Construir solo este elemento en el proyecto; el campo es una nota opcional", "Enviar",
 		"Escribe un comentario de 1 a 2000 caracteres.",

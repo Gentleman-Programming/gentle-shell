@@ -256,7 +256,7 @@ test("a comment being written keeps its element and view when the panel toggles 
 	canvas.viewport.rect = { left: 0, top: 50, width: 1800, height: 900 };
 	canvas.document.getElementById("gd-panel-toggle").dispatch("click");
 	assert.equal(popover.hidden, false, "the comment box stays open");
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "01-a.html · Buy now", "named by its text");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "First · Buy now", "named by its text");
 	assert.equal(canvas.document.getElementById("gd-popover-target").title, "01-a.html · #cta", "the selector in the tooltip");
 	assert.equal(canvas.world.style.transform, view, "the view waits until the comment box closes");
 	// Once it closes, the next size change fits again.
@@ -277,7 +277,7 @@ test("a pick on another artboard clears the previous artboard's pick; a new pick
 	canvas.message(second.frame.contentWindow, inspectorPick(second.frame, pick));
 	assert.equal(clears(first), 1, "the first artboard's highlight is cleared");
 	assert.equal(clears(second), 0);
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "02-b.html · Buy now");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "Second · Buy now");
 });
 
 test("a comment whose element reports a 0x0 rect (hidden or not rendered) gets no pin", async () => {

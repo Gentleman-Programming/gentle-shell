@@ -96,87 +96,143 @@ export function readSessionProfileDisk(
 		const sessionId = source.getSessionId();
 		const path = source.getSessionFile();
 		const rawBranch = source.getBranch();
-		if (!typeString(sessionId) || !typeString(path) || !Array.isArray(rawBranch))
-			return unavailable("missing-source");
-		// Validate own required candidate metadata before serialization can hide
-		// missing/inherited fields. Ordinary branch entries have no profile meaning.
-		for (const raw of rawBranch) {
-			if (
-				isSessionProfileFamilyEntry(raw) &&
-				!hasSessionProfileCandidateMetadata(raw)
-			)
-				return unavailable("invalid-candidate-metadata");
-		}
+		const invalid = invalidCapture(sessionId, path, rawBranch);
+		if (invalid) return invalid;
 		const branch = snapshot(rawBranch) as unknown[];
-		const failed = new Set(options.knownFailedEntryIds);
-		let entryIndex = -1;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const candidate = branch[index];
-			if (
-				isSessionProfileFamilyEntry(candidate) &&
-				!failed.has((candidate as { id?: unknown }).id as string)
-			) {
-				entryIndex = index;
-				break;
-			}
-		}
-		let text: string;
-		try {
-			text = (options.readFile ?? ((file) => readFileSync(file, "utf8")))(path);
-		} catch {
-			return unavailable("unreadable-file");
-		}
-		if (
-			source.getSessionId() !== sessionId ||
-			source.getSessionFile() !== path ||
-			!isDeepStrictEqual(snapshot(source.getBranch()), branch)
-		)
-			return unavailable("source-changed");
-		const disk = new Map<
-			string,
-			{ value: Record<string, unknown>; lineNumber: number }
-		>();
-		let foundHeader = false;
-		const lines = text.split("\n");
-		for (let index = 0; index < lines.length; index++) {
-			if (!lines[index].trim()) continue;
-			const lineNumber = index + 1;
-			let value: unknown;
-			try {
-				value = JSON.parse(lines[index]);
-			} catch {
-				// Pi's session parser skips malformed lines, so a file Pi opens must
-				// not become permanently indeterminate here.
-				continue;
-			}
-			if (!record(value)) return unavailable("invalid-record", lineNumber);
-			if (!foundHeader) {
-				if (value.type !== "session" || value.id !== sessionId)
-					return unavailable("session-header-mismatch", lineNumber);
-				foundHeader = true;
-				continue;
-			}
-			if (!metadata(value) || value.type === "session")
-				return unavailable("invalid-record", lineNumber);
-			if (disk.has(value.id as string) || value.id === sessionId)
-				return unavailable("duplicate-id", lineNumber);
-			disk.set(value.id as string, { value, lineNumber });
-		}
-		if (!foundHeader) return unavailable("missing-header");
-		if (entryIndex < 0) return { status: "absent" };
-		const selected = branch[entryIndex] as Record<string, unknown>;
-		const saved = disk.get(selected.id as string);
-		if (!saved) return unavailable("selected-record-missing");
-		if (!isDeepStrictEqual(selected, saved.value))
-			return unavailable("selected-record-mismatch", saved.lineNumber);
-		const semantic = readSessionProfileEntry({
-			type: selected.type as string,
-			customType: selected.customType as string,
-			data: selected.data,
-		});
-		return { ...semantic, entryIndex, lineNumber: saved.lineNumber };
+		return readCaptured(
+			sessionId as string,
+			path as string,
+			branch,
+			options,
+			() =>
+				source.getSessionId() === sessionId &&
+				source.getSessionFile() === path &&
+				isDeepStrictEqual(snapshot(source.getBranch()), branch),
+		);
 	} catch {
 		// Never expose exception messages or record contents (including getters).
 		return unavailable("unserializable-source");
 	}
+}
+
+/**
+ * Internal seam for the append controller only; not part of the reader's public
+ * contract. Same rules and result as readSessionProfileDisk, but the pre-read
+ * observation is the caller's own capture: `branch` must be a detached JSON copy
+ * taken from the source immediately before this call, and `unchanged` must take
+ * a fresh capture of the source after the file read and compare session ID,
+ * session file and the complete branch content with that capture. It is called
+ * at most once, only after a successful file read; an exception it throws is
+ * reported as unserializable-source. Nothing is cached across calls.
+ */
+export function readCapturedSessionProfileDisk(
+	captured: { sessionId: unknown; path: unknown; branch: unknown },
+	options: DiskProfileOptions,
+	unchanged: () => boolean,
+): DiskProfileResult {
+	try {
+		const { sessionId, path, branch } = captured;
+		const invalid = invalidCapture(sessionId, path, branch);
+		if (invalid) return invalid;
+		return readCaptured(
+			sessionId as string,
+			path as string,
+			branch as unknown[],
+			options,
+			unchanged,
+		);
+	} catch {
+		return unavailable("unserializable-source");
+	}
+}
+
+function invalidCapture(
+	sessionId: unknown,
+	path: unknown,
+	rawBranch: unknown,
+): DiskProfileResult | undefined {
+	if (!typeString(sessionId) || !typeString(path) || !Array.isArray(rawBranch))
+		return unavailable("missing-source");
+	// Validate own required candidate metadata before serialization can hide
+	// missing/inherited fields. Ordinary branch entries have no profile meaning.
+	for (const raw of rawBranch) {
+		if (
+			isSessionProfileFamilyEntry(raw) &&
+			!hasSessionProfileCandidateMetadata(raw)
+		)
+			return unavailable("invalid-candidate-metadata");
+	}
+	return undefined;
+}
+
+/** Shared read of a detached branch; throws are mapped by the callers. */
+function readCaptured(
+	sessionId: string,
+	path: string,
+	branch: unknown[],
+	options: DiskProfileOptions,
+	unchanged: () => boolean,
+): DiskProfileResult {
+	const failed = new Set(options.knownFailedEntryIds);
+	let entryIndex = -1;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const candidate = branch[index];
+		if (
+			isSessionProfileFamilyEntry(candidate) &&
+			!failed.has((candidate as { id?: unknown }).id as string)
+		) {
+			entryIndex = index;
+			break;
+		}
+	}
+	let text: string;
+	try {
+		text = (options.readFile ?? ((file) => readFileSync(file, "utf8")))(path);
+	} catch {
+		return unavailable("unreadable-file");
+	}
+	if (!unchanged()) return unavailable("source-changed");
+	const disk = new Map<
+		string,
+		{ value: Record<string, unknown>; lineNumber: number }
+	>();
+	let foundHeader = false;
+	const lines = text.split("\n");
+	for (let index = 0; index < lines.length; index++) {
+		if (!lines[index].trim()) continue;
+		const lineNumber = index + 1;
+		let value: unknown;
+		try {
+			value = JSON.parse(lines[index]);
+		} catch {
+			// Pi's session parser skips malformed lines, so a file Pi opens must
+			// not become permanently indeterminate here.
+			continue;
+		}
+		if (!record(value)) return unavailable("invalid-record", lineNumber);
+		if (!foundHeader) {
+			if (value.type !== "session" || value.id !== sessionId)
+				return unavailable("session-header-mismatch", lineNumber);
+			foundHeader = true;
+			continue;
+		}
+		if (!metadata(value) || value.type === "session")
+			return unavailable("invalid-record", lineNumber);
+		if (disk.has(value.id as string) || value.id === sessionId)
+			return unavailable("duplicate-id", lineNumber);
+		disk.set(value.id as string, { value, lineNumber });
+	}
+	if (!foundHeader) return unavailable("missing-header");
+	if (entryIndex < 0) return { status: "absent" };
+	const selected = branch[entryIndex] as Record<string, unknown>;
+	const saved = disk.get(selected.id as string);
+	if (!saved) return unavailable("selected-record-missing");
+	if (!isDeepStrictEqual(selected, saved.value))
+		return unavailable("selected-record-mismatch", saved.lineNumber);
+	const semantic = readSessionProfileEntry({
+		type: selected.type as string,
+		customType: selected.customType as string,
+		data: selected.data,
+	});
+	return { ...semantic, entryIndex, lineNumber: saved.lineNumber };
 }

@@ -469,6 +469,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	const now = overrides.now ?? (() => Date.now());
 	let outputDir: string | undefined;
 	let nextFrame = 0;
+	let generation = 0;
 	let settled = 0;
 	let activeRun = false;
 	const notices = new ChildJobNotices();
@@ -480,7 +481,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		// owns that gap until onSettled hands the exit over to the notice set.
 		const pending = jobs.pending() > 0 || notices.pending || activeRun || settled === 0;
 		const summaries = notices.summaries();
-		const state = { running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined };
+		const state = { generation: key ? ++generation : undefined, running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined };
 		try { if (key) checkpointJobs(dir, key, state); }
 		catch { /* Preserve the last durable warning and still try IPC. */ }
 		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState(state) }); }
@@ -490,7 +491,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		beforeStart(job) {
 			notices.start(job.id, job.command);
 			try {
-				if (key) checkpointJobs(dir, key, { running: jobs.running() + 1, pending: true, jobs: notices.summaries() });
+				if (key) checkpointJobs(dir, key, { generation: ++generation, running: jobs.running() + 1, pending: true, jobs: notices.summaries() });
 			} catch {
 				notices.stop(job.id);
 				throw new Error("Cannot persist child job state; command was not started.");

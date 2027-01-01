@@ -275,8 +275,8 @@ test("P-C the child's own job output directory is removed at session shutdown", 
 	}
 });
 
-for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure"]) {
-	test(`durable job: no RPC or IPC job events, ${outcome}`, async t => {
+for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launch failure", "stale disk after stop", "stale disk after consume"]) {
+	test(`durable job: recovery, ${outcome}`, async t => {
 		const jobs = fakeJobShell();
 		t.after(jobs.cleanup);
 		const child = fakeChild({ exitOnKill: false, exitOnStdinEnd: false });
@@ -296,7 +296,8 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 			if (outcome === "launch failure") throw new Error("rejected execution");
 			return exec(...args);
 		};
-		gentleAgents(pi.api, env, { home: jobs.dir, childIpc: ownedIpc().ipc, jobShell: () => shell, jobOutputDir: () => jobs.dir });
+		const wire = ownedIpc();
+		gentleAgents(pi.api, env, { home: jobs.dir, childIpc: wire.ipc, jobShell: () => shell, jobOutputDir: () => jobs.dir });
 		const start = pi.tools.get("bash_background").execute("b", { command: "gh private-arg", label: "private-label" }, undefined, undefined, ctx);
 		if (outcome === "launch failure") {
 			await assert.rejects(start, /rejected execution/);
@@ -305,18 +306,25 @@ for (const outcome of ["exit", "cancel", "consume", "stop", "early exit", "launc
 		} else await start;
 		assert.equal((await loadStoredTask(dir, task.id))?.task.sessionPath, "/sessions/child.jsonl");
 		const lost = outcome === "exit" || outcome === "early exit" || outcome === "cancel";
-		if (outcome === "consume") {
+		const stale = outcome.startsWith("stale disk");
+		const previous = readFileSync(path);
+		if (stale) writeFileSync(path, "invalid"); // Fail subsequent checkpoint writes, not IPC.
+		if (outcome.endsWith("consume")) {
 			const delivered = Promise.withResolvers<void>();
 			const send = pi.api.sendMessage;
 			pi.api.sendMessage = (msg: unknown, options: unknown) => { send(msg, options); delivered.resolve(); };
 			jobs.runs[0].exit(0);
 			await delivered.promise;
 			await pi.fire("message_start", { message: { ...pi.sent[0].message, role: "custom" } });
-			assert.match(readFileSync(path, "utf8"), /job-1/);
+			if (!stale) assert.match(readFileSync(path, "utf8"), /job-1/);
 		}
-		if (outcome === "stop") await pi.tools.get("job_stop").execute("s", { job_id: "job-1" }, undefined, undefined, ctx);
+		if (outcome.endsWith("stop")) await pi.tools.get("job_stop").execute("s", { job_id: "job-1" }, undefined, undefined, ctx);
 		if (outcome !== "early exit") {
 			await pi.fire("agent_settled");
+			if (stale) {
+				writeFileSync(path, previous);
+				for (const frame of wire.frames) child.message(frame);
+			}
 			child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
 			child.emit({ type: "agent_settled" });
 			await tick();

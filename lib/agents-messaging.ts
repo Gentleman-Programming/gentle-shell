@@ -123,6 +123,8 @@ export function validJobSummaries(value: unknown): value is string[] {
 
 /** The bounded state a child reports about its own background jobs. */
 export interface ChildJobState {
+	/** Child-local sequence shared by IPC and disk, independent of RPC settlement. */
+	generation?: number;
 	jobs?: string[];
 	running: number;
 	/* True while the child still considers itself pending, even with no running job. */
@@ -133,26 +135,28 @@ export interface ChildJobState {
 
 /** Encodes the child-side job report; see `parseChildJobState`. */
 export function formatChildJobState(state: ChildJobState): string {
-	return JSON.stringify({ running: state.running, pending: state.pending, settled: state.settled, jobs: state.jobs });
+	return JSON.stringify({ running: state.running, pending: state.pending, settled: state.settled, jobs: state.jobs, generation: state.generation });
 }
 
 /** Decodes a job frame message; undefined for anything that is not the exact shape. */
 export function parseChildJobState(message: string): ChildJobState | undefined {
 	let value: unknown;
 	try { value = JSON.parse(message); } catch { return undefined; }
-	if (!record(value) || !exact(value, ["running", "pending", "settled", "jobs"])) return undefined;
-	const { running, pending, settled, jobs } = value;
+	if (!record(value) || !exact(value, ["running", "pending", "settled", "jobs", "generation"])) return undefined;
+	const { running, pending, settled, jobs, generation } = value;
+	if (generation !== undefined && (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1)) return undefined;
+	const version = typeof generation === "number" ? { generation } : {};
 	if (typeof running !== "number" || !Number.isSafeInteger(running) || running < 0 || running > CHILD_JOB_MAX_RUNNING) return undefined;
 	if (typeof pending !== "boolean") return undefined;
 	if (jobs !== undefined) {
 		if (!pending || settled !== undefined || !validJobSummaries(jobs)) return undefined;
-		return { running, pending, jobs };
+		return { running, pending, jobs, ...version };
 	}
 	if (settled !== undefined) {
 		if (running !== 0 || pending || typeof settled !== "number" || !Number.isSafeInteger(settled) || settled < 1) return undefined;
-		return { running, pending, settled };
+		return { running, pending, settled, ...version };
 	}
-	return { running, pending };
+	return { running, pending, ...version };
 }
 
 export function parseChildFrame(value: unknown): { frame?: ChildFrame; id?: string; error?: string } {

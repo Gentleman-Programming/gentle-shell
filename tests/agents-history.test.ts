@@ -118,6 +118,23 @@ test("concurrent saves of one task land on disk in call order, so a later termin
 	assert.deepEqual(readdirSync(orderedDir).filter((name) => name.endsWith(".tmp")), []);
 });
 
+// Windows refuses to rename over a file somebody is reading, which left the
+// launch record on disk and lost the result.
+test("a finished task is saved although somebody is reading its launch record", async () => {
+	const folder = join(root, "read-while-saved");
+	await saveTask(folder, { ...task("t", 1), status: TASK_STATUS.RUNNING, result: null }, emptyThread());
+	const reader = await promises.open(join(folder, "t.json"), "r");
+	const saved = saveTask(folder, task("t", 1), emptyThread());
+	saved.catch(() => {});
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	await reader.close();
+	await saved;
+	const stored = await loadStoredTask(folder, "t");
+	assert.equal(stored?.task.status, TASK_STATUS.COMPLETED);
+	assert.equal(stored?.task.result, "ok");
+	assert.deepEqual(readdirSync(folder), ["t.json"]);
+});
+
 test("durable job: recovery fences surviving children and retries transient reads", t => {
 	const folder = join(root, "retry");
 	const record = task("retry", 1);

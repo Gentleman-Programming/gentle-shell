@@ -174,6 +174,16 @@ export function init(ctx) {
 		if (event.key === "Escape") {
 			event.preventDefault();
 			closePopover();
+		} else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+			event.preventDefault();
+			if (!event.repeat && !event.isComposing && !els.send.disabled) els.form.requestSubmit();
+		} else if (event.key === "Tab") {
+			// The designs behind the box take no focus while it is open: Tab goes around its controls.
+			const controls = [els.text, els.shotPreview.hidden ? els.shotAttach : els.shotRemove, els.cancel, els.partAdd, els.send].filter((control) => !control.disabled);
+			const [from, to] = event.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
+			if (event.target !== from) return;
+			event.preventDefault();
+			to.focus();
 		}
 	});
 	doc.addEventListener("keydown", (event) => {

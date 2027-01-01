@@ -393,5 +393,6 @@ export const ES = Object.freeze({
 		cancel: "Cancelar",
 		implementOnly: "Implementar solo esto",
 		send: "Enviar",
+		sendTitle: "Ctrl+Enter",
 	},
 });

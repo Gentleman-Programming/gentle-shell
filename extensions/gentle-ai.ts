@@ -287,6 +287,8 @@ import {
 	nativeReviewAbandonAuthorization,
 	nativeReviewRecoverAuthorization,
 	NATIVE_REVIEW_AUTHORITY_STATUS,
+	NATIVE_REVIEW_LOCK_STATUS,
+	type NativeReviewStatusResult,
 	type NativeReviewAuthorityEntry,
 
 	NativeReviewCliError,
@@ -11122,6 +11124,21 @@ interface NegotiatedHostTransportStatus {
 }
 const reviewTransportRefusalByProvider = new WeakMap<object, ReviewTransportRefusal>();
 
+// Contracted STATUS projects a legitimate successor as a fresh START, just
+// like an occupied but empty directory. Only inventory proves ownership.
+function hasReviewPredecessor(inventory: NativeReviewStatusResult, lineage: unknown): boolean {
+	if (!inventory.complete || !inventory.authoritative || !isCanonicalProcessString(lineage)
+		|| inventory.locks.some(lock => lock.status !== NATIVE_REVIEW_LOCK_STATUS.RELEASED)) return false;
+	const matches = inventory.entries.filter(entry => entry.lineageId === lineage);
+	const entry = matches[0];
+	if (matches.length !== 1 || !entry || entry.version !== "compact-v2" || entry.problems.length !== 0
+		|| !isCanonicalProcessString(entry.revision) || !entry.snapshotIdentity) return false;
+	// Native inventory marks a recovery graph head as recovered regardless of state.
+	const recovered = entry.status === NATIVE_REVIEW_AUTHORITY_STATUS.RECOVERED && entry.recovery !== undefined;
+	return (entry.state === "escalated" && (recovered || entry.status === NATIVE_REVIEW_AUTHORITY_STATUS.ESCALATED))
+		|| (entry.state === "correction_required" && (recovered || entry.status === NATIVE_REVIEW_AUTHORITY_STATUS.ACTIVE));
+}
+
 // odd/tasks/review-one-call.md L19: the STATUS opt-in for a stopped review's
 // non-blocking findings (gentle-ai#6088) is asked only by facade calls that
 // gentle_review_run dispatches. The scope is set by the run around its own
@@ -13739,6 +13756,16 @@ function createGentleAiExtensionForTesting(
 							const operation = name === "gentle_review" ? args.operation as ReviewControllerOperation : REVIEW_CONTROLLER_OPERATION.START;
 							const gated = await resolveReviewModeGate(nativeReviewCli, operation, workspaceRoot, signal);
 							if (gated !== undefined) return gated;
+						}
+						if (successor !== undefined && args.operation === REVIEW_CONTROLLER_OPERATION.START) {
+							guard();
+							let verified = false;
+							try {
+								const inventory = await nativeReviewCli?.reviewStatus({ cwd: workspaceRoot, signal });
+								verified = inventory !== undefined && hasReviewPredecessor(inventory, args.lineageId);
+							} catch { /* Missing or undecodable inventory cannot authorize START. */ }
+							guard();
+							if (!verified) return { outcome: "native-predecessor-unverified", mutation_outcome: "none" };
 						}
 						// Direct facade dispatch retains executor safety and sidebar hooks,
 						// but emits no nested tool_call/tool_result/execution events. SDK

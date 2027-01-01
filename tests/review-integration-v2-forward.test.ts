@@ -921,28 +921,75 @@ test("successor START rechecks the predecessor STATUS, executes its exact tokens
 
 	// The registered run, not model input, carries the offer across the facade.
 	args[5]!.token = `--lineage=${lineageId}`;
+	for (const entry of [predecessor, { ...predecessor, status: "active", state: "correction_required" }]) {
+		const { details, journey } = await registeredResume({ started, status, request }, { entries: [entry], status: entry.status });
+		assert.equal(details.outcome, "stopped", JSON.stringify(details).slice(0, 500));
+		assert.equal(details.lineage_id, lineageId);
+		assert.deepEqual(journey.map(tokens => tokens[1]), ["status", "status", "status", "status", "start", "status"]);
+		assert.deepEqual(journey[1], ["review", "status", "--cwd", request.cwd]);
+		assert.ok([0, 2, 3].every(index => journey[index]!.includes("old-review")));
+		assert.deepEqual(journey[4], calls[1]);
+	}
+});
+
+const predecessor = {
+	version: "compact-v2", lineage_id: "old-review", path: "v2/old-review", status: "escalated", state: "escalated",
+	revision: sha("1"), snapshot_identity: sha("2"), problems: [], discarded_work: { captured_lens_results: ["risk"], findings_present: true },
+};
+const released = { version: "compact-v2", path: "v2/LOCK", status: "released" };
+
+async function registeredResume({ started, status, request }: Pick<ReturnType<typeof successorFixture>, "started" | "status" | "request">, overrides: JsonObject, maintenance = false) {
+	const { lineageId, targetIdentity } = request;
+	const inventory = {
+		schema: "gentle-ai.review-authority-status/v1", operation: "review/status", repository: request.cwd,
+		complete: true, authoritative: true, status: "active", entries: [predecessor], locks: [released], diagnostics: [], ...overrides,
+	};
 	const terminal = escalatedStatusV7();
 	(terminal.authority as JsonObject).lineage_id = lineageId;
 	terminal.target_identity = targetIdentity;
 	const journey: string[][] = [];
 	const native = targetStatusClient(async request => {
 		journey.push([...request.arguments]);
-		const body = request.arguments[1] === "start" ? started : request.arguments.includes(lineageId) ? terminal : status;
+		const body = request.arguments[1] === "start" ? started : request.arguments.length === 4 ? inventory : request.arguments.includes(lineageId) ? terminal : status;
 		return { stdout: JSON.stringify(body), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false };
 	});
 	const tools = new Map<string, { name: string; execute: (...args: unknown[]) => Promise<{ details: JsonObject }> }>();
 	createGentleAiExtension({ nativeReviewCli: {
 		reviewMode: async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "", effective: "on", source: "global" } }),
-		targetStatus: native.targetStatus.bind(native), start: native.start.bind(native),
+		targetStatus: native.targetStatus.bind(native), start: native.start.bind(native), reviewStatus: native.reviewStatus.bind(native),
+		maintenance: !maintenance ? undefined : async () => {
+			journey.push(["review", "maintenance"]);
+			const none = { schema: "gentle-ai.review-maintenance/v1", operation: "none", lineage_id: "old-review", binding: "" };
+			return { stdout: JSON.stringify(none), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false };
+		},
 	} as never, candidateViews: null, processEnv: { GENTLE_AI_TELEMETRY: "0" } })({
 		on() {}, registerCommand() {}, registerTool(tool: { name: string; execute: (...args: unknown[]) => Promise<{ details: JsonObject }> }) { tools.set(tool.name, tool); },
 	} as never);
 	const { details } = await tools.get("gentle_review_run")!.execute("resume", { lineageId: "old-review" }, undefined, undefined, { cwd: process.cwd(), hasUI: false });
-	assert.equal(details.outcome, "stopped", JSON.stringify(details).slice(0, 500));
-	assert.equal(details.lineage_id, lineageId);
-	assert.deepEqual(journey.map(tokens => tokens[1]), ["status", "status", "status", "start", "status"]);
-	assert.ok(journey.slice(0, 3).every(tokens => tokens.includes("old-review")));
-	assert.deepEqual(journey[3], calls[1]);
+	return { details, journey };
+}
+
+test("registered resume cannot turn an unrelated START into a successor without usable predecessor authority", async t => {
+	const incomplete = { version: "compact-v2", lineage_id: "old-review", path: "v2/old-review", status: "incomplete-store-entry", problems: ["empty"] };
+	const other = { ...incomplete, lineage_id: "other", path: "v2/other" };
+	for (const [name, overrides] of Object.entries({
+		"two empty entries": { entries: [incomplete, other] },
+		"missing predecessor": { entries: [{ ...predecessor, lineage_id: "other" }] },
+		"duplicate predecessor": { entries: [predecessor, predecessor] },
+		"missing revision": { entries: [{ ...predecessor, revision: undefined }] },
+		"missing snapshot": { entries: [{ ...predecessor, snapshot_identity: undefined }] },
+		"still reviewing": { entries: [{ ...predecessor, status: "active", state: "reviewing" }] },
+		"damaged predecessor": { entries: [{ ...predecessor, problems: ["invalid"] }] },
+		"incomplete inventory": { complete: false, authoritative: false, status: "invalid" },
+		"malformed inventory": { entries: null },
+		"ambiguous lock": { locks: [{ ...released, status: "ambiguous" }] },
+		"held lock": { locks: [{ ...released, status: "owned" }] },
+	})) await t.test(name, async () => {
+		const { details, journey } = await registeredResume(successorFixture(), overrides, name === "two empty entries");
+		assert.equal(details.outcome, "blocked");
+		assert.deepEqual(journey.map(tokens => tokens[1]), [...(name === "two empty entries" ? ["maintenance"] : []), "status", "status"]);
+		assert.deepEqual(journey.at(-1), ["review", "status", "--cwd", process.cwd()]);
+	});
 });
 
 test("STATUS accepts reviewer findings as escalation evidence only", () => {

@@ -3,7 +3,7 @@ import type { PresenceRecord } from "./agents-session-transport.ts";
 import { discoverOrchestrators } from "./orchestrator-discovery.ts";
 
 export const CONSULTATION_BYTES = 16 * 1024;
-export interface MetadataSelection { recipientSessionId: string; cursor?: string }
+export interface MetadataSelection { recipientSessionId: string; cursor?: string; requiredWorkspace?: string }
 type Candidate = ReturnType<typeof discoverOrchestrators>[number];
 export interface MetadataReceipt {
 	schema: "gentle-agents.consultation/v1";
@@ -35,7 +35,7 @@ export function unavailableMetadata(targetSessionId: string, reason: string, now
  * Existing readers validate exact field whitelists before this detached capture. */
 export function consultPublishedMetadata(profile: string, peers: readonly PresenceRecord[], selection: MetadataSelection, now = Date.now()): MetadataReceipt {
 	const peer = discoverOrchestrators(profile, peers, now, { recipientSessionId: selection.recipientSessionId,
-		cursor: selection.cursor, consultation: true })[0];
+		cursor: selection.cursor, requiredWorkspace: selection.requiredWorkspace, consultation: true })[0];
 	if (!peer?.publication || peer.freshness !== "recent") return unavailableMetadata(selection.recipientSessionId, "publication-unknown-or-stale", now, peer?.freshness);
 	if (selection.cursor !== undefined && !peer.catalog) return unavailableMetadata(selection.recipientSessionId, "catalog-unknown-or-invalid-cursor", now);
 	const snapshot = {

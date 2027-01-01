@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { validRecordedScope, type RecordedScope } from "./orchestrator-scope.ts";
 import { projectCatalog } from "./orchestrator-catalog.ts";
@@ -54,9 +54,18 @@ const object = (v: unknown): v is ObjectValue => !!v && typeof v === "object" &&
 const integer = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
 const keys = (v: ObjectValue, names: string[]) => Object.keys(v).length === names.length && names.every((k) => Object.hasOwn(v, k));
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+function cleanLabel(text: string) {
+	return stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim();
+}
 export function sanitizeDisplayLabel(text: string) {
-	const clean = stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/g, " ").trim();
-	return Array.from(clean).slice(0, 120).join("").trimEnd();
+	return Array.from(cleanLabel(text)).slice(0, 120).join("").trimEnd();
+}
+
+// Match a path omitted solely for display length. Bind to this activation so
+// the sidecar does not expose a stable cross-session workspace identifier.
+function longWorkspaceHash(path: string, activation: string) {
+	if (!isAbsolute(path) || Array.from(path).length <= 120 || cleanLabel(path) !== path || /\p{Cs}/u.test(path)) return undefined;
+	return digest(JSON.stringify([activation, path]));
 }
 const label = sanitizeDisplayLabel;
 const pick = (v: ObjectValue, names: string[]) => Object.fromEntries(names.map((k) => [k, v[k]]));
@@ -96,8 +105,10 @@ function validTarget(value: Target) {
 	return object(value) && typeof value.sessionHash === "string" && HASH.test(value.sessionHash)
 		&& typeof value.incarnation === "string" && UUID.test(value.incarnation);
 }
-function validDiscovery(d: unknown): d is DiscoveryMetadata {
-	return object(d) && keys(d, ["activation", "workspace", "tasks", "omitted", ...["scope", "state", "aliases"].filter(k => Object.hasOwn(d, k))])
+type StoredDiscovery = DiscoveryMetadata & { workspaceHash?: string };
+function validDiscovery(d: unknown): d is StoredDiscovery {
+	return object(d) && keys(d, ["activation", "workspace", "tasks", "omitted", ...["scope", "state", "aliases", "workspaceHash"].filter(k => Object.hasOwn(d, k))])
+		&& (!Object.hasOwn(d, "workspaceHash") || (d.workspace === "" && typeof d.workspaceHash === "string" && HASH.test(d.workspaceHash)))
 		&& typeof d.activation === "string" && HASH.test(d.activation)
 		&& typeof d.workspace === "string" && d.workspace === label(d.workspace) && integer(d.omitted)
 		&& Array.isArray(d.tasks) && d.tasks.length <= 8 && d.tasks.every((t: unknown) => object(t)
@@ -280,13 +291,17 @@ export function discoveryAbsent(profile: string, h: Header): boolean {
 }
 
 /** Optional derived sidecar; failures never invalidate the schema-1 header. */
-export function readDiscovery(profile: string, h: Header): DiscoveryMetadata | undefined {
+export function readDiscovery(profile: string, h: Header, requiredWorkspace?: string): DiscoveryMetadata | undefined {
 	try {
 		const value = JSON.parse(boundedRead(join(rootFor(profile), filename(h, "discovery")), HEADER_LIMIT).toString("utf8"));
 		if (!object(value) || !keys(value, ["schema", "sessionHash", "incarnation", "generation", "metadata"])
 			|| value.schema !== 1 || value.sessionHash !== h.sessionHash || value.incarnation !== h.incarnation
 			|| value.generation !== h.generation || !validDiscovery(value.metadata)) return undefined;
-		const { scope, state, aliases: rawAliases, ...legacy } = value.metadata;
+		const { scope, state, aliases: rawAliases, workspaceHash, ...legacy } = value.metadata;
+		if (requiredWorkspace !== undefined) {
+			if (legacy.workspace ? legacy.workspace !== requiredWorkspace
+				: !workspaceHash || workspaceHash !== longWorkspaceHash(requiredWorkspace, legacy.activation)) return undefined;
+		}
 		const decoded = decodePublishedState(state);
 		const aliases = decodeTaskAliases(rawAliases);
 		return { ...legacy, ...(aliases ? { aliases } : {}), ...(validRecordedScope(scope) ? { scope } : {}), ...(decoded ? { state: decoded } : {}) };
@@ -359,7 +374,7 @@ export class PresencePublisher {
 	private readonly displayLabel: string;
 	private readonly labelSource?: () => string;
 	private header!: Header;
-	private discovery?: DiscoveryMetadata;
+	private discovery?: StoredDiscovery;
 	private catalog?: ReturnType<typeof projectCatalog>;
 	private catalogTokens: string[] = [];
 	private published?: Snapshot;
@@ -407,9 +422,13 @@ export class PresencePublisher {
 		if (sessionHash(peer.sessionId) !== this.target.sessionHash) throw new Error("malformed-discovery");
 		// A shortened path could denote a different workspace; do not advertise it.
 		const workspace = (path: string) => Array.from(path).length <= 120 && label(path) === path ? path : "";
-		const discovery: DiscoveryMetadata = { activation: activationHash(peer), workspace: workspace(input.workspace),
+		const discovery: StoredDiscovery = { activation: activationHash(peer), workspace: workspace(input.workspace),
 			tasks: input.tasks.slice(0, 8).map(t => ({ id: label(t.id), label: label(t.label), status: t.status, workspace: workspace(t.cwd) })),
 			omitted: Math.max(0, input.tasks.length - 8) };
+		if (!discovery.workspace) {
+			const hash = longWorkspaceHash(input.workspace, discovery.activation);
+			if (hash) discovery.workspaceHash = hash;
+		}
 		const state = decodePublishedState(input.state);
 		if (state?.sessionId === peer.sessionId) {
 			discovery.state = state;

@@ -440,6 +440,7 @@ Save `/gentle:mode default auto` or `/gentle:mode default yolo` to use either op
 | Fullscreen workspace layout | Header row plus a scrolling Status → Changes → TODO rail on wide terminals. |
 | Live status bar and prompt petal | One-line gauge, cost, and statuses; the petal shows `working` and `queued`. |
 | Parent ↔ subagent communication | Delegate, steer, reply, and cross-session notification within your local profile. |
+| Native orchestrator peers | Independent native parents can load `lib/native-orchestrator-peers.ts` to coordinate with Pi and each other in the same trusted local profile and exact workspace. Use `orchestrator_session_id` for your ID, `orchestrator_list` to find peers and `orchestrator_consult` for published metadata only. `orchestrator_send_message` requires `recipient_session_id`, `message` and a concrete `reason`. Acceptance means queued, not read or answered. Peer messages never grant human approval. |
 | Native interactive tools | Built-in questions, choices, and review captures — no third-party dependency. |
 | Gentle Todo | A plan card that turns amber when the model lets it go stale. |
 | Subscription usage | Per-window meters and resets for supported provider accounts. |

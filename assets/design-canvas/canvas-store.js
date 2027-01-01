@@ -44,6 +44,8 @@ export function createStore(initial = {}) {
 		mode: "send",
 		activeId: null,
 		designCount: 0,
+		// The designs that can be shown, as the picker lists them: [{ slug, title }].
+		designs: Object.freeze([]),
 		// The focused board, and the view to restore when focus mode ends.
 		focus: null,
 		savedView: null,
@@ -62,6 +64,10 @@ export function createStore(initial = {}) {
 		technical: false,
 		// The panel's tab (canvas-checks.js): "comments" or "quality".
 		tab: "comments",
+		// The comments panel shows (canvas-comments.js setPanel).
+		panel: false,
+		// The status line (canvas-ui.js): { text, error }.
+		status: Object.freeze({ text: "", error: false }),
 		// The open Compare view: { board, preview, artboardFrame, timer }.
 		compare: null,
 		toastTimer: 0,
@@ -93,10 +99,9 @@ export function createStore(initial = {}) {
 		for (const key in values) state[key] = key === "comments" ? freezeComments(values[key]) : values[key];
 	};
 
-	return Object.freeze({
-		state: read,
-		/** The selected design, its manifest and boards, the system board and the design count. */
-		setDesign: patch("setDesign", ["slug", "manifest", "boards", "systemBoard", "designCount"]),
+	const mutators = {
+		/** The selected design, its manifest and boards, the system board, and the designs and their count. */
+		setDesign: patch("setDesign", ["slug", "manifest", "boards", "systemBoard", "designCount", "designs"]),
 		/** Zoom and pan; `fitted` while the view is the one Fit gave. */
 		setView: patch("setView", ["zoom", "x", "y", "fitted"]),
 		/** The focused board, its screen size, and the view and panel to restore when focus mode ends. */
@@ -114,6 +119,8 @@ export function createStore(initial = {}) {
 		setTokens(tokens) { state.tokens = freezeTokens(tokens); },
 		setTechnical(on) { state.technical = on; },
 		setTab(tab) { state.tab = tab; },
+		setPanel(show) { state.panel = show; },
+		setStatus(text, error) { state.status = Object.freeze({ text, error }); },
 		setCompare(compare) { state.compare = compare; },
 		setToastTimer(timer) { state.toastTimer = timer; },
 		/** The open shared menu, or null when none is open. */
@@ -129,6 +136,18 @@ export function createStore(initial = {}) {
 			state.language = language;
 		},
 		setTheme(theme) { state.theme = theme; },
+	};
+
+	// Called after every change; only an app that shows the canvas listens (canvas-host.js).
+	let listener = null;
+	const told = (mutate) => (...values) => {
+		mutate(...values);
+		listener?.();
+	};
+	return Object.freeze({
+		state: read,
+		...Object.fromEntries(Object.entries(mutators).map(([name, mutate]) => [name, told(mutate)])),
+		subscribe(next) { listener = next; },
 	});
 }
 

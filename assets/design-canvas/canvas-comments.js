@@ -242,7 +242,7 @@ export function init(ctx) {
 
 	// Send all is in flight: any re-render (a filter, a language switch) keeps the button disabled until the reply.
 	let sendingAll = false;
-	els.sendAll.addEventListener("click", async () => {
+	async function sendAllComments() {
 		const slug = state.slug;
 		if (!slug) return;
 		sendingAll = true;
@@ -252,7 +252,8 @@ export function init(ctx) {
 		if (!reply.ok) setStatus(T.notSentAll(reply.body.reason || reply.body.error || T.error), true);
 		else setStatus(reply.body.sent ? T.sentAll(reply.body.sent) : T.noneUnsent, false);
 		await loadComments();
-	});
+	}
+	els.sendAll.addEventListener("click", sendAllComments);
 
 	function setMode(mode) {
 		store.setMode(mode === "collect" ? "collect" : "send");
@@ -279,6 +280,7 @@ export function init(ctx) {
 	els.filterResolved.addEventListener("click", () => { store.setComments({ filter: "resolved" }); renderList(); });
 	function setPanel(show) {
 		els.panel.hidden = !show;
+		store.setPanel(show);
 		els.panelToggle.setAttribute("aria-pressed", String(show));
 		// The viewport changes size with the panel; without ResizeObserver nothing else reports it.
 		if (typeof win.ResizeObserver !== "function") actions.viewportResized();
@@ -314,5 +316,5 @@ export function init(ctx) {
 
 	els.comment.addEventListener("click", () => setCommenting(!state.commenting));
 
-	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, setMode, setPanel, readRects, setCommenting };
+	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, selectComment, setCommentStatus, sendAllComments, setMode, setPanel, readRects, setCommenting };
 }

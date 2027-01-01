@@ -26,6 +26,7 @@ test("the store starts with the canvas defaults and no system field", () => {
 		mode: "send",
 		activeId: null,
 		designCount: 0,
+		designs: [],
 		focus: null,
 		savedView: null,
 		savedPanel: null,
@@ -37,6 +38,8 @@ test("the store starts with the canvas defaults and no system field", () => {
 		technical: false,
 		theme: "neutral",
 		tab: "comments",
+		panel: false,
+		status: { text: "", error: false },
 		compare: null,
 		toastTimer: 0,
 		menu: null,
@@ -71,6 +74,16 @@ test("state cannot be assigned outside the store's mutators", () => {
 	assert.ok(Object.isFrozen(store));
 	assert.throws(() => { (store as any).setView = () => {}; }, TypeError);
 	assert.equal(store.state.zoom, 1);
+});
+
+test("a listener hears every change once, after it is made", () => {
+	const store = createStore();
+	const heard: number[] = [];
+	store.subscribe(() => heard.push(store.state.zoom));
+	store.setView({ zoom: 2 });
+	assert.throws(() => store.setView({ slug: "x" }), TypeError);
+	store.setPanel(true);
+	assert.deepEqual(heard, [2, 2]);
 });
 
 test("each patch mutator changes only the fields of its own concern", () => {

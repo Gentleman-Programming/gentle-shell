@@ -54,7 +54,7 @@ export function init(ctx) {
 			// no longer has: the comment would record the wrong one, so it opens nothing (canvas-sizes.js resized).
 			if (data.generation !== surface.generation) return;
 			const pick = actions.readPick(data);
-			if (pick) actions.openPopover(surface, pick);
+			if (pick && !actions.pickForHost(surface, pick)) actions.openPopover(surface, pick);
 		} else if (data.type === "gd:wheel") {
 			if (![data.deltaX, data.deltaY, data.deltaMode, data.x, data.y].every(isFiniteNumber)) return;
 			const frameRect = surface.frame.getBoundingClientRect();

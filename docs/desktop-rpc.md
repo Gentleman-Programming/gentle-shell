@@ -2275,6 +2275,48 @@ Emitted when the telemetry policy changes outside this channel: `gentle-ai telem
 - **Session-scoped, disposed on replacement.** The owner adapter is discovered per session and disposed on session replacement or shutdown; a late refresh or header recording for a replaced session is dropped, and the router's own publisher guard drops any superseded response. A refresh response always precedes its `rate_limit` event, and a no-op or failed refresh emits no event.
 - **No agent tool.** The usage surface is reachable only through `/gentle:desktop` over the interactive RPC channel, exactly like the permission and config slices.
 
+## Design canvas page
+
+A Desktop that shows the canvas page in a web view can draw the controls itself. It puts one object in the page before the page's first script, in the main frame only (artboards run their own scripts in sandboxed frames):
+
+```js
+window.gentleDesignHost = {
+  version: 1,
+  look: { scheme: "dark", colors: { bg: "#111214", stage: "#1a1b1e", accent: "#8ab4ff" } },
+  language: "en",
+  send(message) {},
+};
+```
+
+`look.colors` takes `#rrggbb` or `#rrggbbaa` for `bg`, `stage`, `panel`, `border`, `text`, `muted`, `accent`, `accent-text`, `accent-wash`, `highlight-wash`, `danger`, `focus`, `pin`, `pin-resolved` and `success`; a missing or invalid one keeps the canvas's own. The page then hides its bar, rail and panel, sets `connected` to `true` once it runs, and adds `receive(message)`. A page whose `connected` is still missing at its `load` event is an older canvas, which shows its own controls; a canvas that does not know `version` does the same.
+
+The page sends:
+
+| `type` | Fields |
+| --- | --- |
+| `state` | Everything the host draws, whenever it changes: `designs` (`slug`, `title`), `slug`, `title`, `artboards` (`file`, `title`), `focus` (the open artboard's file, or `null`), `tool` (`move`, `select` or `comment`), `zoom` (percent), `size`, `arrangement`, `comments` (`id`, `number`, `file`, `text`, `open`, `sent`), `activeComment`, `panel` and `status` (`text`, `error`). |
+| `pick` | The element clicked with the `select` tool: `slug`, `file`, `title`, `selector` (up to 500 characters), `excerpt` (up to 300) and `viewport` (`null` at the artboard's own size). |
+
+The host calls `receive` with:
+
+| `type` | Fields |
+| --- | --- |
+| `open` | `slug`: a design of `designs`. |
+| `focus` | `file`: an artboard at 100%, or `null` for all of them. |
+| `zoom` | `to`: `in`, `out` or `fit`. |
+| `size` | `size`: `phone`, `tablet`, `desktop` or `all`, for the open artboard. |
+| `arrange` | `arrangement`: `row`, `column` or `grid`. |
+| `tool` | `tool`: `move`, `select` or `comment`. |
+| `clear` | Takes the outline off the picked element. |
+| `implement` | `file`: sends that artboard to the session to implement. |
+| `panel` | `open`: whether the host's comments panel shows; the page changes it too (a pin opens it, an open artboard closes it). |
+| `comment` | `id`: shows that comment's element. |
+| `resolve` | `id`, `open`: `false` resolves the comment, `true` reopens it. |
+| `sendAll` | Sends every open, unsent comment. |
+| `look` | `look`: a new theme. |
+
+Anything else is ignored. The titles, selectors and excerpts come from the design's files: treat them as text, never as markup.
+
 ## Design limits
 
 - **One owner, no second canvas.** `get_design_canvas` and the `design_canvas` event reach the existing design owner — the single `DesignCanvas` returned by `createDesignCanvas`, plus `listDesigns` — through a defensive, versioned owner-service adapter, the design analogue of the usage and YOLO seams. There is no second server, port, canvas store, browser opener, or watcher.

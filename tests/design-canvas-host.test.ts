@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import vm from "node:vm";
+import { type CanvasFixture, FakeElement, flush, inspectorPick, loadCanvas, read } from "./support/design-canvas-dom.ts";
+
+// The host contract (canvas-host.js, design-native-view S1, S2, S4, S5): an app that shows the canvas in a web view
+// puts `gentleDesignHost` in the page before it loads, draws the controls itself, and the page draws the artboards.
+
+const comment = (id: string, over: Record<string, unknown> = {}) => ({ id, file: "01-a.html", selector: "h1", excerpt: "Hi", comment: `note ${id}`, status: "open", sentAt: null, ...over });
+
+async function hosted(replies: Record<string, unknown> = {}, over: Record<string, unknown> = {}) {
+	const messages: any[] = [];
+	const painted: unknown[] = [];
+	const host: Record<string, any> = { version: 1, language: "en", send: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))), paint: (look: unknown) => painted.push(look), ...over };
+	const canvas = await loadCanvas(300, replies, {}, { gentleDesignHost: host });
+	await flush();
+	const state = () => messages.filter((message) => message.type === "state").at(-1);
+	const command = async (message: unknown) => {
+		host.receive(message);
+		for (let i = 0; i < 10; i++) await flush();
+	};
+	return { canvas, host, messages, painted, state, command };
+}
+
+const posted = (canvas: CanvasFixture, board = 0) => canvas.boards[board].frame.contentWindow!.posted;
+const pick = (canvas: CanvasFixture, board = 0) => {
+	const { frame } = canvas.boards[board];
+	canvas.message(frame.contentWindow, inspectorPick(frame, { type: "gd:pick", selector: "main > button", excerpt: "Save", rect: { x: 1, y: 2, width: 3, height: 4 } }));
+};
+
+test("the page tells its host the design it shows, and only when something the host draws changed", async () => {
+	const { canvas, host, messages, state, command } = await hosted({ "/t/api/designs/alpha/comments": { comments: [comment("a"), comment("b", { status: "resolved", sentAt: "2026-10-26T10:00:00.000Z" })] } });
+	assert.equal(host.connected, true);
+	const shown = state();
+	assert.deepEqual(shown.designs, [{ slug: "alpha", title: "Alpha" }]);
+	assert.deepEqual([shown.slug, shown.title, shown.tool, shown.focus, shown.size, shown.panel, shown.activeComment], ["alpha", "Alpha", "move", null, "desktop", false, null]);
+	assert.deepEqual(shown.artboards, [{ file: "01-a.html", title: "First" }, { file: "02-b.html", title: "Second" }]);
+	assert.deepEqual(shown.comments, [
+		{ id: "a", number: 1, file: "01-a.html", text: "note a", open: true, sent: false },
+		{ id: "b", number: 2, file: "01-a.html", text: "note b", open: false, sent: true },
+	]);
+	assert.equal(`${shown.zoom}%`, canvas.zoomLevel.textContent);
+	const before = messages.length;
+	canvas.viewport.dispatch("wheel", { deltaX: 5, deltaY: 5, deltaMode: 0, clientX: 0, clientY: 0 });
+	await flush();
+	assert.equal(messages.length, before, "a pan changes nothing the host draws");
+	await command({ type: "zoom", to: "in" });
+	assert.equal(messages.length, before + 1);
+	assert.ok(state().zoom > shown.zoom);
+	assert.equal(`${state().zoom}%`, canvas.zoomLevel.textContent);
+});
+
+test("in select mode a clicked element goes to the host and opens no comment box; comment mode keeps the box", async () => {
+	const { canvas, messages, state, command } = await hosted();
+	const popover = canvas.document.getElementById("gd-popover");
+	popover.hidden = true;
+	await command({ type: "tool", tool: "select" });
+	assert.equal(state().tool, "select");
+	assert.equal(posted(canvas).filter((message) => message.type === "gd:mode").at(-1).enabled, true);
+	pick(canvas);
+	assert.deepEqual(messages.filter((message) => message.type === "pick"), [{ type: "pick", slug: "alpha", file: "01-a.html", title: "First", selector: "main > button", excerpt: "Save", viewport: null }]);
+	assert.equal(popover.hidden, true);
+	// A pick in another artboard, or the host letting go of it, takes the outline away.
+	pick(canvas, 1);
+	assert.equal(posted(canvas).at(-1).type, "gd:clear");
+	await command({ type: "clear" });
+	assert.equal(posted(canvas, 1).at(-1).type, "gd:clear");
+
+	await command({ type: "tool", tool: "comment" });
+	assert.equal(state().tool, "comment");
+	pick(canvas);
+	assert.equal(popover.hidden, false, "the comment box opens beside the element");
+	assert.equal(messages.filter((message) => message.type === "pick").length, 2);
+	await command({ type: "tool", tool: "move" });
+	assert.equal(state().tool, "move");
+	assert.equal(popover.hidden, true);
+});
+
+test("the host opens designs and artboards, and changes the size and the arrangement", async () => {
+	const { canvas, state, command } = await hosted({ "/t/api/designs": { designs: [{ slug: "alpha", title: "Alpha", valid: true }, { slug: "beta", title: "Beta", valid: true }] } });
+	await command({ type: "focus", file: "02-b.html" });
+	assert.equal(state().focus, "02-b.html");
+	await command({ type: "size", size: "phone" });
+	assert.equal(state().size, "phone");
+	await command({ type: "focus", file: null });
+	assert.equal(state().focus, null);
+	await command({ type: "arrange", arrangement: "column" });
+	assert.equal(state().arrangement, "column");
+	await command({ type: "open", slug: "beta" });
+	assert.deepEqual([state().slug, state().artboards.length], ["beta", 1]);
+	assert.equal(canvas.document.title.includes("Beta"), true);
+});
+
+test("the host implements an artboard, settles and sends comments, and shows the comments a pin opens", async () => {
+	const { canvas, state, command } = await hosted({
+		"/t/api/designs/alpha/comments": { comments: [comment("a")] },
+		"/t/api/designs/alpha/implement": { ok: true, queued: false },
+		"/t/api/designs/alpha/comments/a/status": { ok: true },
+		"/t/api/designs/alpha/comments/send-all": { ok: true, sent: 1 },
+	});
+	await command({ type: "implement", file: "01-a.html" });
+	await command({ type: "resolve", id: "a", open: false });
+	await command({ type: "sendAll" });
+	assert.deepEqual(canvas.posts, [
+		{ url: "/t/api/designs/alpha/implement", body: { file: "01-a.html" } },
+		{ url: "/t/api/designs/alpha/comments/a/status", body: { status: "resolved" } },
+		{ url: "/t/api/designs/alpha/comments/send-all", body: {} },
+	]);
+	assert.deepEqual(state().status, { text: canvas.document.getElementById("gd-status").textContent, error: false });
+	await command({ type: "comment", id: "a" });
+	assert.equal(state().activeComment, "a");
+	await command({ type: "panel", open: true });
+	assert.equal(state().panel, true);
+	await command({ type: "focus", file: "01-a.html" });
+	assert.equal(state().panel, false, "an open artboard takes the panel's room, as in a browser");
+});
+
+test("a message the host should never send changes nothing", async () => {
+	const { canvas, messages, command } = await hosted();
+	const before = messages.length;
+	for (const message of [null, "zoom", {}, { type: "__proto__" }, { type: "constructor" }, { type: "open", slug: "nope" }, { type: "focus", file: "nope.html" }, { type: "implement", file: "nope.html" }, { type: "arrange", arrangement: "pile" }, { type: "size", size: "phone" }]) await command(message);
+	assert.equal(messages.length, before);
+	assert.deepEqual(canvas.posts, []);
+});
+
+test("a new look reaches the page and the outlines inside every artboard", async () => {
+	const { canvas, painted, command } = await hosted({}, {});
+	const look = { scheme: "light", colors: { accent: "#112233" } };
+	await command({ type: "look", look });
+	assert.deepEqual(painted, [look]);
+	assert.equal(canvas.boards.length, 2);
+});
+
+test("with no host, or one of another version, the canvas keeps its own controls", async () => {
+	for (const host of [undefined, { version: 2, send() { throw new Error("sent"); } }]) {
+		const canvas = await loadCanvas(300, {}, {}, { gentleDesignHost: host });
+		canvas.document.getElementById("gd-comment").dispatch("click");
+		const popover = canvas.document.getElementById("gd-popover");
+		popover.hidden = true;
+		pick(canvas);
+		assert.equal(popover.hidden, false);
+	}
+});
+
+// theme-early.js: the host's look is there before the first frame, so its page never shows the canvas's own controls.
+function early(host: unknown) {
+	const root = new FakeElement("html", { } as any);
+	vm.runInNewContext(read("theme-early.js"), { document: { documentElement: root }, localStorage: { getItem: () => null }, gentleDesignHost: host });
+	return root;
+}
+
+test("theme-early.js marks a hosted page and paints the host's colors, and nothing but colors", () => {
+	const host: Record<string, any> = { version: 1, look: { scheme: "light", colors: { bg: "#101112", "accent-wash": "#11223344", danger: "red;}", "x:y": "#000000", unknown: "#000000" } } };
+	const root = early(host);
+	assert.equal(root.getAttribute("data-host"), "");
+	assert.deepEqual([root.style["--gd-bg"], root.style["--gd-accent-wash"], root.style["--gd-danger"], root.style["--gd-unknown"], root.style["--gd-x:y"]], ["#101112", "#11223344", undefined, undefined, undefined]);
+	assert.equal(root.style.colorScheme, "light");
+	host.paint({ scheme: "dark", colors: { bg: "#202122" } });
+	assert.deepEqual([root.style["--gd-bg"], root.style.colorScheme], ["#202122", "dark"]);
+	for (const other of [undefined, { version: 2 }]) assert.equal(early(other).hasAttribute("data-host"), false);
+});
+
+test("canvas.css hides the canvas's own bar, rail, panel and Implement only under a host", () => {
+	const css = read("canvas.css");
+	assert.match(css, /:root\[data-host\] :is\(\.gd-bar, \.gd-rail, \.gd-panel, \.gd-implement\) \{\s*display: none;/);
+});

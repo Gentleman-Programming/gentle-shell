@@ -72,7 +72,7 @@ export function init(ctx) {
 			return option;
 		});
 		els.design.replaceChildren(...options);
-		store.setDesign({ designCount: designs.length });
+		store.setDesign({ designCount: designs.length, designs: Object.freeze(designs.filter((design) => design.valid)) });
 		els.design.disabled = designs.length === 0 || Boolean(state.focus);
 		els.designField.hidden = designs.length === 0;
 		if (state.slug) els.design.value = state.slug;
@@ -226,6 +226,23 @@ export function init(ctx) {
 		if (state.focus === board && els.popover.hidden && (doc.activeElement === board.frame || doc.activeElement === doc.body)) board.frame.focus();
 	}
 
+	/** Sends `artboard` to the session to implement, and says what came of it. */
+	async function implementArtboard(slug, artboard) {
+		const reply = await postJson(`api/designs/${encodeURIComponent(slug)}/implement`, { file: artboard.file }).catch((error) => ({ ok: false, body: { error: error.message } }));
+		if (reply.ok) {
+			const queued = reply.body.queued === true;
+			const text = queued ? T.queued(artboard.title) : T.sent(artboard.title);
+			setStatus(text, false);
+			showToast(text, false);
+			// The server recorded it before answering; the handoffs.json change event confirms it.
+			actions.noteHandoff(slug, artboard.file, queued);
+		} else {
+			const text = T.notSent(reply.body.reason || reply.body.error || T.error);
+			setStatus(text, true);
+			showToast(text, true);
+		}
+	}
+
 	/** "Implement this" with an inline confirm step, and `label`, which writes its text; the system board never gets one. */
 	function createImplementControl(slug, artboard) {
 		const box = doc.createElement("div");
@@ -272,19 +289,7 @@ export function init(ctx) {
 		});
 		yes.addEventListener("click", async () => {
 			yes.disabled = true;
-			const reply = await postJson(`api/designs/${encodeURIComponent(slug)}/implement`, { file: artboard.file }).catch((error) => ({ ok: false, body: { error: error.message } }));
-			if (reply.ok) {
-				const queued = reply.body.queued === true;
-				const text = queued ? T.queued(artboard.title) : T.sent(artboard.title);
-				setStatus(text, false);
-				showToast(text, false);
-				// The server recorded it before answering; the handoffs.json change event confirms it.
-				actions.noteHandoff(slug, artboard.file, queued);
-			} else {
-				const text = T.notSent(reply.body.reason || reply.body.error || T.error);
-				setStatus(text, true);
-				showToast(text, true);
-			}
+			await implementArtboard(slug, artboard);
 			close(true);
 		});
 		box.append(start, confirm);
@@ -578,5 +583,5 @@ export function init(ctx) {
 		for (const [option, slug] of invalidOptions) option.textContent = T.invalidDesign(slug);
 	}
 
-	return { refreshDesigns, sendMode, sendColors, boardUrl, loadManifest, reloadBoard, surfacePainted, onSystemChange, showDesign, start, relabel };
+	return { refreshDesigns, implementArtboard, sendMode, sendColors, boardUrl, loadManifest, reloadBoard, surfacePainted, onSystemChange, showDesign, start, relabel };
 }

@@ -520,5 +520,5 @@ export function init(ctx) {
 		}
 	}
 
-	return { relabel, focusSize, surfacesOf, ownerOf, renderDevice, closeDeviceMenu, startSizes, layoutSizes, removeSizeFrames, surfaceLoaded, resized, overflowFlag, setOverflow, renderOverflow, viewportOf, viewportChip };
+	return { relabel, setSize, focusSize, surfacesOf, ownerOf, renderDevice, closeDeviceMenu, startSizes, layoutSizes, removeSizeFrames, surfaceLoaded, resized, overflowFlag, setOverflow, renderOverflow, viewportOf, viewportChip };
 }

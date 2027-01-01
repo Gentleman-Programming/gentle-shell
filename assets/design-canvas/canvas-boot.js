@@ -49,6 +49,7 @@ import * as events from "./canvas-events.js";
 import * as exporter from "./canvas-export.js";
 import * as focus from "./canvas-focus.js";
 import * as handoffs from "./canvas-handoffs.js";
+import * as host from "./canvas-host.js";
 import * as i18n from "./canvas-i18n.js";
 import { ES } from "./canvas-i18n-es.js";
 import * as layout from "./canvas-layout.js";
@@ -73,7 +74,7 @@ import * as view from "./canvas-view.js";
  * the popover's (leave Comment mode). The checks come before the layout: their Esc clears
  * the ring of Show before the selected artboard.
  */
-const MODULES = [view, focus, boards, handoffs, parts, tokens, compare, events, comments, menu, theme, rail, sizes, exporter, checks, layout, minimap, popover, messages];
+const MODULES = [view, focus, boards, handoffs, parts, tokens, compare, events, comments, menu, theme, rail, sizes, exporter, checks, layout, minimap, popover, messages, host];
 
 export function boot(win, doc) {
 	const config = JSON.parse(doc.getElementById("gd-config").textContent);
@@ -207,6 +208,7 @@ export function boot(win, doc) {
 	actions.startRail();
 	actions.startSizes();
 	actions.startTokens();
+	actions.startHost();
 	actions.start();
 	actions.connectEvents();
 }

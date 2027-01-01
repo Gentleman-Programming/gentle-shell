@@ -20,6 +20,7 @@
 		"ai-coding-agent",
 		"agent-harness"
 	],
+	"homepage": "https://gentlemanprogramming.com/gentle-shell/",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/Gentleman-Programming/gentle-shell.git"

@@ -676,6 +676,39 @@ test("a racing retry that observed the abandoned lock leaves a replacement owner
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 
+test("a retry cannot take over an abandoned claim while another retry holds the takeover marker", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-takeover-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		await writeFile(join(lockPath, "reclaim.json"), `${JSON.stringify(deadLockOwner())}\n`);
+		const fixtureA = await hardenedWindowsGoFixture(packageRoot);
+		const fixtureB = await hardenedWindowsGoFixture(packageRoot);
+		let signalTakeover: (() => void) | undefined;
+		const takeoverHeld = new Promise<void>((resolve) => { signalTakeover = resolve; });
+		let releaseTakeover: (() => void) | undefined;
+		const holdTakeover = new Promise<void>((resolve) => { releaseTakeover = resolve; });
+		const installerA = installGentleAi({
+			packageRoot, platform: "win32", arch: "x64",
+			execFile: fixtureA.run, resolveGoExecutable: fixtureA.resolveGoExecutable,
+			beforeInstallLockReclaimStaleClaimRemoval: async () => {
+				signalTakeover?.();
+				await holdTakeover;
+			},
+		});
+		await takeoverHeld;
+		await assert.rejects(
+			() => installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixtureB.run, resolveGoExecutable: fixtureB.resolveGoExecutable }),
+			(error: unknown) => error instanceof Error && error.message.includes(lockPath) && /confirm no installer is active/i.test(error.message),
+		);
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), true, "the racing retry leaves the stale claim and takeover marker to the retry that holds it");
+		releaseTakeover?.();
+		const result = await installerA;
+		assert.equal(result.installed, true);
+		assert.equal(existsSync(lockPath), false);
+		assert.equal((await tombstones(packageRoot)).length, 0);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
 test("Windows source release moves a replacement lock to a preserved tombstone", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-release-tombstone-"));
 	const fixture = await hardenedWindowsGoFixture(packageRoot);

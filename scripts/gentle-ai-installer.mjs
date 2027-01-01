@@ -584,7 +584,9 @@ async function removeOwnReclaimClaim(claimPath, claimNonce) {
 
 // Reclaim a lock only when its recorded owner is provably gone. The exclusive
 // claim file inside the abandoned lock makes two racing retries pick a single
-// reclaimer; after claiming, the lock identity and owner nonce are re-checked
+// reclaimer; a stale claim left by a dead reclaimer is taken over under an
+// exclusive takeover marker so two racing retries cannot remove each other's
+// live claim. After claiming, the lock identity and owner nonce are re-checked
 // so a replacement lock that took ownership in the meantime is left untouched.
 // Returns false when the lock vanished before it could be claimed (caller
 // retries acquisition); throws installLockBlockedError when the lock must stay.
@@ -606,20 +608,44 @@ async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 		pid: process.pid,
 		hostname: lockOwnerHostname(options),
 	});
-	for (let attempt = 0; ; attempt += 1) {
-		try {
-			await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
-			break;
-		} catch (error) {
-			if (!(error && typeof error === "object" && (error.code === "EEXIST" || error.code === "ENOENT"))) throw error;
-			if (error.code === "ENOENT") return false;
-			const priorClaim = await readValidInstallLockOwnerFile(claimPath);
-			if (attempt === 0 && priorClaim !== undefined && installLockOwnerIsProvablyGone(priorClaim, options)) {
-				await removeOwnReclaimClaim(claimPath, priorClaim.nonce);
-				continue;
+	let takeoverPath;
+	const releaseTakeover = async () => {
+		if (takeoverPath === undefined) return;
+		const path = takeoverPath;
+		takeoverPath = undefined;
+		await removeOwnReclaimClaim(path, claimNonce);
+	};
+	try {
+		for (let attempt = 0; ; attempt += 1) {
+			try {
+				await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
+				break;
+			} catch (error) {
+				if (!(error && typeof error === "object" && (error.code === "EEXIST" || error.code === "ENOENT"))) throw error;
+				if (error.code === "ENOENT") return false;
+				const priorClaim = await readValidInstallLockOwnerFile(claimPath);
+				if (attempt === 0 && priorClaim !== undefined && installLockOwnerIsProvablyGone(priorClaim, options)) {
+					// Two retries can both observe the same abandoned claim: serialize
+					// its removal with an exclusive takeover marker so one retry can
+					// never unlink the claim the other retry just created.
+					takeoverPath = `${claimPath}.takeover-${priorClaim.nonce}`;
+					try {
+						await writeFile(takeoverPath, claimContents, { mode: 0o600, flag: "wx" });
+					} catch (takeoverError) {
+						takeoverPath = undefined;
+						if (takeoverError && typeof takeoverError === "object" && takeoverError.code === "ENOENT") return false;
+						if (takeoverError && typeof takeoverError === "object" && takeoverError.code === "EEXIST") throw installLockBlockedError(lockPath);
+						throw takeoverError;
+					}
+					await options.beforeInstallLockReclaimStaleClaimRemoval?.(lockPath);
+					await removeOwnReclaimClaim(claimPath, priorClaim.nonce);
+					continue;
+				}
+				throw installLockBlockedError(lockPath);
 			}
-			throw installLockBlockedError(lockPath);
 		}
+	} finally {
+		await releaseTakeover();
 	}
 	let current;
 	try {

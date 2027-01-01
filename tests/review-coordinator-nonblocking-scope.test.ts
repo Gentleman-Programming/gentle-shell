@@ -55,6 +55,7 @@ function provider(count: number, mutate: (set: Body) => void = () => {}) {
 		const args = request.arguments;
 		let stdout: string;
 		if (args[0] === "review" && args[1] === "mode") stdout = mode;
+		else if (args[0] === "review" && args[1] === "maintenance" && !args.includes("--binding")) stdout = JSON.stringify({ schema: "gentle-ai.review-maintenance/v1", operation: "none", lineage_id: lineage, binding: "" });
 		else if (args[0] === "review" && args[1] === "status") {
 			statusCalls.push(args);
 			const body = statusBody(count);

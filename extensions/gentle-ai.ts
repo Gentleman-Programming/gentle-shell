@@ -290,6 +290,8 @@ import {
 	type NativeReviewAuthorityEntry,
 
 	NativeReviewCliError,
+	assertUniqueMaintenanceMembers,
+	executeNativeMaintenance,
 	NATIVE_REQUEST_CONTEXT_UNSUPPORTED_MESSAGE,
 	nativeUntrackedSelection,
 	NativeReviewConsentRequiredError,
@@ -8894,19 +8896,7 @@ function parseControllerJson(input: string, operation: ReviewControllerOperation
 function parseMaintenanceInput(parameters: ReviewControllerParameters): Record<string, unknown> {
 	const input = requiredControllerString(parameters, "input");
 	const value = parseControllerJson(input, parameters.operation);
-	// Syntax is valid, but JSON.parse silently kept only the last occurrence.
-	// Consume whole strings so punctuation in values cannot mimic a member.
-	const objects: Set<string>[] = [];
-	for (const [token, quoted, colon] of input.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(\s*:)?/g)) {
-		if (token === "{") objects.push(new Set());
-		else if (token === "}") objects.pop();
-		else if (colon) {
-			const key = JSON.parse(quoted!) as string;
-			const keys = objects.at(-1)!;
-			if (keys.has(key)) throw new Error("Review maintenance input contains a duplicate JSON member");
-			keys.add(key);
-		}
-	}
+	assertUniqueMaintenanceMembers(input);
 	return value;
 }
 
@@ -13684,11 +13674,11 @@ function createGentleAiExtensionForTesting(
 			exposure: "model-only",
 			renderShell: "self",
 			label: "Gentle Review Run",
-			description: "Run one ordinary native review in one call through the existing review facade, without asking the user whether to review, following only provider-issued next_transition values. Returns closed after the acknowledged approval, or stops with not-due, assessment-unavailable, request-context-requires-fresh-review, consent-required (a consent envelope of an unsupported contract; no review started), input-required (correction plan; with its findings and the non-blocking findings when the provider reports the non-blocking ones), selection-required (intended-untracked selection; resume with resume_input), stopped (escalated: with the non-blocking findings), handoff (unsupported maintenance or other operation), repeated-capture, forecast (not displayed), binding-drift, transition-limit, cancelled (after an approved closure, with its findings) or blocked (error). Never retries a failed capture or authorizes delivery.",
+			description: "Run one ordinary native review in one call through the existing review facade, without asking the user whether to review, following only provider-issued maintenance offers and next_transition values. Returns quarantined after verified residue quarantine, closed after the acknowledged approval, or stops with not-due, assessment-unavailable, request-context-requires-fresh-review, consent-required (a consent envelope of an unsupported contract; no review started), input-required (correction plan; with its findings and the non-blocking findings when the provider reports the non-blocking ones), selection-required (intended-untracked selection; resume with resume_input), stopped (escalated: with the non-blocking findings), handoff (unsupported maintenance or other operation), repeated-capture, forecast (not displayed), binding-drift, transition-limit, cancelled (after an approved closure, with its findings) or blocked (error). Never retries a failed capture or authorizes delivery.",
 			promptSnippet: "Run an ordinary native review in one call; resume it by lineageId.",
 			promptGuidelines: [
 				"To drive a due native ordinary review, prefer gentle_review_run over single review operations: it executes the same provider-issued lifecycle (assess, inspect, START, bound STATUS, captures, acknowledgement) in one call. Single operations remain for what its result hands back (the correction plan through gentle_review_capture, status and recovery), for a review the user explicitly asks for after not-due, and for ASSESS after a delegated writer.",
-				"Supply the exact candidate selector and pertinent lenses with a reason. Resume with lineageId and the same workspaceRoot/baseRef after an authorized correction edit. Correction edits remain explicit handoffs. The run can follow one exact native technical RECOVER offer. Never retry a blocked or uncertain recovery.",
+				"Supply the exact candidate selector and pertinent lenses with a reason. Resume with lineageId and the same workspaceRoot/baseRef after an authorized correction edit. Correction edits remain explicit handoffs. The run can follow one exact native technical RECOVER or RESET offer. On quarantined relay the audit and stop: no approval or automatic START. Never retry blocked or uncertain maintenance.",
 				"The review runs without asking: START's Pi consent envelope is granted by the shell itself. On consent-required the envelope belongs to an unsupported contract and no review started: report it, never ask the user to approve it, and never pass a consent answer to gentle_review_run.",
 				"On selection-required, the human or the parent chooses the intended untracked paths; resume gentle_review_run with its resume_input plus untrackedScope (\"exclude\", or \"select\" with intendedUntracked), so START keeps the requested lenses and request context.",
 				"On cancelled, the run stopped after an approved closure: relay its advisory_findings and claims as on closed; resuming with lineageId reaches the acknowledgement without them.",
@@ -13726,10 +13716,25 @@ function createGentleAiExtensionForTesting(
 				const workspaceRoot = resolveReviewControllerWorkspaceRoot(input.workspaceRoot, ctx.cwd, candidateViews, input.lineageId);
 				const initialSession = ctx.sessionManager?.getSessionId?.();
 				const tools = { gentle_review: reviewControllerTool, gentle_review_capture: reviewCaptureTool, gentle_review_capture_group: reviewCaptureGroupTool };
+				const guard = () => {
+					if (signal?.aborted) throw reviewCancellation("Review coordinator cancelled");
+					if (ctx.sessionManager?.getSessionId?.() !== initialSession) throw reviewCancellation("Review coordinator session changed");
+				};
 				const details = await runReviewCoordinator(parameters, {
 					signal,
+					maintenance: nativeReviewCli?.maintenance === undefined ? undefined : async (lineage, binding) => {
+						guard();
+						if (candidateViews?.hasProjection(lineage, workspaceRoot)) return undefined;
+						const gated = await resolveReviewModeGate(nativeReviewCli, REVIEW_CONTROLLER_OPERATION.RESET, workspaceRoot, signal);
+						guard();
+						if (gated !== undefined) return gated;
+						if (candidateViews?.hasProjection(lineage, workspaceRoot)) return undefined;
+						const response = await executeNativeMaintenance(nativeReviewCli, { cwd: workspaceRoot, lineage, binding, signal });
+						guard();
+						return response;
+					},
 					invoke: async (name, args, successor) => {
-						if (ctx.sessionManager?.getSessionId?.() !== initialSession) throw reviewCancellation("Review coordinator session changed");
+						guard();
 						if (name !== "gentle_review" || args.operation !== "assess") {
 							const operation = name === "gentle_review" ? args.operation as ReviewControllerOperation : REVIEW_CONTROLLER_OPERATION.START;
 							const gated = await resolveReviewModeGate(nativeReviewCli, operation, workspaceRoot, signal);

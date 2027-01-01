@@ -108,6 +108,12 @@ export const NATIVE_REVIEW_ERROR_CODE = {
 
 
 
+
+
+
+
+
+
 	                                                       
 
 
@@ -1455,6 +1461,70 @@ function parseJson(stdout        , operation                       , mutating   
 		try { return object(JSON.parse(stdout)); } catch { throw new NativeReviewCliError(NATIVE_REVIEW_ERROR_CODE.MALFORMED_JSON, operation, true, mutating, "native command returned malformed JSON", { ...diagnostics, error_code: NATIVE_REVIEW_ERROR_CODE.MALFORMED_JSON }); }
 	});
 }
+export function assertUniqueMaintenanceMembers(input        )       {
+	// Syntax is valid, but JSON.parse silently kept only the last occurrence.
+	// Consume whole strings so punctuation in values cannot mimic a member.
+	const objects                = [];
+	for (const [token, quoted, colon] of input.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(\s*:)?/g)) {
+		if (token === "{") objects.push(new Set());
+		else if (token === "}") objects.pop();
+		else if (colon) {
+			const key = JSON.parse(quoted )          ;
+			const keys = objects.at(-1) ;
+			if (keys.has(key)) throw new Error("Review maintenance input contains a duplicate JSON member");
+			keys.add(key);
+		}
+	}
+}
+
+/** Decode at the host boundary, including for injected adapters. Only the exact
+ * older CLI refusal means no capability. All other failures stop the run. */
+export async function executeNativeMaintenance(cli                 , request                          )                                               {
+	const { lineage, binding } = request;
+	const blocked = { outcome: "native-maintenance-unverified", mutation_outcome: binding === undefined ? "none" : "unknown" };
+	if (lineage.length > 128 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lineage)
+		|| binding !== undefined && !/^[0-9a-f]{64}$/.test(binding)) return blocked;
+	try {
+		const result = await cli.maintenance (request);
+		if (result.signal !== null || result.timedOut !== false || result.outputLimitExceeded !== false) return blocked;
+		if (binding === undefined && result.exitCode === 1 && result.stdout === ""
+			&& result.stderr.trimEnd() === 'Error: unknown review command "maintenance"') return undefined;
+		const body = decodeMaintenance(result.stdout, lineage, binding);
+		if (result.exitCode !== 0 || result.stderr !== "" || binding !== undefined && object(body.record).status !== "committed") {
+			return body.record === undefined ? blocked : { ...blocked, audit: body };
+		}
+		return body;
+	} catch {
+		return blocked;
+	}
+}
+
+function decodeMaintenance(stdout        , lineage        , binding         )                          {
+	const body = exactObject(JSON.parse(stdout), ["schema", "operation", "lineage_id", "binding", ...(binding === undefined ? [] : ["record"])]);
+	assertUniqueMaintenanceMembers(stdout);
+	if (body.schema !== "gentle-ai.review-maintenance/v1" || body.lineage_id !== lineage) throw new Error("Unbound maintenance response");
+	if (binding === undefined && body.operation === "none" && body.binding === "") return body;
+	if (body.operation !== "review.reclaim" || typeof body.binding !== "string" || !/^[0-9a-f]{64}$/.test(body.binding)) {
+		throw new Error("Invalid maintenance offer");
+	}
+	if (binding === undefined) return body;
+	const audit = exactObject(body.record, ["schema", "status", "lineage_id", "reason", "actor", "reclaimed_at", "source_path", "quarantine_path", "residue"]);
+	const source = requiredString(audit.source_path), quarantine = requiredString(audit.quarantine_path);
+	const root = dirname(dirname(source));
+	const quarantinePrefix = join(root, "quarantine", lineage + "-");
+	const timestamp = requiredString(audit.reclaimed_at);
+	const residue = stringArray(audit.residue);
+	if (body.binding !== binding || audit.schema !== "gentle-ai.review-reclaim-record/v1" || audit.lineage_id !== lineage
+		|| audit.actor !== "gentle-ai" || audit.reason !== "incomplete compact store maintenance"
+		|| !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(timestamp) || !Number.isFinite(Date.parse(timestamp))
+		|| !isAbsolute(source) || source !== join(root, "v2", lineage)
+		|| dirname(quarantine) !== dirname(quarantinePrefix) || !quarantine.startsWith(quarantinePrefix) || quarantine === quarantinePrefix
+		|| new Set(residue).size !== residue.length || !["prepared", "committed"].includes(requiredString(audit.status))) {
+		throw new Error("Invalid maintenance audit");
+	}
+	return body;
+}
+
 function decodeNativeMaintenanceResult(value         , expectedOperation                       )                             {
 	const body = exactObject(value, ["operation", "record"]);
 	if (body.operation !== expectedOperation) throw new Error("wrong native maintenance discriminator");
@@ -2775,6 +2845,15 @@ export class NativeReviewCliV216                            {
 			this.executablePath(NATIVE_REVIEW_OPERATION.ASSESS, false),
 		);
 		return decode(NATIVE_REVIEW_OPERATION.ASSESS, false, () => decodeReviewAssessmentV1(execution.body));
+	}
+
+	async maintenance({ cwd, lineage, binding, signal }                          )                          {
+		const file = this.executablePath(NATIVE_REVIEW_OPERATION.RECLAIM, binding !== undefined);
+		signal?.throwIfAborted();
+		return this.adapter({
+			file, cwd, signal, timeoutMs: this.timeoutMs, maxBufferBytes: this.maxBufferBytes,
+			arguments: ["review", "maintenance", "--cwd", cwd, "--lineage", lineage, ...(binding === undefined ? [] : ["--binding", binding])],
+		});
 	}
 
 	// Maintenance is outside the integration contract. Probe the installed CLI,

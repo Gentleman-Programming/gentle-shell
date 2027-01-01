@@ -16,7 +16,7 @@ import {
 	type NativeTargetStatusRequest,
 } from "../lib/native-review-cli.ts";
 
-interface QueuedResult { stdout: string; exitCode?: number; }
+interface QueuedResult { stdout: string; stderr?: string; exitCode?: number; }
 
 function queuedAdapter(results: readonly QueuedResult[]): {
 	adapter: ExecFileAdapter;
@@ -30,7 +30,7 @@ function queuedAdapter(results: readonly QueuedResult[]): {
 			calls.push({ arguments: request.arguments, cwd: request.cwd });
 			const result = queue.shift();
 			if (result === undefined) throw new Error("unexpected native invocation");
-			return { stdout: result.stdout, stderr: "", exitCode: result.exitCode ?? 0, signal: null, timedOut: false, outputLimitExceeded: false };
+			return { stdout: result.stdout, stderr: result.stderr ?? "", exitCode: result.exitCode ?? 0, signal: null, timedOut: false, outputLimitExceeded: false };
 		},
 	};
 }
@@ -722,12 +722,89 @@ function recoveryOffer(predecessor = "predecessor", revision = SHA, successor = 
 }
 
 const response = (body: unknown) => ({ stdout: JSON.stringify(body) });
-async function runRecovery(results: QueuedResult[], baseRef?: string) {
+const maintenanceNone = { schema: "gentle-ai.review-maintenance/v1", operation: "none", lineage_id: "predecessor", binding: "" };
+const reclaimOffer = { ...maintenanceNone, operation: "review.reclaim", binding: "a".repeat(64) };
+const audit = { schema: "gentle-ai.review-reclaim-record/v1", status: "committed", lineage_id: "predecessor", actor: "gentle-ai",
+	reason: "incomplete compact store maintenance", reclaimed_at: "2026-01-02T03:04:05Z", residue: [],
+	source_path: join(process.cwd(), "v2", "predecessor"), quarantine_path: join(process.cwd(), "quarantine", "predecessor-123") };
+const reclaimed = { ...reclaimOffer, record: audit };
+const legacy = { stdout: "", stderr: 'Error: unknown review command "maintenance"\n', exitCode: 1 };
+
+async function maintenanceRun(results: QueuedResult[], options: { offAt?: number; cancelAt?: number; extra?: object } = {}) {
 	const queue = queuedAdapter(results);
+	const native = client(queue.adapter);
+	const controller = new AbortController();
+	let gates = 0;
+	native.reviewMode = async () => {
+		gates++;
+		if (gates === options.cancelAt) controller.abort();
+		return { operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: gates === options.offAt ? "off" : "on", source: "global" } };
+	};
+	const run = registeredController(native, "gentle_review_run");
+	const promise = run.execute("r", { lineageId: "predecessor", ...options.extra }, controller.signal, undefined, headless);
+	if (options.cancelAt) {
+		await assert.rejects(promise, { name: "AbortError" });
+		return { calls: queue.calls, details: undefined };
+	}
+	return { calls: queue.calls, details: (await promise).details as { outcome: string; result: unknown } };
+}
+
+test("registered resume quarantines only the offered residue and stops after verifying progress", async () => {
+	const { calls, details } = await maintenanceRun([response(reclaimOffer), response(reclaimed), response(maintenanceNone)]);
+	const probe = ["review", "maintenance", "--cwd", process.cwd(), "--lineage", "predecessor"];
+	assert.deepEqual(calls.map(call => call.arguments), [probe, [...probe, "--binding", reclaimOffer.binding], probe]);
+	assert.ok(calls.every(call => call.cwd === process.cwd()));
+	assert.equal(details?.outcome, "quarantined");
+	assert.deepEqual(details?.result, reclaimed);
+});
+
+test("registered resume refuses ambiguous offers, stale or partial writes and missing progress without fallback", async () => {
+	const probe = response(reclaimOffer), write = response(reclaimed);
+	for (const results of [
+		...[{ ...reclaimOffer, operation: "review.abandon" }, { ...reclaimOffer, binding: "A".repeat(64) },
+			{ ...reclaimOffer, lineage_id: "other" }, { ...maintenanceNone, binding: reclaimOffer.binding },
+			{ ...reclaimOffer, arguments: [] }, reclaimed].map(body => [response(body)]),
+		[{ stdout: probe.stdout.replace("{", '{"\\u0062inding":"",') }],
+		[{ ...legacy, stderr: "stop: " + legacy.stderr }], [{ ...legacy, stdout: probe.stdout }],
+		[probe, response(maintenanceNone)], [probe, { ...write, exitCode: 1 }], [probe, response({ ...reclaimed, binding: "b".repeat(64) })],
+		[probe, { stdout: write.stdout.replace('"status"', '"status":"prepared","status"') }],
+		...[{ lineage_id: "other" }, { status: "prepared" }, { actor: "other" }, { schema: "other" }, { abandonment: {} }].map(change =>
+			[probe, response({ ...reclaimed, record: { ...audit, ...change } })]),
+		[probe, write, probe], [probe, write, legacy], [probe, write, response({ ...maintenanceNone, lineage_id: "other" })],
+	]) {
+		const { calls, details } = await maintenanceRun(results);
+		assert.equal(details?.outcome, "blocked");
+		assert.deepEqual(calls.map(call => call.arguments[1]), results.map(() => "maintenance"));
+		assert.equal(calls.filter(call => call.arguments.includes("--binding")).length, Number(results.length > 1));
+	}
+});
+
+test("registered maintenance respects disabled mode and cancellation during the final dispatch gate", async () => {
+	for (const offAt of [1, 2]) {
+		const { calls, details } = await maintenanceRun([response(reclaimOffer)], { offAt });
+		assert.equal(details?.outcome, "blocked");
+		assert.equal(calls.length, offAt - 1);
+	}
+	const { calls } = await maintenanceRun([response(reclaimOffer)], { cancelAt: 2 });
+	assert.deepEqual(calls.map(call => call.arguments[1]), ["maintenance"]);
+});
+
+test("registered resume keeps legacy and scoped STATUS stops without further probes", async () => {
+	const stop = response({ ...successorStatus, authority: { ...successorStatus.authority, lineage_id: "predecessor" } });
+	for (const extra of [undefined, { lenses: ["risk"], lensesReason: "risk" }, { untrackedScope: "exclude" }]) {
+		const { calls, details } = await maintenanceRun(extra ? [stop] : [legacy, stop], { extra });
+		assert.equal(details?.outcome, "stopped");
+		assert.deepEqual(calls.map(call => call.arguments[1]), extra ? ["status"] : ["maintenance", "status"]);
+	}
+});
+
+async function runRecovery(results: QueuedResult[], baseRef?: string) {
+	const queue = queuedAdapter(baseRef ? results : [response(maintenanceNone), ...results]);
 	const native = client(queue.adapter);
 	native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
 	const run = registeredController(native, "gentle_review_run");
 	const { details } = await run.execute("r", { lineageId: "predecessor", ...(baseRef ? { baseRef, committedOnly: true } : {}) }, undefined, undefined, headless);
+	if (!baseRef) assert.equal(queue.calls.shift()?.arguments[1], "maintenance");
 	return { calls: queue.calls.map(call => call.arguments), details: details as { outcome: string; lineage_id: string; metrics: { facade_calls: number }; recovery_predecessor?: Record<string, unknown>; non_blocking_finding_claims?: unknown; result: { result: { escalation?: unknown } } } };
 }
 

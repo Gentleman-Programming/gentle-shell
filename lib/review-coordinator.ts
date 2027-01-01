@@ -173,6 +173,8 @@ export interface ReviewSuccessorBinding {
 }
 
 export interface ReviewCoordinatorDeps {
+	/** Private native preflight. Undefined means this route has no maintenance capability. */
+	maintenance?(lineage: string, binding?: string): Promise<Body | undefined>;
 	invoke(tool: ReviewCoordinatorTool, parameters: Body, successor?: ReviewSuccessorBinding): Promise<Body>;
 	/**
 	 * True to continue past an informational reviewer-run forecast: after the
@@ -302,7 +304,30 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   details = await invoke("gentle_review", { operation: "inspect", ...selectorInput,
    ...(input.untrackedScope === undefined ? {} : { untrackedScope: input.untrackedScope }),
    ...(input.intendedUntracked === undefined ? {} : { intendedUntracked: input.intendedUntracked }) });
- } else details = await status();
+ } else {
+  // Probe only the initial unscoped resume, never a successor, capture or STOP.
+  if (deps.maintenance && input.baseRef === undefined && input.untrackedScope === undefined
+   && input.lenses === undefined && input.escalate === undefined && input.requestContextPath === undefined) {
+   checkCancelled();
+   const offer = await deps.maintenance(lineage);
+   checkCancelled();
+   if (offer !== undefined && offer.operation !== "none") {
+    if (offer.operation !== "review.reclaim" || offer.lineage_id !== lineage || !nonempty(offer.binding)) return finish("blocked", offer);
+    maintenanceAttempted = true;
+    const committed = await deps.maintenance(lineage, offer.binding);
+    checkCancelled();
+    if (committed?.operation !== offer.operation || committed.lineage_id !== lineage || committed.binding !== offer.binding
+     || record(committed.record).status !== "committed") return finish("blocked", committed ?? offer);
+    const progress = await deps.maintenance(lineage);
+    checkCancelled();
+    if (progress?.operation !== "none" || progress.lineage_id !== lineage || progress.binding !== "") {
+     return finish("blocked", { audit: committed, outcome: "maintenance-progress-unverified" });
+    }
+    return finish("quarantined", committed);
+   }
+  }
+  details = await status();
+ }
  for (let count = 0; count < 24; count++) {
   // Only STATUS/INSPECT supplies routing. Capture response state and native
   // reason codes never participate in host decisions.

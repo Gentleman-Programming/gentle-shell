@@ -1567,9 +1567,14 @@ export class AgentRunner {
 			const to = pick.model!;
 			// Pi accepted the model: the record follows at once, even if the run stops next.
 			const level = pick.thinking ?? request.thinking;
-			this.store.update(id, { model: to, fallbackFrom: this.store.get(id)?.fallbackFrom ?? current ?? "default", ...(level ? { thinking: level } : {}) });
+			this.store.update(id, { model: to, fallbackFrom: this.store.get(id)?.fallbackFrom ?? current ?? "default", thinking: undefined });
 			// A step without its own effort runs at the agent's configured effort, not the previous step's.
-			if (level) await this.send(id, { type: "set_thinking_level", level });
+			if (level) {
+				const response = await this.send(id, { type: "set_thinking_level", level });
+				if (!alive()) return;
+				if (response.success === true) this.store.update(id, { thinking: level });
+				else this.store.apply(id, { type: TASK_EVENT.NOTE, text: "Fallback reasoning effort was not confirmed; continuing with the model's active setting." }, this.deps.now());
+			}
 			if (!alive()) return;
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }

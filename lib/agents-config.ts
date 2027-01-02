@@ -68,6 +68,8 @@ export interface ModelProfile {
 	model: ModelRef | undefined;
 	thinking: ThinkingLevel | undefined;
 	tier?: ServiceTier;
+	/** Model-less global tiers cannot authorize a project-defined route. */
+	globalTierScope?: "definition" | "definition-or-default";
 }
 
 export interface AgentsConfig {
@@ -357,7 +359,10 @@ function parseProfiles(value: unknown): Record<string, ModelProfile> {
 function mergeProfiles(base: Record<string, ModelProfile>, override: Record<string, ModelProfile>): Record<string, ModelProfile> {
 	const merged = { ...base };
 	for (const [name, profile] of Object.entries(override)) {
-		merged[name] = { model: profile.model ?? base[name]?.model, thinking: profile.thinking ?? base[name]?.thinking };
+		const previous = base[name]?.model;
+		const sameRoute = !profile.model || (profile.model.id === previous?.id && profile.model.provider === previous.provider);
+		const tier = profile.tier ?? (sameRoute ? base[name]?.tier : undefined);
+		merged[name] = { model: profile.model ?? base[name]?.model, thinking: profile.thinking ?? base[name]?.thinking, ...(tier ? { tier } : {}) };
 	}
 	return merged;
 }
@@ -368,12 +373,22 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 	const merged: Record<string, unknown> = { ...(global ?? {}), ...(project ?? {}) };
 	const thinking = parseThinking(merged.default_effort ?? merged.default_thinking_level ?? merged.default_thinking);
 	const mode = parseMode(merged.default_mode);
+	const globalDefault = parseModelRef(global?.default_model);
+	const defaultModel = parseModelRef(merged.default_model);
+	const projectProfiles = parseProfiles(project?.model_profiles);
+	const modelProfiles = mergeProfiles(parseProfiles(global?.model_profiles), projectProfiles);
+	const defaultChanged = defaultModel?.id !== globalDefault?.id || defaultModel?.provider !== globalDefault?.provider;
+	for (const [name, profile] of Object.entries(modelProfiles)) {
+		if (!profile.model && profile.tier && !projectProfiles[name]?.tier) {
+			profile.globalTierScope = defaultChanged ? "definition" : "definition-or-default";
+		}
+	}
 	const stallTimeoutMs = positiveInteger(merged.stall_timeout_ms, DEFAULT_STALL_TIMEOUT_MS);
 	return {
-		defaultModel: parseModelRef(merged.default_model),
+		defaultModel,
 		defaultThinking: thinking !== undefined && THINKING_LEVELS.includes(thinking) ? (thinking as ThinkingLevel) : undefined,
 		defaultMode: mode !== undefined && AGENT_MODES.includes(mode) ? (mode as AgentMode) : AGENT_MODE.TASK,
-		modelProfiles: mergeProfiles(parseProfiles(global?.model_profiles), parseProfiles(project?.model_profiles)),
+		modelProfiles,
 		// `timeout_ms` remains accepted as an inert legacy key so existing JSON
 		// files load normally; only silence is bounded by `stall_timeout_ms`.
 		stallTimeoutMs,
@@ -546,7 +561,11 @@ export function resolveAgentProfile(agent: AgentDefinition, config: AgentsConfig
 		[agent.thinking, PROFILE_SOURCE.DEFINITION],
 		[config.defaultThinking, PROFILE_SOURCE.DEFAULT],
 	]);
-	return { model, thinking, ...(profile?.tier === undefined ? {} : { tier: profile.tier }), source: { model: modelSource, thinking: thinkingSource } };
+	const scope = profile?.globalTierScope;
+	const allowed = !scope || (agent.scope === AGENT_SCOPE.GLOBAL &&
+		(scope === "definition-or-default" || modelSource === PROFILE_SOURCE.DEFINITION));
+	const tier = allowed ? profile?.tier : undefined;
+	return { model, thinking, ...(tier === undefined ? {} : { tier }), source: { model: modelSource, thinking: thinkingSource } };
 }
 
 export function formatModelRef(model: ModelRef | undefined): string {

@@ -1379,6 +1379,8 @@ Explore, review and every other agent never receive it. A child launched by hand
 
 ### Model fallback chains
 
+In `.pi/subagents.json`, changing the profile model drops the inherited tier unless the provider and model ID match the global profile. A global tier without a pinned profile model applies only to global agents using their definition or an unchanged default. Project definitions can shadow a different global model, so they need an explicit tier or a pinned global profile route. Set `tier` to `standard` or `fast` for [supported OpenAI routes](fast-mode.md). After a fallback, an unsuccessful reasoning-effort response from Pi adds a task note. A missing response can instead trigger the stall watchdog.
+
 Each profile can give every agent an ordered list of fallback models, kept in `profile-fallbacks.json` next to `profiles.json` (older versions keep reading `profiles.json` and simply never fall back):
 
 ```json

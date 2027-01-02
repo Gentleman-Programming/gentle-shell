@@ -44,6 +44,49 @@ You are the read-only explorer.
 Map files and return a compressed handoff.
 `;
 
+test("project model switches never carry an inherited service tier to another route", () => {
+	const global = { model_profiles: { worker: { model: "openai/a", tier: "fast" } } };
+	const tierFor = (model: string, tier?: string) =>
+		parseAgentsConfig(global, { model_profiles: { worker: { model, tier } } }).modelProfiles.worker.tier;
+	assert.equal(tierFor("openai/a"), "fast");
+	assert.equal(tierFor("openai/b"), undefined);
+	assert.equal(tierFor("other/a"), undefined);
+	assert.equal(tierFor("a"), undefined);
+	assert.equal(tierFor("openai/b", "standard"), "standard");
+});
+
+test("an inherited tier follows the effective route, not a changed project default", () => {
+	const worker = parseAgentDefinition("---\nname: worker\n---\nbody", "/x/worker.md", "global");
+	assert.ok(!("error" in worker));
+	const global = { default_model: "openai/a", model_profiles: { worker: { tier: "fast" } } };
+	const project = { default_model: "openai/b" };
+	const config = parseAgentsConfig(global, { ...project, model_profiles: { worker: { effort: "high" } } });
+	assert.equal(resolveAgentProfile(worker, config).tier, undefined);
+	assert.equal(resolveAgentProfile(worker, parseAgentsConfig(global, project)).tier, undefined);
+	assert.equal(resolveAgentProfile({ ...worker, model: { provider: "openai", id: "a" } }, config).tier, "fast");
+	assert.equal(resolveAgentProfile(worker, parseAgentsConfig(global, { ...project, model_profiles: { worker: { tier: "fast" } } })).tier, "fast");
+});
+
+test("a project definition cannot redirect a model-less global tier", () => {
+	const worker = parseAgentDefinition("---\nname: worker\nmodel: openai/b\n---\nbody", "/x/worker.md", "project");
+	assert.ok(!("error" in worker));
+	const global = { default_model: "openai/a", model_profiles: { worker: { tier: "fast" } } };
+	for (const default_model of ["openai/a", "openai/b"]) {
+		const config = parseAgentsConfig(global, { default_model, model_profiles: { worker: { effort: "high" } } });
+		assert.equal(resolveAgentProfile(worker, config).tier, undefined);
+		assert.equal(resolveAgentProfile({ ...worker, model: undefined }, config).tier, undefined);
+	}
+	assert.equal(resolveAgentProfile(worker, parseAgentsConfig(global, { model_profiles: { worker: { tier: "fast" } } })).tier, "fast");
+});
+
+test("project profiles retain an inherited tier and allow a local override", () => {
+	const global = { model_profiles: { worker: { tier: "fast" } } };
+	for (const tier of [undefined, "standard"]) {
+		const config = parseAgentsConfig(global, { model_profiles: { worker: { effort: "high", tier } } });
+		assert.equal(config.modelProfiles.worker.tier, tier ?? "fast");
+	}
+});
+
 test("parseFrontmatter reads scalars, inline lists, and block lists, and keeps the body", () => {
 	const { data, body } = parseFrontmatter("---\nname: a\ntools: [read, grep]\nlist:\n  - one\n  - two\nquoted: \"x: y\"\n---\nBody here\n");
 	assert.deepEqual(data, { name: "a", tools: ["read", "grep"], list: ["one", "two"], quoted: "x: y" });

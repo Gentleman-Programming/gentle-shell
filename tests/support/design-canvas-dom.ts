@@ -40,6 +40,8 @@ export class FakeElement {
 	// Set by the canvas on iframes, the Open in new tab link and the Scale to fit checkbox.
 	src = "";
 	href = "";
+	// Set by the canvas on a reloading iframe: where its page was scrolled.
+	name = "";
 	// Set by the canvas on a comment card's screenshot.
 	alt = "";
 	checked = false;
@@ -102,6 +104,16 @@ export class FakeElement {
 		if (!this.parentElement) return;
 		this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
 		this.parentElement = null;
+	}
+	/** Moves `node` before `next` (last when null), out of any parent it had, like the DOM. */
+	insertBefore(node: FakeElement, next: FakeElement | null) {
+		node.remove();
+		node.parentElement = this;
+		this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
+	}
+	after(node: FakeElement) {
+		const siblings = this.parentElement!.children;
+		this.parentElement!.insertBefore(node, siblings[siblings.indexOf(this) + 1] ?? null);
 	}
 	replaceChildren(...nodes: FakeElement[]) {
 		for (const child of this.children) child.parentElement = null;
@@ -362,6 +374,22 @@ export function findAll(root: FakeElement, test: (element: FakeElement) => boole
 	const found: FakeElement[] = test(root) ? [root] : [];
 	for (const child of root.children) found.push(...findAll(child, test));
 	return found;
+}
+
+/** Every reloading frame under `roots` (the world) finishes loading and painting, and the old one it replaces goes. */
+export function finishReloads(canvas: CanvasFixture, ...roots: FakeElement[]) {
+	const loading = (roots.length ? roots : [canvas.world]).flatMap((root) => findAll(root, (element) => element.classes.has("gd-frame-next")));
+	for (const frame of loading) {
+		frame.dispatch("load");
+		canvas.message(frame.contentWindow, { type: "gd:painted" });
+	}
+}
+
+/** design.json changes every artboard's entry, so the canvas builds every board again (an unchanged entry keeps its board). */
+export async function rebuildBoards(canvas: CanvasFixture) {
+	const manifest = canvas.replies["/t/api/designs/alpha"] as { artboards: Array<Record<string, unknown>> };
+	canvas.replies["/t/api/designs/alpha"] = { ...manifest, artboards: manifest.artboards.map((artboard) => ({ ...artboard, tradeoff: `${artboard.tradeoff} edited` })) };
+	await canvas.serverEvent("change", { slug: "alpha", file: "design.json" });
 }
 
 export const withClass = (root: FakeElement, name: string) => findAll(root, (element) => element.classes.has(name));

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DESIGN_VIEWPORT_LIMITS } from "../lib/design-comments.ts";
-import { findAll, flush, inspectorPick, loadCanvas, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { findAll, flush, inspectorPick, loadCanvas, finishReloads, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // All sizes (canvas-sizes.js): the focused artboard at Phone, Tablet and as designed at once, each a
 // real iframe ("size frame") that takes picks and shows pins like the artboard's own frame; the
@@ -185,8 +185,9 @@ test("All sizes follows the viewport and a manifest refresh, and live reload rel
 	assert.equal(sizeSections(canvas).length, 3, "the same frames, laid out again");
 
 	await canvas.serverEvent("change", { slug: "alpha", file: "01-a.html" });
+	finishReloads(canvas, canvas.viewport);
 	assert.ok(sizeSections(canvas).map(iframeOf).every((frame) => /^\/t\/files\/alpha\/01-a\.html\?v=\d+$/.test(frame.src)), "every size frame reloads");
-	assert.match(canvas.boards[0].frame.src, /^\/t\/files\/alpha\/01-a\.html\?v=\d+$/, "and the artboard's own frame");
+	assert.match(canvas.frames()[0].src, /^\/t\/files\/alpha\/01-a\.html\?v=\d+$/, "and the artboard's own frame");
 	assert.equal(sizeSections(canvas).length, 3);
 
 	await canvas.serverEvent("show", { slug: "alpha" });

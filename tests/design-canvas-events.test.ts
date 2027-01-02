@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { click, loadCanvas } from "./support/design-canvas-dom.ts";
+import { click, finishReloads, loadCanvas } from "./support/design-canvas-dom.ts";
 
 // S14: `open` while a canvas page is connected sends it a show event instead of opening a tab.
 
@@ -18,6 +18,7 @@ test("a show event for the same design re-fetches its manifest and reloads its a
 	(canvas.replies["/t/api/designs/alpha"] as { artboards: unknown[] }).artboards.push({ file: "03-c.html", title: "Third", tradeoff: "", width: 400, height: 300 });
 	await canvas.serverEvent("show", { slug: "alpha" });
 	assert.equal(canvas.fetched.filter((url) => url === "/t/api/designs/alpha").length, manifestFetches + 1, "the manifest is fetched again");
+	finishReloads(canvas);
 	const after = canvas.frames();
 	assert.equal(after.length, 3, "the new artboard appears");
 	assert.ok(after.every((frame) => !before.includes(frame)), "every artboard is reloaded");

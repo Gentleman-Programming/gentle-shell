@@ -3,9 +3,14 @@
 // are trusted only by matching event.source to a known artboard's frame or, in All
 // sizes, one of its size frames (canvas-sizes.js). The canvas's own messages to
 // artboards (gd:mode, gd:colors, gd:focus, gd:size, gd:pins, gd:pick-at, gd:hover-at, gd:highlight,
-// gd:clear, gd:run-checks) are posted by the module that owns each state. gd:inspect (the element under the
+// gd:clear, gd:run-checks, gd:shown) are posted by the module that owns each state. gd:scroll (where the page is
+// scrolled) and gd:painted (the answer to gd:shown) serve live reload (canvas-boards.js). gd:inspect (the element under the
 // pointer, measured) belongs to the token inspector (canvas-tokens.js), and gd:checks (the page's
 // accessibility checks) and gd:located (where the element of a check's ring is now) to canvas-checks.js.
+
+// As inspector.js bounds them.
+const MAX_SELECTOR = 500;
+const MAX_SCROLLERS = 20;
 
 export function init(ctx) {
 	const { win, els, store, api, actions } = ctx;
@@ -23,6 +28,13 @@ export function init(ctx) {
 			if (surface) return surface;
 		}
 		return null;
+	}
+
+	/** Where a page says its scrollers are (gd:scroll), or null: the canvas only hands it back to that artboard's next page. */
+	function readScroll(positions) {
+		const valid = (position) => position && typeof position.selector === "string" && position.selector.length <= MAX_SELECTOR && isFiniteNumber(position.x) && isFiniteNumber(position.y);
+		if (!Array.isArray(positions) || positions.length > MAX_SCROLLERS || !positions.every(valid)) return null;
+		return positions.map(({ selector, x, y }) => ({ selector, x, y }));
 	}
 
 	win.addEventListener("message", (event) => {
@@ -63,6 +75,10 @@ export function init(ctx) {
 			// A report for another width is a late one from before the frame was resized.
 			if (Math.round(data.width) !== surface.viewWidth) return;
 			actions.setOverflow(surface, data.overflow ? { scrollWidth: data.scrollWidth } : null);
+		} else if (data.type === "gd:painted") {
+			actions.surfacePainted(surface);
+		} else if (data.type === "gd:scroll") {
+			surface.scroll = readScroll(data.positions) ?? surface.scroll;
 		} else if (data.type === "gd:inspect") {
 			// Like a pick, a measurement made at a size the frame no longer has would show stale values and
 			// file them with the new size: it is dropped (canvas-sizes.js resized).

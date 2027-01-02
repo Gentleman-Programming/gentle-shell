@@ -34,6 +34,9 @@ const TEXT = Object.freeze({
 	cannotList: (reason) => `Designs cannot be listed: ${reason}`,
 });
 
+// How long a reloaded page has to say it painted before the page under it goes anyway, in ms.
+const PAINT_WAIT = 1000;
+
 export function init(ctx) {
 	const { win, doc, els, store, api, ui, actions } = ctx;
 	const { state } = store;
@@ -160,6 +163,7 @@ export function init(ctx) {
 		hint.className = "gd-shield-hint";
 		hint.setAttribute("aria-hidden", "true");
 		shield.append(hint);
+		let board = null;
 		// Every text of the board, written again in place for a new language (the system board's title is the canvas's).
 		const labelBoard = () => {
 			wrapper.setAttribute("aria-label", artboard.title);
@@ -170,7 +174,8 @@ export function init(ctx) {
 				note.title = T.systemNote;
 				note.textContent = T.systemOff;
 			}
-			frame.title = T.frameTitle(artboard.title);
+			// The frame that shows now: a reload replaced the first one (reloadSurface).
+			(board?.frame ?? frame).title = T.frameTitle(artboard.title);
 			shield.setAttribute("aria-label", system ? T.viewSystem(artboard.title) : T.use(artboard.title));
 			hint.textContent = system ? T.systemHint : T.useHint;
 			if (implement) implement.label();
@@ -187,7 +192,9 @@ export function init(ctx) {
 		// overflow, sizeFrames and sizesView: the page's overflow report and the All sizes frames (canvas-sizes.js).
 		// checks: the artboard's last accessibility checks, null until its frame reports them (canvas-checks.js).
 		// generation: how many sizes the frame has had, which its page tags its picks with (canvas-sizes.js resized).
-		const board = { slug, artboard, frame, wrapper, shield, pins, flag, handoff, rects: null, system, viewWidth: 0, viewHeight: 0, overflow: null, generation: 0, sizeFrames: [], sizesView: null, checks: null };
+		// scroll: where the page last said it is scrolled (canvas-messages.js); next: the frame a reload is loading;
+		// old: the one it replaced, under it until it paints.
+		board = { slug, artboard, frame, wrapper, shield, pins, flag, handoff, rects: null, system, viewWidth: 0, viewHeight: 0, overflow: null, generation: 0, sizeFrames: [], sizesView: null, checks: null, scroll: null, next: null, old: null };
 		labelers.set(board, labelBoard);
 		actions.setFrameSize(board, artboard.width, artboard.height);
 		actions.renderHandoff(board);
@@ -198,15 +205,17 @@ export function init(ctx) {
 			event.preventDefault();
 			actions.enterFocus(board);
 		});
-		frame.addEventListener("load", () => {
-			actions.surfaceLoaded(board);
-			// A live reload of the focused artboard keeps focus mode and its keyboard focus.
-			if (state.focus === board && els.popover.hidden && (doc.activeElement === frame || doc.activeElement === doc.body)) frame.focus();
-		});
+		frame.addEventListener("load", () => boardLoaded(board));
 		frame.src = boardUrl(board);
 		box.append(frame, shield, pins, flag);
 		wrapper.append(label, box);
 		return board;
+	}
+
+	/** The board's own frame finished loading: tell its page the state; a reload of the focused artboard keeps its keyboard focus. */
+	function boardLoaded(board) {
+		actions.surfaceLoaded(board);
+		if (state.focus === board && els.popover.hidden && (doc.activeElement === board.frame || doc.activeElement === doc.body)) board.frame.focus();
 	}
 
 	/** "Implement this" with an inline confirm step, and `label`, which writes its text; the system board never gets one. */
@@ -298,9 +307,21 @@ export function init(ctx) {
 
 	// The latest loadManifest: an older load, of this design too, that answers after it changes nothing.
 	let loads = 0;
+	// The design whose boards a show asked to reload and no load has yet: a newer load that overtakes it does it.
+	let reloadDue = null;
 
-	async function loadManifest(slug, keepView) {
+	/** Whether `artboard` of a manifest read again is the one `board` shows, so the board and its page can stay. */
+	function sameArtboard(board, slug, artboard) {
+		return board.slug === slug && ["file", "title", "tradeoff", "width", "height"].every((key) => board.artboard[key] === artboard[key]);
+	}
+
+	/**
+	 * Shows the design's manifest, read again. An artboard whose entry did not change keeps its board, so its page
+	 * does not blank; its own file's change event reloads it, or `reload` does, in case the page missed that event.
+	 */
+	async function loadManifest(slug, keepView, reload = false) {
 		const load = ++loads;
+		if (reload) reloadDue = slug;
 		let manifest;
 		try {
 			manifest = await getJson(`api/designs/${encodeURIComponent(slug)}`);
@@ -327,9 +348,13 @@ export function init(ctx) {
 		}
 		els.empty.hidden = true;
 		const focusFile = state.focus && !state.focus.system ? state.focus.artboard.file : null;
-		// The boards are built again: the old ones' All sizes frames go with them (the focused one gets new ones).
-		for (const board of state.boards) actions.removeSizeFrames(board);
-		store.setDesign({ boards: manifest.artboards.map((artboard) => createBoard(slug, artboard)) });
+		const kept = [];
+		for (const artboard of manifest.artboards) kept.push(state.boards.find((board) => !kept.includes(board) && sameArtboard(board, slug, artboard)) ?? null);
+		// The other boards are built again: the old ones' All sizes frames go with them (the focused one gets new ones).
+		for (const board of state.boards) if (!kept.includes(board)) actions.removeSizeFrames(board);
+		store.setDesign({ boards: manifest.artboards.map((artboard, index) => kept[index] ?? createBoard(slug, artboard)) });
+		if (reloadDue === slug) for (const board of kept) if (board) reloadBoard(board);
+		reloadDue = null;
 		// A manifest reload keeps focus mode on the same artboard file while it still exists.
 		if (focusFile) store.setFocus({ focus: state.boards.find((board) => board.artboard.file === focusFile) ?? state.focus });
 		placeBoards();
@@ -349,10 +374,82 @@ export function init(ctx) {
 	/** Reloads the artboard in its own frame and in every size frame of All sizes. */
 	function reloadBoard(board) {
 		const url = `${boardUrl(board)}?v=${Date.now()}`;
-		for (const surface of actions.surfacesOf(board)) {
-			surface.rects = null;
-			surface.frame.src = url;
+		for (const surface of actions.surfacesOf(board)) reloadSurface(surface, url);
+	}
+
+	/**
+	 * Loads `url` in a hidden frame over the surface's own, which keeps showing the old page until the new one has
+	 * loaded, so a reload never blanks. Neither frame ever moves in the document: moving an iframe reloads it. The
+	 * page's scroll travels in the frame's name, which inspector.js reads: the page is in place before it shows.
+	 */
+	function reloadSurface(surface, url) {
+		surface.next?.remove();
+		const next = doc.createElement("iframe");
+		for (const name of ["sandbox", "referrerpolicy"]) next.setAttribute(name, surface.frame.getAttribute(name));
+		next.className = `${surface.frame.className} gd-frame-next`;
+		next.classList.remove("gd-frame-ready");
+		next.inert = true;
+		next.style.width = surface.frame.style.width;
+		next.style.height = surface.frame.style.height;
+		if (surface.scroll) next.name = `gd-scroll:${JSON.stringify(surface.scroll)}`;
+		next.addEventListener("load", () => {
+			if (surface.next === next) showNext(surface);
+			if (surface.old) next.contentWindow.postMessage({ type: "gd:shown" }, "*");
+			if (surface === actions.ownerOf(surface)) boardLoaded(surface);
+			else actions.surfaceLoaded(surface);
+		});
+		surface.next = next;
+		next.src = url;
+		surface.frame.after(next);
+	}
+
+	/**
+	 * The reloaded frame becomes the surface's, with the size and title the old one has now. The old one stays under
+	 * it, out of reach, until the new page says it painted (gd:painted): loaded is not painted, above all while the
+	 * other artboards, which share its process, still load.
+	 */
+	function showNext(surface) {
+		const { frame: old, next } = surface;
+		const focused = doc.activeElement === old;
+		next.classList.remove("gd-frame-next");
+		next.classList.add("gd-frame-ready");
+		next.inert = false;
+		next.title = old.title;
+		next.style.width = old.style.width;
+		next.style.height = old.style.height;
+		surface.frame = next;
+		surface.next = null;
+		// Replaced before it painted: the page under it still shows.
+		if (surface.old) old.remove();
+		else {
+			surface.old = old;
+			old.inert = true;
+			old.classList.add("gd-frame-old");
 		}
+		if (focused) next.focus();
+		// A page without the inspector (a file that is gone) never answers.
+		win.setTimeout(() => { if (surface.frame === next) surfacePainted(surface); }, PAINT_WAIT);
+	}
+
+	/** The page that shows painted: the one it replaced goes. */
+	function surfacePainted(surface) {
+		surface.old?.remove();
+		surface.old = null;
+		surface.frame.classList.remove("gd-frame-ready");
+	}
+
+	/**
+	 * Shows `wrappers` in the world, in order. Inserting one again would reload its frame: one in place stays, and
+	 * moveBefore moves the others with their page, where the browser has it.
+	 */
+	function showWrappers(wrappers) {
+		for (const child of [...els.world.children]) if (!wrappers.includes(child)) child.remove();
+		wrappers.forEach((wrapper, index) => {
+			const child = els.world.children[index] ?? null;
+			if (child === wrapper) return;
+			if (wrapper.parentElement === els.world && typeof els.world.moveBefore === "function") els.world.moveBefore(wrapper, child);
+			else els.world.insertBefore(wrapper, child);
+		});
 	}
 
 	/** The system board first, then the design's artboards, each where the layout puts it. */
@@ -360,7 +457,7 @@ export function init(ctx) {
 		// An open artboard menu belongs to a board this may replace.
 		actions.closeBoardMenu();
 		const boards = actions.allBoards();
-		els.world.replaceChildren(...boards.map((board) => board.wrapper));
+		showWrappers(boards.map((board) => board.wrapper));
 		// The token inspector's frame may be one this replaced, and Quality lists the boards placed now.
 		actions.hideGoneInspector();
 		actions.refreshChecks();
@@ -445,7 +542,7 @@ export function init(ctx) {
 			if (!same || !state.systemBoard) showSystemOnly();
 			return;
 		}
-		await loadManifest(slug, same);
+		await loadManifest(slug, same, same);
 	}
 
 	async function start() {
@@ -472,5 +569,5 @@ export function init(ctx) {
 		for (const [option, slug] of invalidOptions) option.textContent = T.invalidDesign(slug);
 	}
 
-	return { refreshDesigns, sendMode, sendColors, boardUrl, loadManifest, reloadBoard, onSystemChange, showDesign, start, relabel };
+	return { refreshDesigns, sendMode, sendColors, boardUrl, loadManifest, reloadBoard, surfacePainted, onSystemChange, showDesign, start, relabel };
 }

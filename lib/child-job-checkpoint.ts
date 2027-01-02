@@ -29,7 +29,7 @@ function publish(path: string, key: string, state: ChildJobState | null): void {
 	publishJobFile(path + ".bak", text);
 }
 
-function readCopy(path: string, key: string, legacy: boolean): ChildJobState | undefined {
+function readCopy(path: string, key: string, legacy: boolean): ChildJobState | null {
 	const stat = lstatSync(path);
 	if (!stat.isFile() || stat.size > 8192) throw new Error("Invalid child job checkpoint");
 	const value = JSON.parse(readFileSync(path, "utf8"));
@@ -37,7 +37,7 @@ function readCopy(path: string, key: string, legacy: boolean): ChildJobState | u
 	if (!(legacy && value.checksum === undefined) && value.checksum !== checksum(key, value.state)) {
 		throw new Error("Child job checksum mismatch");
 	}
-	if (value.state === null) return undefined;
+	if (value.state === null) return null; // Verified allocation before the first job attempt.
 	const state = parseChildJobState(JSON.stringify(value.state));
 	if (!state) throw new Error("Invalid child job state");
 	return state;
@@ -55,7 +55,7 @@ function present(path: string): boolean {
 	}
 }
 
-function read(dir: string, key: string): ChildJobState | undefined {
+function read(dir: string, key: string): ChildJobState | null {
 	const path = file(dir, key);
 	const backup = present(path + ".bak");
 	const marker = present(path + ".open") ? path + ".open" : path + ".closed";
@@ -90,7 +90,7 @@ export function checkpointJobs(dir: string, key: string, state: ChildJobState): 
 	lstatSync(path + ".open");
 }
 
-export function readJobCheckpoint(dir: string, task: TaskRecord, recovering = false): ChildJobState | "unknown" | undefined {
+export function readJobCheckpoint(dir: string, task: TaskRecord, recovering = false): ChildJobState | "unknown" | null | undefined {
 	const key = jobKey(task);
 	const path = file(dir, key);
 	if (recovering && present(path + ".open")) {

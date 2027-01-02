@@ -2476,7 +2476,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
 		const snapshot = readJobCheckpoint(tasksDir, stored.task, true);
-		const unknown = snapshot === "unknown" || (!snapshot && stored.task.diagnosticOnly);
+		const unknown = snapshot === "unknown" || (snapshot === undefined && stored.task.diagnosticOnly);
 		const jobs = snapshot === "unknown" ? [] : snapshot?.jobs ?? (unknown ? [] : undefined);
 		const interrupted = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
 		const reason = unknown ? interrupted + "; job state unknown" : interrupted;

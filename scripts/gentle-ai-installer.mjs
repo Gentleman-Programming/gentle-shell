@@ -659,7 +659,16 @@ async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 		throw installLockBlockedError(lockPath);
 	}
 	const tombstonePath = installTombstonePath(runtimeRoot, randomBytes(32).toString("hex"));
-	await (options.rename ?? rename)(lockPath, tombstonePath);
+	try {
+		await (options.rename ?? rename)(lockPath, tombstonePath);
+	} catch (error) {
+		// The lock stayed in place when the rename failed, so remove only our own
+		// claim; otherwise every later retry would stay locked out after a
+		// transient filesystem error clears. A claim left by an interrupted
+		// process is not ours and still keeps the lock fail-closed.
+		await removeOwnReclaimClaim(claimPath, claimNonce);
+		throw error;
+	}
 	const tombstone = await inspectInstallLock(tombstonePath);
 	if (tombstone.identity !== observed.identity || tombstone.owner?.nonce !== observed.owner?.nonce) throw installLockBlockedError(tombstonePath);
 	await safeRemoveDirectory(tombstonePath);

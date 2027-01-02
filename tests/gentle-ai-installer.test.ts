@@ -662,6 +662,32 @@ test("Windows source installation keeps a lock when its reclaim claim belongs to
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 
+test("Windows source installation removes its reclaim claim when the reclaim rename fails so a retry can proceed", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-rename-fails-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		let failed = false;
+		const busyRename = async (from: string, to: string) => {
+			if (!failed && from === lockPath && to.includes(`.v${INSTALLER_VERSION}.install.tombstone-`)) {
+				failed = true;
+				throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+			}
+			return rename(from, to);
+		};
+		await assert.rejects(
+			() => installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable, rename: busyRename }),
+			(error: unknown) => error instanceof Error && "code" in error && error.code === "EBUSY",
+		);
+		assert.equal(failed, true);
+		assert.equal(existsSync(lockPath), true, "the abandoned lock stays when its reclaim rename fails");
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), false, "the failed reclaim removes its own claim");
+		const retry = await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable });
+		assert.equal(retry.installed, true);
+		assert.equal(existsSync(lockPath), false);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
 test("a racing retry that observed the abandoned lock leaves a replacement owner's lock and staging untouched", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-race-"));
 	try {

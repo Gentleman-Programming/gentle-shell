@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createWriteStream, existsSync, readlinkSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync, readlinkSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -510,6 +510,32 @@ function lockOwnerPidNamespace(options) {
 	return options.pidNamespace ?? currentPidNamespace();
 }
 
+let cachedBootId;
+let cachedBootIdKnown = false;
+
+// Two hosts can share a hostname and the initial PID namespace
+// (pid:[4026531836]) when they share the package directory over a network
+// volume, so matching hostname and namespace only proves the same process list
+// on the same running kernel. The kernel boot id is shared by containers on one
+// host and differs across hosts and reboots. A lock left from before a reboot
+// then needs the manual step. Non-Linux hosts have no boot id and record
+// undefined in both places.
+function currentBootId() {
+	if (cachedBootIdKnown) return cachedBootId;
+	cachedBootIdKnown = true;
+	if (process.platform !== "linux") return cachedBootId;
+	try {
+		cachedBootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || `unavailable:${randomBytes(8).toString("hex")}`;
+	} catch {
+		cachedBootId = `unavailable:${randomBytes(8).toString("hex")}`;
+	}
+	return cachedBootId;
+}
+
+function lockOwnerBootId(options) {
+	return options.bootId ?? currentBootId();
+}
+
 function defaultIsProcessAlive(pid) {
 	try {
 		process.kill(pid, 0);
@@ -521,17 +547,18 @@ function defaultIsProcessAlive(pid) {
 	}
 }
 
-// Only a same-host owner that also shares our PID namespace and whose recorded
-// PID is no longer alive is provably gone. Age alone never proves it: a slow
-// but live installer can hold an old lock. Legacy owner records (no
-// pid/hostname/pidNamespace) or another host's lock are always treated as
-// active and stay fail-closed.
+// Only a same-host owner that also shares our PID namespace and kernel boot and
+// whose recorded PID is no longer alive is provably gone. Age alone never
+// proves it: a slow but live installer can hold an old lock. Legacy owner
+// records (no pid/hostname/pidNamespace/bootId) or another host's lock are
+// always treated as active and stay fail-closed.
 function installLockOwnerIsProvablyGone(owner, options) {
 	if (typeof owner !== "object" || owner === null) return false;
 	if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
 	if (typeof owner.hostname !== "string" || owner.hostname.length === 0) return false;
 	if (owner.hostname !== lockOwnerHostname(options)) return false;
 	if (owner.pidNamespace !== lockOwnerPidNamespace(options)) return false;
+	if (owner.bootId !== lockOwnerBootId(options)) return false;
 	return !(options.isProcessAlive ?? defaultIsProcessAlive)(owner.pid);
 }
 
@@ -636,6 +663,7 @@ async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 		pid: process.pid,
 		hostname: lockOwnerHostname(options),
 		pidNamespace: lockOwnerPidNamespace(options),
+		bootId: lockOwnerBootId(options),
 	});
 	try {
 		await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
@@ -695,7 +723,7 @@ async function acquireInstallLock(runtimeRoot, options) {
 			await reclaimAbandonedInstallLock(runtimeRoot, lockPath, options);
 		}
 	}
-	await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce, pid: process.pid, hostname: lockOwnerHostname(options), pidNamespace: lockOwnerPidNamespace(options) }), { mode: 0o600, flag: "wx" });
+	await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce, pid: process.pid, hostname: lockOwnerHostname(options), pidNamespace: lockOwnerPidNamespace(options), bootId: lockOwnerBootId(options) }), { mode: 0o600, flag: "wx" });
 	const owner = await inspectInstallLock(lockPath);
 	if (owner.owner?.nonce !== nonce) throw installLockBlockedError(lockPath);
 	try {

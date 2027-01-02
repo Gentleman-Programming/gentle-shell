@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import pathModule from "node:path";
 import { syncBuiltinESMExports } from "node:module";
@@ -589,7 +589,12 @@ function currentPidNamespace(): string | undefined {
 	try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
 }
 
-const deadLockOwner = () => ({ createdAt: Date.now(), nonce: "a".repeat(64), pid: exitedProcessPid(), hostname: hostname(), pidNamespace: currentPidNamespace() });
+function currentBootId(): string | undefined {
+	if (process.platform !== "linux") return undefined;
+	try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; } catch { return undefined; }
+}
+
+const deadLockOwner = () => ({ createdAt: Date.now(), nonce: "a".repeat(64), pid: exitedProcessPid(), hostname: hostname(), pidNamespace: currentPidNamespace(), bootId: currentBootId() });
 
 test("Windows source installation reclaims a provably gone owner's lock and removes its abandoned staging bundle", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-"));
@@ -610,7 +615,7 @@ test("Windows source installation reclaims a provably gone owner's lock and remo
 test("Windows source installation does not reclaim a lock whose owner is alive even when old", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-live-old-lock-"));
 	try {
-		await writeInstallLockOwner(packageRoot, { createdAt: 0, nonce: "b".repeat(64), pid: process.pid, hostname: hostname(), pidNamespace: currentPidNamespace() });
+		await writeInstallLockOwner(packageRoot, { createdAt: 0, nonce: "b".repeat(64), pid: process.pid, hostname: hostname(), pidNamespace: currentPidNamespace(), bootId: currentBootId() });
 		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-live`);
 		await mkdir(stagingPath, { recursive: true });
 		const fixture = await hardenedWindowsGoFixture(packageRoot);
@@ -638,6 +643,19 @@ test("Windows source installation does not reclaim a lock from a different PID n
 		const fixture = await hardenedWindowsGoFixture(packageRoot);
 		await assertManualLockRecoveryRequired(packageRoot, fixture);
 		assert.equal(existsSync(stagingPath), true, "a lock from another PID namespace leaves the lock and staging alone");
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation does not reclaim a lock from a different kernel boot", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-boot-lock-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, { ...deadLockOwner(), bootId: "00000000-0000-0000-0000-000000000000" });
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-other-host`);
+		await mkdir(stagingPath, { recursive: true });
+		await writeFile(join(stagingPath, "partial.tar.gz"), "partial");
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(stagingPath), true, "a lock from another kernel boot leaves the lock and staging alone");
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 

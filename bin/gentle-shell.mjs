@@ -995,6 +995,9 @@ function buildSetupEnv(home, runtime, piLauncherDir) {
 		PI_CODING_AGENT_DIR: home.dir,
 		GENTLE_PI_AGENT_HOME: home.dir,
 		PATH: [...(piLauncherDir ? [piLauncherDir] : []), dirname(runtime.command), process.env.PATH ?? ""].join(delimiter),
+		// The Windows setup `pi.cmd` is ASCII-only (#3974). Runtime paths live
+		// in the Unicode environment so a non-ASCII install path stays intact.
+		...(piLauncherDir && process.platform === "win32" ? windowsSetupLauncherEnv(runtime) : {}),
 	};
 	// #2201: the isolated home's own config folder, given to Gentle AI the
 	// bundled way (gentleAiIsolationEnv); never an outer session's marker.
@@ -1021,16 +1024,36 @@ function writeSetupPiLauncher(runtime) {
 		return null;
 	}
 	if (process.platform === "win32") {
-		// Batch expands % even inside quotes; double it so a path stays literal.
-		const quote = (value) => `"${value.replaceAll("%", "%%")}"`;
-		// A batch runtime needs `call`, or control never returns for `exit /b`.
-		const call = /\.(?:cmd|bat)$/i.test(runtime.command) ? "call " : "";
-		writeFileSync(join(dir, "pi.cmd"), `@echo off\r\n${call}${[runtime.command, ...runtime.args].map(quote).join(" ")} %*\r\nexit /b %errorlevel%\r\n`);
+		// cmd.exe reads .cmd files in the OEM code page, so a UTF-8 path with
+		// non-ASCII characters (#3974) would be misread. Keep pi.cmd ASCII-only
+		// and take the runtime and entry paths from setup-only variables.
+		// Quotes keep `&` and spaces intact. A .cmd/.bat runtime still needs
+		// `call`, which parses `%` a second time, so those paths store `%%`.
+		const batch = /\.(?:cmd|bat)$/i.test(runtime.command);
+		const call = batch ? "call " : "";
+		const entry = runtime.args
+			.map((_, index) => (index === 0 ? ' "%GENTLE_SHELL_SETUP_ENTRY%"' : ` "%GENTLE_SHELL_SETUP_ARG${index}%"`))
+			.join("");
+		writeFileSync(
+			join(dir, "pi.cmd"),
+			`@echo off\r\nsetlocal DisableDelayedExpansion\r\n${call}"%GENTLE_SHELL_SETUP_RUNTIME%"${entry} %*\r\nexit /b %errorlevel%\r\n`,
+		);
 	} else {
 		const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 		writeFileSync(join(dir, "pi"), `#!/bin/sh\nexec ${[runtime.command, ...runtime.args].map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
 	}
 	return dir;
+}
+
+function windowsSetupLauncherEnv(runtime) {
+	const batch = /\.(?:cmd|bat)$/i.test(runtime.command);
+	const env = {
+		GENTLE_SHELL_SETUP_RUNTIME: batch ? runtime.command.replaceAll("%", "%%") : runtime.command,
+	};
+	runtime.args.forEach((arg, index) => {
+		env[index === 0 ? "GENTLE_SHELL_SETUP_ENTRY" : `GENTLE_SHELL_SETUP_ARG${index}`] = arg;
+	});
+	return env;
 }
 
 // The shared Pi persona file gentle-ai writes on every install, regardless

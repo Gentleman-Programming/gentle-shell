@@ -35,7 +35,10 @@ const DISCOVERY_TIMEOUT_MS = 100;
  * no-op. The objects are freshly rebuilt by `parseProviderUsage`, so their key
  * order is fixed and the JSON is stable for equivalent content. */
 function usageContentKey(usage: ProviderUsage): string {
-	return JSON.stringify({ provider: usage.provider, plan: usage.plan, limits: usage.limits });
+	// `notes` belongs here too: remaining balance, billing period and pack
+	// credits live only in that text, and a change there is a change the
+	// desktop panel shows.
+	return JSON.stringify({ provider: usage.provider, plan: usage.plan, limits: usage.limits, notes: usage.notes });
 }
 
 interface HostUiUsageRequest { context: ExtensionContext; respond(service: DesktopUsageService): void }

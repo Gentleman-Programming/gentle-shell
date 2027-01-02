@@ -51,12 +51,15 @@ import { installBackgroundCacheWarming } from "../lib/background-cache-warming.t
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
-import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, CHILD_JOB_REPORT_LIMIT, childJobSummary, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
-import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
-import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
+import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
+import { ChildJobNotices } from "../lib/child-job-lifecycle.ts";
+import { ActiveSessionClientError, PeerPausedError, SessionPresenceError, type PresenceRecord } from "../lib/agents-session-transport.ts";
+import { WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode } from "../lib/windows-session-transport.ts";
+import { createDefaultSessionTransport, AGENTS_ORCHESTRATOR_MESSAGE_TYPE, type SessionTransportRegistry, type SessionTransportFactory, type SessionTransportListener, type SessionTransportClient, acceptedPeerMessage, incomingPeerMessage, validTransportSessionId } from "../lib/orchestrator-peer-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
+import { CHILD_JOB_KEY, checkpointJobs, lossMessage, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
+import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveJobLaunch, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -109,7 +112,7 @@ export const AGENTS_COMMAND_NAME = "gentle:agents";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
 export const AGENTS_RESULT_TYPE = "gentle-agents.result";
 export const AGENTS_MESSAGE_TYPE = "gentle-agents.message";
-export const AGENTS_ORCHESTRATOR_MESSAGE_TYPE = "gentle-agents.orchestrator-message";
+export { createDefaultSessionTransport, AGENTS_ORCHESTRATOR_MESSAGE_TYPE, type SessionTransportRegistry, type SessionTransportFactory, type SessionTransportListener, type SessionTransportClient };
 
 // Display labels are best-effort local snapshots, never routing or authority.
 function messagePeerLabel(profile: string, sessionId: string): string | undefined {
@@ -184,31 +187,6 @@ const PARENT_DELIVERY_RETRY_LIMIT = 3;
 const HERDR_INBOUND_TTL_MS = 300_000;
 
 const retiredSddAgent = (name: string): boolean => /^sdd(?:-|$)/.test(name);
-
-export interface SessionTransportRegistry {
-	list(excludeSessionId?: string): Promise<readonly SessionPresenceCandidate[]>;
-	listActivations(excludeSessionId?: string): Promise<readonly PresenceRecord[]>;
-	close?(): Promise<void>;
-}
-
-export interface SessionTransportListener {
-	readonly record?: PresenceRecord;
-	readonly registry: SessionTransportRegistry;
-	readonly closesRegistry?: boolean;
-	start(): Promise<void>;
-	close(): Promise<void>;
-}
-
-export interface SessionTransportClient {
-	close(): void;
-	sendNotification(recipientSessionId: string, message: string, options?: { id?: string; expectedActivation?: PresenceRecord; beforeConnect?: () => boolean | Promise<boolean>; signal?: AbortSignal }): Promise<SentNotification>;
-}
-
-export interface SessionTransportFactory {
-	createRegistry(agentHome: string, observeWindowsPhase?: WindowsSessionRegistryPhaseObserver, observeWindowsBootstrap?: WindowsSessionBootstrapDiagnosticObserver): Promise<SessionTransportRegistry>;
-	createListener(registry: SessionTransportRegistry, sessionId: string, onNotification: (notification: ReceivedNotification) => Promise<void>): SessionTransportListener;
-	createClient(registry: SessionTransportRegistry, sessionId: string): SessionTransportClient;
-}
 
 /** Which Controlled Engineering section each child agent gets (controlled-engineering S3). */
 const CONTROLLED_ENGINEERING_AGENT_ROLES: Partial<Record<string, ControlledEngineeringRole>> = {
@@ -467,21 +445,35 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	const now = overrides.now ?? (() => Date.now());
 	let outputDir: string | undefined;
 	let nextFrame = 0;
+	let generation = 0;
 	let settled = 0;
 	let activeRun = false;
-	const notices = new Set<string>();
-	const outstanding = new Map<string, string>();
-	const consumed = new Set<string>();
+	const notices = new ChildJobNotices();
+	const key = env[CHILD_JOB_KEY];
+	const dir = historyDir(home, agentHome);
 	const reportJobs = (): void => {
 		const running = jobs.running();
 		// The executor marks the job exited before closing its log. The registry
 		// owns that gap until onSettled hands the exit over to the notice set.
-		const pending = jobs.pending() > 0 || notices.size > 0 || activeRun || settled === 0;
-		const summaries = [...outstanding.values()].slice(0, CHILD_JOB_REPORT_LIMIT);
-		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined }) }); }
+		const pending = jobs.pending() > 0 || notices.pending || activeRun || settled === 0;
+		const summaries = notices.summaries();
+		const state = { generation: key ? ++generation : undefined, running, pending, settled: pending ? undefined : settled, jobs: pending && summaries.length ? summaries : undefined };
+		try { if (key) checkpointJobs(dir, key, state); }
+		catch { /* Preserve the last durable warning and still try IPC. */ }
+		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState(state) }); }
 		catch { /* The runner bounds the wait even if this report is lost. */ }
 	};
 	const jobs = createJobRegistry({
+		beforeStart(job) {
+			notices.start(job.id, job.command);
+			try {
+				if (key) checkpointJobs(dir, key, { generation: ++generation, running: jobs.running() + 1, pending: true, jobs: notices.summaries() });
+			} catch {
+				notices.stop(job.id);
+				throw new Error("Cannot persist child job state; command was not started.");
+			}
+		},
+		onStartFailed(job) { notices.stop(job.id); reportJobs(); },
 		outputDir: overrides.jobOutputDir ?? (() => (outputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
 		now,
 		shell: overrides.jobShell ?? ((cwd) => {
@@ -489,15 +481,14 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 			return { operations: createLocalBashOperations({ shellPath: settings.getShellPath() }), commandPrefix: settings.getShellCommandPrefix() };
 		}),
 		onSettled: (job: JobRecord) => {
-			notices.add(job.id);
+			notices.exit(job.id);
 			reportJobs();
 			try { pi.sendMessage({ customType: JOB_NOTICE_TYPE, content: jobNoticeText(job), display: true, details: jobDetails(job) }, { deliverAs: "steer", triggerTurn: true }); }
 			catch { /* Keep the notice pending: a missing turn must not look successful. */ }
 		},
 	});
 	registerBackgroundJobTools(pi, { registry: jobs, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now, onChange(change) {
-		if (change.kind === "start") outstanding.set(change.job.id, childJobSummary(change.job.id, change.job.command));
-		else if (change.changed) outstanding.delete(change.job.id);
+		if (change.kind === "stop" && change.changed) notices.stop(change.job.id);
 		reportJobs();
 	} });
 	// A steer can join the current run or start another one. Only consumption
@@ -505,7 +496,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	pi.on("message_start", ({ message }) => {
 		if (message.role !== "custom" || message.customType !== JOB_NOTICE_TYPE) return;
 		const id = (message.details as { gentleJobs?: { jobId?: string } } | undefined)?.gentleJobs?.jobId;
-		if (id && notices.delete(id)) consumed.add(id);
+		if (id) notices.deliver(id);
 	});
 	pi.on("agent_start", () => { activeRun = true; });
 	// Don't seed a stale idle frame on a failed attempt. Once a job is
@@ -515,8 +506,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	pi.on("agent_settled", () => {
 		activeRun = false;
 		settled++;
-		for (const id of consumed) outstanding.delete(id);
-		consumed.clear();
+		notices.settle();
 		if (attempted || nextFrame) reportJobs();
 	});
 	pi.on("session_shutdown", async () => {
@@ -526,22 +516,6 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		outputDir = undefined;
 		try { rmSync(dir, { recursive: true, force: true }); } catch { /* A leftover temp directory is harmless. */ }
 	});
-}
-
-const posixSessionTransport: SessionTransportFactory = {
-	createRegistry(agentHome) { return SessionPresenceRegistry.create(agentHome); },
-	createListener(registry: SessionPresenceRegistry, sessionId, onNotification) { return Object.assign(new ActiveSessionListener(registry, sessionId, onNotification), { closesRegistry: false }); },
-	createClient(registry: SessionPresenceRegistry, sessionId) { return new ActiveSessionClient(registry, sessionId); },
-};
-
-const windowsSessionTransport: SessionTransportFactory = {
-	createRegistry(agentHome, observeWindowsPhase, observeWindowsBootstrap) { return WindowsSessionPresenceRegistry.create(agentHome, observeWindowsPhase, observeWindowsBootstrap); },
-	createListener(registry: WindowsSessionPresenceRegistry, sessionId, onNotification) { return Object.assign(new WindowsActiveSessionListener(registry, sessionId, onNotification), { closesRegistry: true }); },
-	createClient(registry: WindowsSessionPresenceRegistry, sessionId) { return new WindowsActiveSessionClient(registry, sessionId); },
-};
-
-export function createDefaultSessionTransport(platform: NodeJS.Platform = process.platform): SessionTransportFactory {
-	return platform === "win32" ? windowsSessionTransport : posixSessionTransport;
 }
 
 function text(value: string, details: Record<string, unknown> = {}, terminate = false): ToolText {
@@ -1105,7 +1079,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A session whose first startup failed gets exactly one later re-arm attempt.
 	let transportRearm: { sessionManager: ExtensionContext["sessionManager"]; sessionId: string; ctx: ExtensionContext } | undefined;
 	const pendingTransportStartups = new Set<Promise<void>>();
-	const validTransportSessionId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 	const closeSessionTransport = async (transport: SessionTransport | undefined) => {
 		if (!transport) return;
 		await transport.close();
@@ -1156,7 +1129,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					const active = activeSessionTransport;
 					if (!active || active.generation !== generation || active.sessionManager !== sessionManager || active.sessionId !== sessionId || sessions !== sessionManager || activeSessionId() !== sessionId) throw new Error("stale session transport");
 					if (!takesPeerMessage(notification.senderSessionId, messagePeerLabel(agentHome, notification.senderSessionId) || notification.senderSessionId)) throw new PeerPausedError();
-					deliverOrchestratorMessage({ customType: AGENTS_ORCHESTRATOR_MESSAGE_TYPE, content: `Session message from ${notification.senderSessionId} (correlation ${notification.id}): ${notification.message}`, display: true, details: { gentleAgents: { senderSessionId: notification.senderSessionId, recipientSessionId: sessionId, correlationId: notification.id, direction: "incoming", message: notification.message, senderLabel: messagePeerLabel(agentHome, notification.senderSessionId), recipientLabel: sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "") } } }, sessionId);
+					deliverOrchestratorMessage(incomingPeerMessage(notification, sessionId, messagePeerLabel(agentHome, notification.senderSessionId), sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "")), sessionId);
 				});
 				client = sessionTransport.createClient(registry, sessionId);
 				if (sessions !== sessionManager || generation !== transportGeneration || activeSessionId() !== sessionId) {
@@ -2502,10 +2475,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// reconciled into a terminal failed state and updated on disk (#1741).
 	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
+		const snapshot = readJobCheckpoint(tasksDir, stored.task, true);
+		const jobs = snapshot === "unknown" ? [] : snapshot?.jobs;
+		const interrupted = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
+		const reason = snapshot === "unknown" ? interrupted + "; job state unknown" : interrupted;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
 			status: TASK_STATUS.FAILED,
-			error: stored.task.error ?? "interrupted: parent process terminated while task was in flight",
+			error: jobs ? lossMessage(reason, jobs) : reason,
+			...(jobs && { uncollectedJobs: jobs, result: null }),
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
@@ -3142,14 +3120,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const observe = runtimeMetricsEnvAllows(deps.env) && metricTasks.size < 256;
 		let launched = false;
 		let launchedTaskId: string | undefined;
-		const task = runner.run({ ...request, collectResponseObservations: false,
+		const durable = request.agent.tools.includes("bash_background");
+		const task = runner.run({ ...request, jobHistoryDir: durable ? tasksDir : undefined, collectResponseObservations: false,
 			onLaunch: () => {
 				metrics.launched = true;
 				request.onLaunch?.();
 				launched = true;
 				const foreign = foreignRequests.get(request);
 				if (foreign && launchedTaskId) foreignTasks.set(launchedTaskId, foreign);
-				if (launchedTaskId) persistLaunch(launchedTaskId);
+				if (launchedTaskId && !durable) persistLaunch(launchedTaskId);
 			},
 			...(observe ? { canCollectResponseObservations: metrics.valid, prepareResponseObservations: async () => {
 				if (metrics.finished || owner !== metricsOwner || request.parentSessionId !== activeSessionId() || !runtimeMetricsEnvAllows(deps.env)) return false;
@@ -3164,7 +3143,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const foreignRequest = foreignRequests.get(request);
 		if (launched && foreignRequest) foreignTasks.set(task.id, foreignRequest);
 		ownedTaskIds.add(task.id);
-		persistLaunch(task.id);
+		if (durable) {
+			try { saveJobLaunch(tasksDir, task, store.thread(task.id)); }
+			catch { /* The runner requires a successful save before spawn. */ }
+		} else persistLaunch(task.id);
 		publishWork?.(task.id);
 		publishActivityPrompt(); // Admission's summary notification precedes runtime ownership.
 		refreshHerdrBusy(); // So does the busy raise: ownership lands after that notification.
@@ -3689,7 +3671,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				let current = false;
 				try { current = activeTransportFor(ctx) === transport; } catch { /* stale ctx: the session was replaced */ }
 				if (current) emitHerdr(HERDR_DESKTOP_SEND, { sessionId: transport.sessionId, target: recipient });
-				return text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
+				return text(acceptedPeerMessage(accepted.id, transport.sessionId, recipient), { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
 			} catch (error) {
 				if (error instanceof ActiveSessionClientError && error.code === "remote_paused") return text("Error: session message was not accepted. The other session received too many in a row without its person writing there. Do not resend it; tell the user.", { error: "paused" });
 				return text("Error: session message was not accepted.", { error: "not accepted" });

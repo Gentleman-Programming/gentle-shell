@@ -498,6 +498,30 @@ async function mainStage(stream, label, work) {
 	}
 }
 
+// An unqualified sync discovers agents from disk. An upgrade must never opt in
+// agents the user didn't select, even on an older or empty installation.
+async function syncManagedAgents(binaryPath, ctx, fs, run) {
+	const dir = ctx.env.GENTLE_AI_HOME || join(ctx.home, ".gentle-ai");
+	if (!isAbsolute(dir)) throw new Error("GENTLE_AI_HOME must be absolute");
+	let raw;
+	try {
+		raw = await fs.readFile(join(dir, "state.json"), "utf8");
+	} catch (error) {
+		if (error?.code === "ENOENT") return;
+		throw error;
+	}
+	const state = JSON.parse(raw);
+	if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("Invalid Gentle AI state");
+	const agents = state.installed_agents ?? [];
+	if (!Array.isArray(agents) || agents.some(id => typeof id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(id))) {
+		throw new Error("Invalid installed_agents selection");
+	}
+	if (!agents.length) return;
+	// OpenCode can prefer project settings even in global scope. Stay outside the caller's workspace.
+	const result = await run(binaryPath, ["sync", "--scope", "global", "--agents", agents.join(",")], { cwd: dirname(binaryPath) });
+	if (!succeeded(result)) throw new Error("Gentle AI sync failed");
+}
+
 /**
  * Updates Gentle Shell along its recorded channel (or the one `--channel` selects):
  * release goes to the latest npm release, main to the latest `main` commits of
@@ -559,11 +583,12 @@ export async function runUpgrade({ args, ctx, platform, arch = process.arch, pac
 	// moved, so the retry runs the new Shell's code; the channel is recorded only when
 	// both steps succeed, so that retry rebuilds Gentle AI. Verification stays fail-closed.
 	// A flag, not the caught value: a rejection may be any value, even a falsy one.
+	let builtAi;
 	let aiFailed = false;
 	let aiError;
 	if (!aiCurrent) {
 		try {
-			await stage("Building Gentle AI", async () => buildMainGentleAi({ commit: gentleAiCommit, ctx, platform, goPath: await mainGo({ userGo, pinnedGo, acquire, run }), run, fs }));
+			builtAi = await stage("Building Gentle AI", async () => buildMainGentleAi({ commit: gentleAiCommit, ctx, platform, goPath: await mainGo({ userGo, pinnedGo, acquire, run }), run, fs }));
 		} catch (error) {
 			if (shellCurrent) throw error;
 			aiFailed = true;
@@ -582,6 +607,13 @@ export async function runUpgrade({ args, ctx, platform, arch = process.arch, pac
 	if (aiFailed) {
 		out(`Updated Gentle Shell to the latest main (${shellCommit.slice(0, 12)}); Gentle AI was not updated.`);
 		throw withDetail(aiError, `Gentle Shell was updated to main ${shellCommit.slice(0, 12)} but Gentle AI was not: run gentle-shell upgrade --channel main to finish`);
+	}
+	if (builtAi) {
+		try {
+			await stage("Syncing managed global agents", () => syncManagedAgents(builtAi.binaryPath, ctx, fs, run));
+		} catch (error) {
+			throw new MainChannelError("main-agent-sync-failed", "Gentle AI was updated but global agent sync failed. Check your Gentle AI state and run gentle-shell upgrade --channel main again.", error);
+		}
 	}
 	await writeChannel(ctx, { channel: "main", shellCommit, gentleAiCommit }, fs);
 	out(`Updated to the latest main: ${summary}.`);

@@ -3,6 +3,7 @@ import test from "node:test";
 import { AGENT_MODE, type AgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, promptText, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { ChildJobNotices } from "../lib/child-job-lifecycle.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 
 // Settlement drain (#2266): a child that reported unfinished background jobs
@@ -518,4 +519,134 @@ test("#3947 cancellation during an active turn alone does not imply lost output"
 	await tick();
 	assert.equal(h.finishes[0].status, TASK_STATUS.CANCELLED);
 	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+});
+
+for (const interruption of ["cancel without IPC", "cancel with count", "exit before settlement", "exit while draining"]) {
+	test(`#3947 preserves confirmed work on ${interruption}`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ resumeSessionPath: "/session" }));
+		await tick();
+		const child = h.children[0];
+		if (interruption === "cancel with count") child.message(job("j1", 1, true));
+		else started(child);
+		if (interruption !== "exit before settlement") {
+			child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+			child.emit({ type: "agent_settled" });
+			await tick();
+			assert.equal(h.pending(2_000).length, 1);
+		}
+		const cancelled = interruption.startsWith("cancel");
+		if (cancelled) h.runner.cancel(task.id);
+		child.exit(1);
+		await tick();
+		assert.equal(h.finishes.length, 1);
+		const lost = h.finishes[0];
+		assert.equal(lost.status, cancelled ? TASK_STATUS.CANCELLED : TASK_STATUS.FAILED);
+		assert.equal(lost.result, null);
+		assert.deepEqual(lost.uncollectedJobs, []);
+		assert.match(lost.error!, /output not collected/);
+		h.runner.run(request({ resumeSessionPath: lost.sessionPath!, uncollectedJobs: lost.uncollectedJobs }));
+		await tick();
+		const prompt = h.children[1].written.find(command => command.type === "prompt");
+		assert.match(String(prompt?.message), /job IDs unavailable.*do not poll old logs/);
+	});
+}
+
+test("#3947 rejected background start is not evidence of a lost job", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolName: "bash_background", toolCallId: "b1" });
+	child.emit({ type: "tool_execution_end", toolName: "bash_background", toolCallId: "b1", isError: true });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "rejected" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	assert.equal(h.pending(2_000).length, 0);
+	child.exit(0);
+	await tick();
+	assert.equal(h.store.get(task.id)?.uncollectedJobs, undefined);
+	assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+});
+
+test("#3947 only the job whose exit notice was delivered is consumed at settlement", () => {
+	const jobs = new ChildJobNotices();
+	jobs.start("job-1", "gh run watch 12");
+	jobs.start("job-2", "pnpm test");
+	jobs.start("job-3", "private-command");
+	jobs.deliver("job-2"); // No exit yet.
+	jobs.exit("job-1");
+	jobs.exit("job-2");
+	jobs.deliver("job-1");
+	jobs.stop("job-3");
+	assert.deepEqual(jobs.summaries(), ["job-1 (gh)", "job-2 (pnpm)"]);
+	jobs.settle();
+	assert.deepEqual(jobs.summaries(), ["job-2 (pnpm)"]);
+	jobs.deliver("job-2");
+	jobs.settle();
+	assert.equal(jobs.pending, false);
+});
+
+test("#3947 an early IPC clear cannot discard evidence until the matching RPC settlement", async () => {
+	const h = harness();
+	const { task, child } = await drained(h);
+	child.message({ id: "j2", kind: "job", message: JSON.stringify({ running: 0, pending: true, jobs: ["job-1 (gh)"] }) });
+	child.message(clear);
+	h.runner.cancel(task.id);
+	child.exit(1);
+	await tick();
+	assert.deepEqual(h.finishes[0].uncollectedJobs, ["job-1 (gh)"]);
+});
+
+test("#3947 waiting for a turn-only IPC clear does not establish lost work", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.message(job("j1", 0, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	assert.equal(h.pending(2_000).length, 1);
+	h.runner.cancel(task.id);
+	child.exit(1);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.CANCELLED);
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+	assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
+});
+
+for (const ordering of ["ipc", "rpc"]) {
+	test(`#3947 fallback consumes a matching clear without publishing the failed turn (${ordering} first)`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ model: { provider: "fallback", id: ordering }, fallbacks: [{ model: "backup/next" }] }));
+		await tick();
+		const child = h.children[0];
+		started(child);
+		child.message({ id: "j1", kind: "job", message: JSON.stringify({ running: 1, pending: true, jobs: ["job-1 (gh)"] }) });
+		const consumed = { id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' };
+		if (ordering === "ipc") child.message(consumed);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.store.get(task.id)?.model, "backup/next");
+		if (ordering === "rpc") child.message(consumed);
+		assert.equal(h.finishes.length, 0);
+		h.runner.cancel(task.id);
+		child.exit(1);
+		await tick();
+		assert.equal(h.finishes[0].uncollectedJobs, undefined);
+		assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
+	});
+}
+
+test("#3947 stopping the last job while draining leaves only an active turn", async () => {
+	const h = harness();
+	const { child, task } = await drained(h);
+	child.message(job("j2", 0, true));
+	h.runner.cancel(task.id);
+	child.exit(1);
+	await tick();
+	assert.equal(h.finishes[0].uncollectedJobs, undefined);
+	assert.doesNotMatch(h.finishes[0].error!, /output not collected/);
 });

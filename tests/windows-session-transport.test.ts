@@ -19,7 +19,7 @@ class FakeTransportChild extends EventEmitter {
 const testEndpoint = "\\\\.\\pipe\\gentle-pi-0123456789abcdef0123456789abcdef";
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 const notificationWire = (id: string, message = "ok") => Buffer.from(JSON.stringify({ version: 1, kind: "notification", id, senderSessionId: "sender", recipientSessionId: "recipient", message }) + "\n").toString("base64");
-const notificationEvent = (wire: string, connectionId = "connection-1") => JSON.stringify({ event: "notification", connectionId, generation: 1, wire });
+const notificationEvent = (wire: string, connectionId = "connection-1", deadlineMs?: number) => JSON.stringify({ event: "notification", connectionId, generation: 1, deadlineMs, wire });
 
 async function createListeningFakeHost(callback: () => Promise<boolean>) {
 	const child = new FakeTransportChild();
@@ -171,7 +171,9 @@ test("Windows bridge decodes a bounded base64 notification event before semantic
 		event: "notification", connectionId: "c1", generation: 1,
 		frame: { version: 1, kind: "notification", id: "message-1", senderSessionId: "peer", recipientSessionId: "self", message: "hello" },
 	});
+	assert.deepEqual(parseWindowsHostNotification(notificationEvent(wire, "c1", 12000)), parseWindowsHostNotification(notificationEvent(wire, "c1")));
 	for (const invalid of [
+		notificationEvent(wire, "c1", 0), notificationEvent(wire, "c1", 1.5), notificationEvent(wire, "c1", Number.MAX_SAFE_INTEGER + 1),
 		'{"event":"notification","connectionId":"c1","generation":1,"wire":"not-base64"}',
 		'{"event":"notification","connectionId":"c1","generation":0,"wire":"eA=="}',
 		'{"event":"notification","connectionId":"c1","generation":1,"wire":"eA==","path":"private"}',
@@ -481,14 +483,45 @@ test("Windows bridge fail-closes oversized and malformed helper control frames",
 	}
 });
 
-function createListenerBridge() {
+function createListenerBridge(callback?: import("../lib/windows-session-transport.ts").WindowsHostCallback) {
 	const child = new FakeTransportChild();
-	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never });
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, callback });
 	const Registry = WindowsSessionPresenceRegistry as unknown as { new(host: WindowsSessionTransportHost): WindowsSessionPresenceRegistry };
 	const registry = new Registry(host);
 	const emit = (line: string) => child.stdout.emit("data", Buffer.from(`${line}\n`));
 	return { child, host, registry, emit };
 }
+
+test("Windows listener cancels pending discovery at the pipe deadline, not two seconds after notification", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+	const bridge = createListenerBridge((notification, signal) => listener.receive(notification, signal));
+	const release = Promise.withResolvers<void>();
+	const delivered: string[] = [];
+	const listener: WindowsActiveSessionListener = new WindowsActiveSessionListener(bridge.registry, "recipient", async (notification, signal) => {
+		await release.promise;
+		if (!signal?.aborted) delivered.push(notification.id);
+	});
+	const ready = bridge.host.start();
+	bridge.emit('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}');
+	await ready;
+	await startBridgeListener(bridge, listener, "listen-2", 1);
+	const deadlineMs = Date.now() + 2000;
+	t.mock.timers.tick(1500);
+	bridge.emit(notificationEvent(notificationWire("expired"), "connection-1", deadlineMs));
+	t.mock.timers.tick(deadlineMs - Date.now());
+	release.resolve();
+	await nextTurn();
+	assert.deepEqual(delivered, []);
+	assert.partialDeepStrictEqual(JSON.parse(bridge.child.lines.at(-1)!), { operation: "ack", id: "expired", accepted: false });
+	bridge.emit(notificationEvent(notificationWire("already-expired"), "connection-2", deadlineMs));
+	await nextTurn();
+	assert.partialDeepStrictEqual(JSON.parse(bridge.child.lines.at(-1)!), { operation: "ack", id: "already-expired", accepted: false });
+	bridge.emit(notificationEvent(notificationWire("fresh"), "connection-3", Date.now() + 2000));
+	await nextTurn();
+	assert.deepEqual(delivered, ["fresh"]);
+	assert.partialDeepStrictEqual(JSON.parse(bridge.child.lines.at(-1)!), { operation: "ack", id: "fresh", accepted: true });
+	bridge.child.emit("exit", 1, null);
+});
 
 test("Windows registry keeps a busy helper list reply distinct from an unavailable host", async () => {
 	const bridge = createListenerBridge();

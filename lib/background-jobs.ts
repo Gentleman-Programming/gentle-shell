@@ -138,6 +138,9 @@ export interface JobStartRequest {
 }
 
 export interface JobRegistryDeps {
+	/** Reserve durable evidence after validation, before any shell side effect. */
+	beforeStart?(job: JobRecord): void;
+	onStartFailed?(job: JobRecord): void;
 	/** Directory receiving one `<id>.log` file per job; read at each start. */
 	outputDir(): string;
 	now(): number;
@@ -188,6 +191,7 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			status: "running",
 			tail: [],
 		};
+		deps.beforeStart?.(job);
 		const output = createWriteStream(job.outputPath);
 		output.on("error", () => { /* A lost log must not crash the session; the tail survives. */ });
 		const tail = createOutputTail();
@@ -236,7 +240,16 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			aborts.delete(id);
 			await new Promise<void>((resolve) => output.end(resolve));
 		};
-		const run = operations.exec(execCommand, request.cwd, { onData, signal: abort.signal }).then(
+		let execution: ReturnType<JobExecOperations["exec"]>;
+		try { execution = operations.exec(execCommand, request.cwd, { onData, signal: abort.signal }); }
+		catch (error) {
+			aborts.delete(id);
+			jobs.delete(id);
+			output.end();
+			deps.onStartFailed?.(job);
+			throw error;
+		}
+		const run = execution.then(
 			({ exitCode }) => finish(() => {
 				job.status = "exited";
 				job.exitCode = exitCode;

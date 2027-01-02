@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { checkpointJobs, jobKey, prepareJobCheckpoint, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
 import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask } from "../lib/agents-history.ts";
 import { applyTaskEvent, emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 
@@ -113,3 +117,162 @@ test("concurrent saves of one task land on disk in call order, so a later termin
 	assert.deepEqual(stored?.thread.items, []);
 	assert.deepEqual(readdirSync(orderedDir).filter((name) => name.endsWith(".tmp")), []);
 });
+
+test("durable job: recovery fences surviving children and retries transient reads", t => {
+	const folder = join(root, "retry");
+	const record = task("retry", 1);
+	const key = prepareJobCheckpoint(folder, record);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	checkpointJobs(folder, key, state);
+	const fault = t.mock.method(fs, "readFileSync", () => { throw Object.assign(new Error("busy"), { code: "EBUSY" }); });
+	syncBuiltinESMExports();
+	try { assert.throws(() => readJobCheckpoint(folder, record, true), /busy/); }
+	finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.deepEqual(readJobCheckpoint(folder, record, true), state);
+	assert.throws(() => checkpointJobs(folder, key, { running: 2, pending: true }));
+	assert.deepEqual(readJobCheckpoint(folder, record, true), state);
+});
+
+test("durable job: reject foreign or invalid evidence and remove it after terminal persistence", async () => {
+	const folder = join(root, "durable");
+	const record = { ...task("owner", 1), status: TASK_STATUS.RUNNING };
+	const key = prepareJobCheckpoint(folder, record);
+	const file = join(folder, `${key}.jobs`);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	checkpointJobs(folder, key, state);
+	await saveTask(folder, record, emptyThread());
+	assert.deepEqual(readJobCheckpoint(folder, record), state);
+	assert.equal(readJobCheckpoint(folder, { ...record, parentSessionId: "other" }), undefined);
+	for (const text of [
+		"{", " ".repeat(9000), JSON.stringify({ key: jobKey(task("other", 1)), state }),
+		JSON.stringify({ key, state: { ...state, jobs: ["job-1 (gh secret)"] } }),
+	]) {
+		writeFileSync(file, text);
+		assert.deepEqual(readJobCheckpoint(folder, record), state, "use the independently verified backup");
+	}
+	await saveTask(folder, { ...record, status: TASK_STATUS.FAILED }, emptyThread());
+	assert.deepEqual(readdirSync(folder), ["owner.json"]);
+});
+
+for (const operation of ["writeFileSync", "fsyncSync", "renameSync"] as const) {
+	test(`durable job: ${operation} failure preserves the last reservation and removes temporary files`, t => {
+		const folder = join(root, operation);
+		const record = task("fault", 1);
+		const key = prepareJobCheckpoint(folder, record);
+		const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+		checkpointJobs(folder, key, state);
+		const fault = t.mock.method(fs, operation, () => { throw new Error("injected"); });
+		syncBuiltinESMExports();
+		try { assert.throws(() => checkpointJobs(folder, key, { running: 0, pending: false }), /injected/); }
+		finally { fault.mock.restore(); syncBuiltinESMExports(); }
+		assert.deepEqual(readJobCheckpoint(folder, record), state);
+		assert.ok(!readdirSync(folder).some(name => name.endsWith(".tmp")));
+	});
+}
+
+test("durable job: reject a valid-looking clear with a broken checksum, then fail closed", () => {
+	const folder = join(root, "checksum");
+	const record = task("checksum", 1);
+	const key = prepareJobCheckpoint(folder, record);
+	const file = join(folder, `${key}.jobs`);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	checkpointJobs(folder, key, state);
+	const damaged = JSON.parse(readFileSync(file, "utf8"));
+	damaged.state = { running: 0, pending: false };
+	writeFileSync(file, JSON.stringify(damaged));
+	assert.deepEqual(readJobCheckpoint(folder, record), state);
+	writeFileSync(file + ".bak", "{");
+	assert.equal(readJobCheckpoint(folder, record, true), "unknown");
+});
+
+test("durable job: read legacy checkpoints without a checksum", () => {
+	const record = task("legacy", 1);
+	const key = jobKey(record);
+	const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+	writeFileSync(join(root, `${key}.jobs`), JSON.stringify({ key, state }));
+	assert.deepEqual(readJobCheckpoint(root, record, true), state);
+});
+
+test("durable job: missing copies remain unknown across repeated recovery", () => {
+	const folder = join(root, "missing");
+	const record = task("missing", 1);
+	const key = prepareJobCheckpoint(folder, record);
+	const path = join(folder, `${key}.jobs`);
+	rmSync(path);
+	rmSync(path + ".bak");
+	assert.equal(readJobCheckpoint(folder, record), "unknown");
+	assert.equal(readJobCheckpoint(folder, record, true), "unknown");
+	assert.equal(readJobCheckpoint(folder, record, true), "unknown");
+});
+
+test("durable job: directory sync failure aborts publication after rename", { skip: process.platform === "win32" }, t => {
+	const folder = join(root, "sync-dir");
+	const record = task("sync", 1);
+	const key = prepareJobCheckpoint(folder, record);
+	const sync = fs.fsyncSync;
+	const fault = t.mock.method(fs, "fsyncSync", (fd: number) => {
+		if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("media error"), { code: "EIO" });
+		sync(fd);
+	});
+	syncBuiltinESMExports();
+	try { assert.throws(() => checkpointJobs(folder, key, { running: 1, pending: true }), /media error/); }
+	finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(!readdirSync(folder).some(name => name.endsWith(".tmp")));
+});
+
+test("durable job: both file syncs precede rename, unsupported directory sync is tolerated", t => {
+	const folder = join(root, "order");
+	const key = prepareJobCheckpoint(folder, task("order", 1));
+	const events: string[] = [];
+	const sync = fs.fsyncSync;
+	const rename = fs.renameSync;
+	const syncMock = t.mock.method(fs, "fsyncSync", (fd: number) => {
+		if (fs.fstatSync(fd).isDirectory()) {
+			events.push("directory");
+			throw Object.assign(new Error("unsupported"), { code: "EINVAL" });
+		}
+		events.push("file");
+		sync(fd);
+	});
+	const renameMock = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+		events.push("rename");
+		rename(...args);
+	});
+	syncBuiltinESMExports();
+	try { checkpointJobs(folder, key, { running: 1, pending: true }); }
+	finally { syncMock.mock.restore(); renameMock.mock.restore(); syncBuiltinESMExports(); }
+	const publication = process.platform === "win32" ? ["file", "rename"] : ["file", "rename", "directory"];
+	assert.deepEqual(events, [...publication, ...publication]);
+});
+
+for (const stage of ["file", "directory"]) {
+	test(`durable job: failed terminal ${stage} sync retains both copies until retry`, {
+		skip: stage === "directory" && process.platform === "win32",
+	}, async t => {
+		const folder = join(root, "terminal-" + stage);
+		const record = task("terminal", 1);
+		const key = prepareJobCheckpoint(folder, record);
+		const state = { running: 1, pending: true, jobs: ["job-1 (gh)"] };
+		checkpointJobs(folder, key, state);
+		const primary = join(folder, `${key}.jobs`);
+		const before = readFileSync(primary, "utf8");
+		const fault = stage === "file"
+			? t.mock.method(promises, "writeFile", async (_path: string, _data: string, options: { flush?: boolean }) => {
+				assert.equal(options.flush, true);
+				throw new Error("terminal flush failed");
+			})
+			: t.mock.method(fs, "fsyncSync", (fd: number) => {
+				assert.ok(fs.fstatSync(fd).isDirectory());
+				assert.ok(fs.existsSync(join(folder, "terminal.json")));
+				throw Object.assign(new Error("terminal flush failed"), { code: "EIO" });
+			});
+		syncBuiltinESMExports();
+		try { await assert.rejects(saveTask(folder, record, emptyThread()), /terminal flush failed/); }
+		finally { fault.mock.restore(); syncBuiltinESMExports(); }
+		for (const path of [primary, primary + ".bak"]) assert.equal(readFileSync(path, "utf8"), before);
+		assert.ok(!readdirSync(folder).some(name => name.endsWith(".tmp")));
+		await saveTask(folder, record, emptyThread());
+		assert.deepEqual(readdirSync(folder), ["terminal.json"]);
+		assert.equal((await loadStoredTask(folder, record.id))?.task.status, TASK_STATUS.COMPLETED);
+	});
+}

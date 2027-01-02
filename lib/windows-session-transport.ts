@@ -40,7 +40,7 @@ type HostEvent = Readonly<{ event: "startup-marker"; marker: WindowsSessionStart
 type Pending = { kind: "rpc" | "ack"; resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 type WindowsHostFailureCallback = (generation: number) => void;
 type SpawnedHost = ChildProcessWithoutNullStreams;
-export type WindowsHostCallback = (notification: Readonly<{ connectionId: string; id: string; senderSessionId: string; recipientSessionId: string; message: string }>) => Promise<boolean>;
+export type WindowsHostCallback = (notification: Readonly<{ connectionId: string; id: string; senderSessionId: string; recipientSessionId: string; message: string }>, signal?: AbortSignal) => Promise<boolean>;
 export type WindowsSessionTransportHostOptions = Readonly<{
 	runtimeScript?: string;
 	spawnProcess?: typeof spawn;
@@ -250,7 +250,7 @@ export function parseWindowsHostFrame(line: string): HostReply {
 }
 
 /** Decode the helper's bounded private events before allowing application acknowledgement. */
-function parseWindowsHostEvent(line: string): HostEvent | undefined {
+function parseWindowsHostEvent(line: string): (HostEvent & { readonly deadlineMs?: number }) | undefined {
 	if (typeof line !== "string" || Buffer.byteLength(line, "utf8") > MAX_PRIVATE_EVENT_BYTES) throw safeError("invalid Windows transport frame");
 	let value: unknown;
 	try { value = JSON.parse(line); } catch { throw safeError("invalid Windows transport frame"); }
@@ -265,7 +265,9 @@ function parseWindowsHostEvent(line: string): HostEvent | undefined {
 		return Object.freeze({ event: "listener-failed", generation: event.generation as number, error: "unavailable" });
 	}
 	if (event.event !== "notification") return undefined;
-	if (Object.keys(event).length !== 4 || !controlId(event.connectionId) || !Number.isSafeInteger(event.generation) || (event.generation as number) < 1 || (event.generation as number) > 0x7fffffff || typeof event.wire !== "string" || event.wire.length > MAX_PRIVATE_WIRE_BASE64_BYTES || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(event.wire)) throw safeError("invalid Windows transport frame");
+	const deadlineMs = typeof event.deadlineMs === "number" ? event.deadlineMs : undefined;
+	if (deadlineMs !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1)) throw safeError("invalid Windows transport frame");
+	if (Object.keys(event).length !== (deadlineMs === undefined ? 4 : 5) || !controlId(event.connectionId) || !Number.isSafeInteger(event.generation) || (event.generation as number) < 1 || (event.generation as number) > 0x7fffffff || typeof event.wire !== "string" || event.wire.length > MAX_PRIVATE_WIRE_BASE64_BYTES || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(event.wire)) throw safeError("invalid Windows transport frame");
 	let bytes: Buffer;
 	try {
 		bytes = Buffer.from(event.wire, "base64");
@@ -275,14 +277,16 @@ function parseWindowsHostEvent(line: string): HostEvent | undefined {
 		const decoder = new FrameDecoder(); decoder.push(bytes);
 		const frame = decoder.finish();
 		if (frame.kind !== "notification") throw new Error();
-		return Object.freeze({ event: "notification", connectionId: event.connectionId as string, generation: event.generation as number, frame });
+		return Object.freeze({ event: "notification", connectionId: event.connectionId as string, generation: event.generation as number, frame, deadlineMs });
 	} catch { throw new InvalidClientWireError("invalid client wire frame"); }
 }
 
 /** Decode a notification event while preserving the existing public notification parser. */
 export function parseWindowsHostNotification(line: string): Extract<HostEvent, { event: "notification" }> | undefined {
 	const event = parseWindowsHostEvent(line);
-	return event?.event === "notification" ? event : undefined;
+	if (event?.event !== "notification") return undefined;
+	const { deadlineMs: _deadlineMs, ...notification } = event;
+	return Object.freeze(notification);
 }
 
 export class WindowsSessionTransportHost {
@@ -504,7 +508,7 @@ export class WindowsSessionTransportHost {
 				if (event) {
 					if (event.event === "startup-marker") {
 						if (!this.observeStartupMarker(event.marker)) { this.abort("Windows transport host unavailable", true, "protocol"); return; }
-					} else if (event.event === "notification") void this.acknowledge(event);
+					} else if (event.event === "notification") void this.acknowledge(event, event.deadlineMs);
 					else this.failListener(event.generation);
 					continue;
 				}
@@ -524,13 +528,21 @@ export class WindowsSessionTransportHost {
 		// Pending replacement ownership is exclusive: old active events are stale.
 		return generation === (this.listenerPendingGeneration ?? this.listenerActiveGeneration);
 	}
-	private async acknowledge(event: Extract<HostEvent, { event: "notification" }>) {
+	private async acknowledge(event: Extract<HostEvent, { event: "notification" }>, deadlineMs?: number) {
 		if (this.stopped || !this.isCurrentListenerGeneration(event.generation)) return;
-		const callback = this.callback;
+		// The helper's timer already includes pipe reads and time queued on stdout.
+		const remaining = deadlineMs === undefined ? CALLBACK_DEADLINE_MS : Math.min(CALLBACK_DEADLINE_MS, deadlineMs - Date.now());
+		const callback = remaining > 0 ? this.callback : undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), CALLBACK_DEADLINE_MS); });
+		const controller = new AbortController();
+		const deadline = new Promise<false>((resolve) => {
+			timer = setTimeout(() => {
+				resolve(false);
+				controller.abort();
+			}, Math.max(0, remaining));
+		});
 		const accepted = await Promise.race([
-			Promise.resolve(callback?.(Object.freeze({ connectionId: event.connectionId, id: event.frame.id, senderSessionId: event.frame.senderSessionId, recipientSessionId: event.frame.recipientSessionId, message: event.frame.message }))).then((value) => value === true, () => false),
+			Promise.resolve(callback?.(Object.freeze({ connectionId: event.connectionId, id: event.frame.id, senderSessionId: event.frame.senderSessionId, recipientSessionId: event.frame.recipientSessionId, message: event.frame.message }), controller.signal)).then((value) => value === true, () => false),
 			deadline,
 		]);
 		if (timer) clearTimeout(timer);
@@ -726,7 +738,7 @@ export class WindowsSessionPresenceRegistry {
 		if (process.platform !== "win32") throw new SessionPresenceError("io_error", "transport I/O failed");
 		if (typeof agentHome !== "string" || !/^[A-Za-z]:\\/.test(agentHome)) throw new SessionPresenceError("unsafe_path", "unsafe transport path");
 		let registry: WindowsSessionPresenceRegistry | undefined;
-		const host = new WindowsSessionTransportHost({ callback: async (notification) => registry?.notification?.(notification) ?? false, onBootstrapDiagnostic: observeBootstrap });
+		const host = new WindowsSessionTransportHost({ callback: async (notification, signal) => registry?.notification?.(notification, signal) ?? false, onBootstrapDiagnostic: observeBootstrap });
 		const observer = observePhase === undefined ? undefined : new WindowsSessionRegistryObserver(observePhase, () => host.lastStartupMarker);
 		const run = <T>(phase: WindowsSessionRegistryPhase, operation: () => Promise<T>) => observer ? observer.run(phase, operation) : operation();
 		try {
@@ -767,13 +779,13 @@ export class WindowsActiveSessionListener {
 	record?: PresenceRecord;
 	readonly closed: Promise<void>;
 	failure?: Readonly<{ code: "io_error"; message: "listener failed" }>;
-	private readonly onNotification: (notification: ReceivedNotification) => Promise<void>;
+	private readonly onNotification: (notification: ReceivedNotification, signal?: AbortSignal) => Promise<void>;
 	private state: "idle" | "starting" | "active" | "closed" = "idle";
 	private generation = 0;
 	private resolveClosed!: () => void;
-	private readonly notification = (notification: Readonly<{ connectionId: string; id: string; senderSessionId: string; recipientSessionId: string; message: string }>) => this.receive(notification);
+	private readonly notification: WindowsHostCallback = (notification, signal) => this.receive(notification, signal);
 	private listenerFailure?: WindowsHostFailureCallback;
-	constructor(registry: WindowsSessionPresenceRegistry, sessionID: string, onNotification: (notification: ReceivedNotification) => Promise<void>) { this.registry = registry; this.sessionID = sessionID; this.onNotification = onNotification; this.closed = new Promise((resolve) => { this.resolveClosed = resolve; }); }
+	constructor(registry: WindowsSessionPresenceRegistry, sessionID: string, onNotification: (notification: ReceivedNotification, signal?: AbortSignal) => Promise<void>) { this.registry = registry; this.sessionID = sessionID; this.onNotification = onNotification; this.closed = new Promise((resolve) => { this.resolveClosed = resolve; }); }
 	get status() { return this.state; }
 	get activeConnections() { return 0; }
 	async start() {
@@ -803,7 +815,13 @@ export class WindowsActiveSessionListener {
 			throw error;
 		}
 	}
-	async receive(notification: Readonly<{ id: string; senderSessionId: string; recipientSessionId: string; message: string }>) { if ((this.state !== "starting" && this.state !== "active") || notification.recipientSessionId !== this.sessionID) return false; try { await this.onNotification(Object.freeze({ id: notification.id, senderSessionId: notification.senderSessionId, message: notification.message })); return true; } catch { return false; } }
+	async receive(notification: Readonly<{ id: string; senderSessionId: string; recipientSessionId: string; message: string }>, signal?: AbortSignal) {
+		if ((this.state !== "starting" && this.state !== "active") || notification.recipientSessionId !== this.sessionID) return false;
+		try {
+			await this.onNotification(Object.freeze({ id: notification.id, senderSessionId: notification.senderSessionId, message: notification.message }), signal);
+			return true;
+		} catch { return false; }
+	}
 	private fail(generation: number) {
 		if ((this.state !== "starting" && this.state !== "active") || this.generation !== generation) return;
 		const listenerFailure = this.listenerFailure;

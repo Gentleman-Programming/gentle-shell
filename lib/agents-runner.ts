@@ -16,7 +16,10 @@ import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
-import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validJobSummaries, validChildMessage, validChildQueryId, type ChildJobState } from "./agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validJobSummaries, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
+import { CHILD_JOB_KEY, lossMessage, prepareJobCheckpoint, readJobCheckpoint } from "./child-job-checkpoint.ts";
+import { saveJobLaunch } from "./agents-history.ts";
+import { ChildJobLifecycle } from "./child-job-lifecycle.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
@@ -150,6 +153,7 @@ export interface TaskRequest {
 	/** Ordered fallbacks for when `model` runs out or keeps failing; only models the user chose. */
 	fallbacks?: FallbackChain;
 	sessionDir: string;
+	jobHistoryDir?: string;
 	resumeSessionPath: string | undefined;
 	uncollectedJobs?: string[];
 	env: NodeJS.ProcessEnv;
@@ -267,10 +271,8 @@ interface LiveTask {
 	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
 	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
-	/** The child's last reported background-job state, if any (#2266). */
-	childJobState?: ChildJobState;
-	jobStarted?: boolean;
-	outputUncollected?: boolean;
+	jobs: ChildJobLifecycle;
+	jobHistoryDir?: string;
 	settlements?: number;
 	runFailed?: boolean;
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
@@ -1217,6 +1219,7 @@ export class AgentRunner {
 			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
 		}
 		delete env[CHILD_JOBS_ENV];
+		delete env[CHILD_JOB_KEY];
 		if (request.agent.tools.includes("bash_background")) {
 			const policy = resolveBackgroundSubagentsPolicy(request.cwd, { env: request.env, gentlePiConfigHome: gentlePiConfigHome(request.env) });
 			if (policy.policy === "on") {
@@ -1288,10 +1291,16 @@ export class AgentRunner {
 		}
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
+		const jobHistoryDir = env[CHILD_JOBS_ENV] ? request.jobHistoryDir : undefined;
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
 			const args = [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)];
 			request.checkSpawnWorkspace?.();
+			if (jobHistoryDir) {
+				const task = this.store.get(id)!;
+				saveJobLaunch(jobHistoryDir, task, this.store.thread(id));
+				env[CHILD_JOB_KEY] = prepareJobCheckpoint(jobHistoryDir, task);
+			}
 			child = this.deps.spawn(pi.command, args, {
 				cwd: request.cwd,
 				env,
@@ -1310,7 +1319,7 @@ export class AgentRunner {
 		}
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
-		const live: LiveTask = { child, sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		const live: LiveTask = { child, jobHistoryDir, jobs: new ChildJobLifecycle(), sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
 		if (request.mode === AGENT_MODE.BACKGROUND) live.toolCycles = new AgentToolCycles();
 		if (request.prepareResponseObservations) {
 			let ready = false;
@@ -1414,8 +1423,13 @@ export class AgentRunner {
 			const resolved: Partial<TaskRecord> = {};
 			if (this.canAdvanceLastStep(id, ["starting"])) resolved.lastStep = "pi ready";
 			if (typeof data.sessionFile === "string" && data.sessionFile) resolved.sessionPath = data.sessionFile;
+			if (resolved.sessionPath && jobHistoryDir) {
+				const task = this.store.update(id, { sessionPath: resolved.sessionPath });
+				try { if (task) saveJobLaunch(jobHistoryDir, task, this.store.thread(id)); }
+				catch { this.requestStop(id, TASK_STATUS.FAILED, "could not persist child session path"); return; }
+			}
 			if (switching) {
-				if (resolved.sessionPath) this.store.update(id, { sessionPath: resolved.sessionPath });
+				if (resolved.sessionPath && !jobHistoryDir) this.store.update(id, { sessionPath: resolved.sessionPath });
 				return;
 			}
 			if (data.model === null) resolved.model = "default";
@@ -1625,8 +1639,13 @@ export class AgentRunner {
 			}
 			// Ack before the report can open a drain that closes IPC.
 			this.acknowledge(live, parsed.frame.id, true);
-			live.childJobState = state;
-			if (live.drain && live.drain.settled === live.settlements && this.jobsCleared(live)) this.beginSettle(id, live);
+			live.jobs.observe(state);
+			// Fallback may keep the child alive without opening a drain. Reconcile
+			// a matching clear even then, but only publish an actual drain result.
+			const currentDrain = live.drain && live.drain.settled === live.settlements;
+			if (currentDrain || (state.settled !== undefined && state.settled === live.settlements)) {
+				if (live.jobs.settle(live.settlements ?? 0) && currentDrain) this.beginSettle(id, live);
+			}
 			return;
 		}
 		let query: PendingQuery | undefined;
@@ -1809,8 +1828,6 @@ export class AgentRunner {
 				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
 			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
-				// RPC can reach settlement before the first job IPC report.
-				if (event.name === "bash_background" && request.agent.tools.includes(event.name)) live.jobStarted = true;
 				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
 				const tool = { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" };
 				live.inFlightTools.set(event.callId, tool);
@@ -1821,7 +1838,9 @@ export class AgentRunner {
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
-				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
+				const tool = live.inFlightTools.get(event.callId);
+				if (tool?.name === "bash_background" && request.agent.tools.includes(tool.name) && raw.isError === false) live.jobs.start(live.settlements ?? 0);
+				const loopError = live.toolCycles?.complete(tool, raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1843,7 +1862,9 @@ export class AgentRunner {
 			if (event.type === TASK_EVENT.AGENT_SETTLED) {
 				if (live.observations) live.observations.agentSettled = true;
 				const terminal = this.store.get(id);
-				if (terminal?.error && this.fallBack(id, request, live)) { /* The child keeps going on its next model. */ }
+				if (terminal?.error && this.fallBack(id, request, live)) {
+					live.jobs.settle(live.settlements ?? 0);
+				}
 				else if (terminal?.error) this.settleOrDrain(id, TASK_STATUS.FAILED, terminal.error, live);
 				else if (terminal?.result) this.settleOrDrain(id, TASK_STATUS.COMPLETED, null, live);
 				else this.settleOrDrain(id, TASK_STATUS.FAILED, "assistant settled without a final report", live);
@@ -1890,23 +1911,25 @@ export class AgentRunner {
 		}
 	}
 
-	private jobsCleared(live: LiveTask): boolean {
-		const state = live.childJobState;
-		if (!state) return !live.jobStarted;
-		if (state.running || state.pending) return false;
-		// A clear can overtake stdout. Match it to the corresponding RPC
-		// settlement, never an earlier "waiting" response.
-		return state.settled === undefined ? !live.jobStarted : state.settled === live.settlements;
+	// A checkpoint can arrive without either tool RPC or the job IPC frame.
+	// A clear still has to match the RPC ordinal before results are publishable.
+	private restoreJobs(id: string, live: LiveTask): boolean {
+		if (!live.jobHistoryDir) return true;
+		const task = this.store.get(id);
+		const state = task && readJobCheckpoint(live.jobHistoryDir, task);
+		if (state === "unknown") return false;
+		if (state) live.jobs.observe(state);
+		return true;
 	}
 
 	private settleOrDrain(id: string, status: TaskRecord["status"], error: string | null, live: LiveTask): void {
 		if (live.terminal) return;
-		if (this.jobsCleared(live)) {
+		this.restoreJobs(id, live);
+		if (live.jobs.settle(live.settlements ?? 0)) {
 			this.settleOrderly(id, status, error);
 			return;
 		}
 		if (live.runFailed) {
-			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `${error ?? "assistant run failed"}; shutting down remaining background jobs; output not collected`);
 			return;
 		}
@@ -1914,8 +1937,12 @@ export class AgentRunner {
 		const budget = this.limits.drainTimeoutMs ?? Math.max(this.limits.stallTimeoutMs, this.limits.toolStallTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
 		const cancel = live.drain?.cancel ?? this.deps.schedule(() => {
 			if (!live.drain || this.live.get(id) !== live) return;
+			this.restoreJobs(id, live);
+			if (live.drain.settled === live.settlements && live.jobs.settle(live.settlements ?? 0)) {
+				this.beginSettle(id, live);
+				return;
+			}
 			this.store.update(id, { result: null });
-			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline; output not collected");
 		}, budget);
 		const task = this.store.get(id);
@@ -2090,7 +2117,6 @@ export class AgentRunner {
 		const exitDesc = formatChildExit(code, signal);
 		if (live.drain) {
 			this.store.update(id, { result: null });
-			live.outputUncollected = true;
 			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement; output not collected${this.stderrSuffix(live)}`);
 		}
 		if (this.groupExists(live)) {
@@ -2133,19 +2159,19 @@ export class AgentRunner {
 		if (!live?.quarantined) this.writers.release(id);
 		const current = this.store.get(id);
 		if (!current || isFinished(current.status)) return;
-		// Pending alone can mean only an active turn. Unknown IDs require an
-		// actual settlement loss, not just a cancelled tool attempt.
-		const uncollectedJobs = status === TASK_STATUS.COMPLETED ? undefined
-			: live?.childJobState?.jobs ?? (live?.outputUncollected ? [] : undefined);
-		if (uncollectedJobs?.length) {
-			const reason = error?.includes("output not collected") ? error : `${error ?? status}; output not collected`;
-			error = `${reason}: ${uncollectedJobs.join(", ")}`;
+		const unknown = live && !this.restoreJobs(id, live);
+		if (unknown) error = (error ?? "interrupted") + "; job state unknown";
+		const uncollectedJobs = live?.jobs.terminate() ?? (unknown ? [] : undefined);
+		if (uncollectedJobs) {
+			if (status === TASK_STATUS.COMPLETED) status = TASK_STATUS.FAILED;
+			error = lossMessage(error ?? status, uncollectedJobs);
 		}
 		// A child handle is not proof of launch: spawn can still fail without a PID.
 		const consumed = current.uncollectedJobs && (live?.sawRunEvent || status === TASK_STATUS.COMPLETED);
 		const finished = this.store.update(id, {
 			status, endedAt: this.deps.now(), error, lastStep: error ?? "done",
 			...(uncollectedJobs || consumed ? { uncollectedJobs } : {}),
+			...(uncollectedJobs && { result: null }),
 		});
 		if (finished) {
 			if (live) this.checkObservationGrant(live);

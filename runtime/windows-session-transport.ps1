@@ -556,7 +556,7 @@ public static class WindowsSessionBootstrap {
       const int MaxPipeInstances = 4, MaxPipeBytes = 65536, PipeDeadlineMilliseconds = 2000;
       sealed class PipeClient {
         public readonly OwnedListener Listener; public readonly NamedPipeServerStream Pipe; public readonly string ConnectionId;
-        public readonly MemoryStream Bytes = new MemoryStream(); public readonly byte[] Buffer = new byte[4096]; public Timer Timer; public string Id; public bool Closed, Writing, Accepting;
+        public readonly MemoryStream Bytes = new MemoryStream(); public readonly byte[] Buffer = new byte[4096]; public Timer Timer; public long DeadlineMs; public string Id; public bool Closed, Writing, Accepting;
         public PipeClient(OwnedListener listener, NamedPipeServerStream pipe) { Listener = listener; Pipe = pipe; ConnectionId = Guid.NewGuid().ToString("N"); }
       }
       sealed class OwnedListener {
@@ -616,7 +616,7 @@ public static class WindowsSessionBootstrap {
       }
       static void SendEvent(PipeClient client) {
         string wire = Convert.ToBase64String(client.Bytes.ToArray());
-        lock (OutputGate) { Console.Out.WriteLine("{\"event\":\"notification\",\"connectionId\":\"" + client.ConnectionId + "\",\"generation\":" + client.Listener.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"wire\":\"" + wire + "\"}"); }
+        lock (OutputGate) { Console.Out.WriteLine("{\"event\":\"notification\",\"connectionId\":\"" + client.ConnectionId + "\",\"generation\":" + client.Listener.Generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"deadlineMs\":" + client.DeadlineMs.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"wire\":\"" + wire + "\"}"); }
       }
       static void FinishAck(IAsyncResult result) {
         PipeClient client = (PipeClient)result.AsyncState;
@@ -679,6 +679,7 @@ public static class WindowsSessionBootstrap {
           if (client.Closed || Listener != client.Listener || client.Listener.Stopped) { ClosePipe(client); return; }
           client.Accepting = false;
            if (!ArmAccept(client.Listener)) { FailListener(client.Listener); return; }
+          client.DeadlineMs = (DateTime.UtcNow.Ticks - new DateTime(1970, 1, 1).Ticks) / TimeSpan.TicksPerMillisecond + PipeDeadlineMilliseconds;
           client.Timer = new Timer(OnPipeTimeout, client, PipeDeadlineMilliseconds, Timeout.Infinite);
           client.Pipe.BeginRead(client.Buffer, 0, client.Buffer.Length, ReadPipe, client);
         }} catch { lock (Gate) { ClosePipe(client); } }

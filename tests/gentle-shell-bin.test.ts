@@ -201,6 +201,7 @@ function writePiScript(path: string, version: string, removeExitCode = 0) {
 			"  GENTLE_SHELL_USER_PI_HOME: process.env.GENTLE_SHELL_USER_PI_HOME,",
 			"  GENTLE_SHELL_CHILD_PACKAGE_INJECTION: process.env.GENTLE_SHELL_CHILD_PACKAGE_INJECTION,",
 			"  GENTLE_SHELL_HERDR_REPORTER: process.env.GENTLE_SHELL_HERDR_REPORTER,",
+			"  GENTLE_SHELL_HERDR_REPRODUCIBLE: process.env.GENTLE_SHELL_HERDR_REPRODUCIBLE,",
 			"}));",
 			"process.exit(0);",
 			"",
@@ -257,7 +258,7 @@ function herdrFixture(t: test.TestContext) {
 			encoding: "utf8", env: { ...env, ...overrides }, cwd: f.root,
 		});
 		assert.equal(result.status, 0, result.stderr);
-		return JSON.parse(result.stdout) as { args: string[]; GENTLE_SHELL_HERDR_REPORTER?: string };
+		return JSON.parse(result.stdout) as { args: string[]; GENTLE_SHELL_HERDR_REPORTER?: string; GENTLE_SHELL_HERDR_REPRODUCIBLE?: string };
 	};
 	const launch = (args: string[] = [], overrides: NodeJS.ProcessEnv = {}) => launchWithEnv(args, overrides).args;
 	return { ...f, bridge, env, launch, launchWithEnv };
@@ -273,6 +274,42 @@ test("Herdr isolated TUI launch reports as Gentle Shell instead of loading Herdr
 	assert.ok(!extensionPaths(launched.args).includes(realpathSync(f.bridge)));
 	assert.equal(launched.GENTLE_SHELL_HERDR_REPORTER, "1");
 	assert.equal(readFileSync(f.bridge, "utf8"), "export default function () {}\n");
+});
+
+test("Herdr reporter gets the reproducible mark only when nothing in the launch changed what a restore command picks", (t) => {
+	const f = herdrFixture(t);
+	// Pi comes from PATH here: the shared fixture always sets GENTLE_SHELL_PI and GENTLE_SHELL_HOME.
+	const s = standaloneLauncher(t);
+	const pathPi = writePathPiScript(s.root, "1.2.0");
+	const other = join(f.root, "other-package");
+	mkdirSync(other);
+	const flags = (args: string[], overrides: NodeJS.ProcessEnv = {}) => {
+		const result = spawnSync(process.execPath, ["--require", join(f.root, "terminal-and-socket.cjs"), s.launcher, ...args], {
+			encoding: "utf8", cwd: f.root,
+			env: {
+				...s.env, HERDR_ENV: "1", HERDR_SOCKET_PATH: f.env.HERDR_SOCKET_PATH, HERDR_PANE_ID: "mock-pane",
+				TEST_SOCKET_VALID: "1", TEST_STDIN_TTY: "1", TEST_STDOUT_TTY: "1",
+				// An inherited mark never survives an override.
+				GENTLE_SHELL_HERDR_REPRODUCIBLE: "1", ...overrides,
+			},
+		});
+		assert.equal(result.status, 0, result.stderr);
+		const launched = JSON.parse(result.stdout) as Record<string, string | undefined>;
+		return [launched.GENTLE_SHELL_HERDR_REPORTER, launched.GENTLE_SHELL_HERDR_REPRODUCIBLE];
+	};
+	assert.deepEqual(flags([]), ["1", "1"]);
+	assert.deepEqual(flags(["--isolated"]), ["1", "1"]);
+	// Naming the installed package itself changes nothing, and an empty variable is unset.
+	assert.deepEqual(flags(["--package-root", s.root]), ["1", "1"]);
+	assert.deepEqual(flags([], { GENTLE_SHELL_PI: "", GENTLE_SHELL_HOME: "" }), ["1", "1"]);
+	assert.deepEqual(flags(["--package-root", other]), ["1", undefined]);
+	assert.deepEqual(flags([`--package-root=${other}`]), ["1", undefined]);
+	for (const overrides of [
+		{ GENTLE_SHELL_PI: pathPi }, { GENTLE_SHELL_HOME: join(f.root, "moved", "agent") }, { GENTLE_PI_CONFIG_HOME: join(f.root, "config") },
+		{ PI_PACKAGE_DIR: other }, { PI_CODING_AGENT_SESSION_DIR: join(f.root, "sessions") }, { PI_OFFLINE: "1" }, { NODE_OPTIONS: "--no-warnings" },
+	]) assert.deepEqual(flags([], overrides), ["1", undefined], JSON.stringify(overrides));
+	// Without the reporter there is nothing to mark.
+	assert.deepEqual(flags(["--link"]), [undefined, undefined]);
 });
 
 test("Herdr keeps a bridge the selected home discovers anyway and never adds a competing reporter", (t) => {

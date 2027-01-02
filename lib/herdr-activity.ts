@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { HERDR_REPORTER_ENV } from "./gentle-shell-launcher.ts";
+import { parseChildPackageInjection } from "./child-package-injection.ts";
+import { HERDR_REPRODUCIBLE_ENV, HERDR_REPORTER_ENV } from "./gentle-shell-launcher.ts";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -148,9 +149,48 @@ export function herdrSetupHint(
 	];
 }
 
-/** The agent label this pane reports to Herdr: Gentle Shell's own, or Herdr's Pi bridge. */
-export function herdrAgentLabel(env: NodeJS.ProcessEnv): "gentle-shell" | "pi" {
+/** Who owns agent reporting: Gentle Shell's launcher, or Herdr's Pi bridge / plain Pi. */
+export function launcherAgentLabel(env: NodeJS.ProcessEnv): "gentle-shell" | "pi" {
 	return env[HERDR_REPORTER_ENV] === "1" ? "gentle-shell" : "pi";
+}
+
+/**
+ * The agent label every report to Herdr carries. Herdr drops a saved resume
+ * whose agent differs from the process it detects (`pi`), so Gentle Shell
+ * reports `pi` too. Return `launcherAgentLabel(env)` once herdrdev/herdr#5464 ships.
+ */
+export function herdrAgentLabel(): "pi" {
+	return "pi";
+}
+
+// Pi options `gentle-shell --isolated --session <x>` does not need repeated: they
+// only pick the conversation, are saved in it, or change how it is displayed.
+const REPRODUCED_FLAGS = new Set(["--continue", "-c", "--resume", "-r", "--verbose"]);
+const REPRODUCED_OPTIONS = new Set(["--session", "--session-id", "--fork", "--name", "-n", "--tui-mode", "--use-theme"]);
+
+/**
+ * Whether that command would open the conversation with the tools and resources
+ * this launch gave it. `argv` is what the launcher passed to Pi. Fails closed:
+ * any option not listed above (tool lists, extensions, skills, prompts, model,
+ * trust, unknown flags) counts as not reproduced, and so does a launch the
+ * launcher did not mark (`--package-root`, or a variable such as GENTLE_SHELL_PI).
+ */
+export function resumeReproducesLaunch(argv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+	if (env[HERDR_REPRODUCIBLE_ENV] !== "1") return false;
+	const injected = parseChildPackageInjection(env);
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--") return true; // Only prompts follow, and they are in the conversation.
+		if (!arg.startsWith("-") || REPRODUCED_FLAGS.has(arg)) continue;
+		// The launcher injects its own resources again on every launch.
+		if (arg === "--no-extensions" && injected?.noExtensions) continue;
+		const value = argv[++i];
+		if (value === undefined) return false;
+		if (REPRODUCED_OPTIONS.has(arg) || (arg === "--mode" && value === "text")) continue;
+		if (arg === "-e" && injected?.extensionPaths.includes(value)) continue;
+		return false;
+	}
+	return true;
 }
 
 export function metadataArgs(pane: string, summary: string | null, seq: number, agent = "pi"): string[] {
@@ -164,7 +204,7 @@ export function metadataArgs(pane: string, summary: string | null, seq: number, 
 export function metadataTransport(env: NodeJS.ProcessEnv): (summary: string | null, seq: number) => Promise<void> {
 	return (summary, seq) => new Promise((resolve) => {
 		// No shell, bounded output/time, and failure never blocks Pi's handlers.
-		execFile(env.HERDR_BIN_PATH ?? "herdr", metadataArgs(env.HERDR_PANE_ID!, summary, seq, herdrAgentLabel(env)), {
+		execFile(env.HERDR_BIN_PATH ?? "herdr", metadataArgs(env.HERDR_PANE_ID!, summary, seq, herdrAgentLabel()), {
 			env, timeout: 1500, maxBuffer: 4096, windowsHide: true,
 		}, () => resolve());
 	});

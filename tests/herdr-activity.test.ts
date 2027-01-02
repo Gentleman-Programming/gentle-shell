@@ -179,6 +179,20 @@ test("CLI transport honors an explicit Herdr binary path without shell interpret
 	} finally { stub.mock.restore(); syncBuiltinESMExports(); }
 });
 
+test("task summary names pi, the agent the pane reports, under Gentle Shell's own reporter", async (t) => {
+	const calls: string[][] = [];
+	const stub = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
+		calls.push(args[1] as string[]);
+		(args[3] as (error: Error | null) => void)(null);
+	});
+	syncBuiltinESMExports();
+	try {
+		await metadataTransport({ HERDR_PANE_ID: "pane", GENTLE_SHELL_HERDR_REPORTER: "1" })("◐ task", 9);
+		assert.deepEqual(calls, [["pane", "report-metadata", "pane", "--source", "gentle:activity", "--agent", "pi",
+			"--seq", "9", "--ttl-ms", "30000", "--token", "summary=◐ task", "--clear-token", "summary2"]]);
+	} finally { stub.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("one metadata report sets or clears both tokens without changing semantic state", () => {
 	const base = ["pane", "report-metadata", "pane", "--source", "gentle:activity", "--agent", "pi", "--seq", "42", "--ttl-ms", "30000"];
 	assert.deepEqual(metadataArgs("pane", null, 42), [...base, "--clear-token", "summary", "--clear-token", "summary2"]);

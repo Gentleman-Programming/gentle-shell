@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { agentStatus, createAgentStatusStore, type AgentStatus } from "../lib/agent-status.ts";
-import { activeTodoTitle, herdrAgentLabel } from "../lib/herdr-activity.ts";
+import { activeTodoTitle, launcherAgentLabel } from "../lib/herdr-activity.ts";
 import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT } from "../lib/notification-events.ts";
 import { replayTodo } from "../lib/shell-todo.ts";
@@ -36,7 +36,7 @@ export function createAgentStatusExtension(options: Options = {}) {
 			cancel = undefined;
 			if (!owner || !store) return;
 			const title = enabled && taskActive ? activeTodoTitle(tasks) : null;
-			const input = { agent: herdrAgentLabel(env), session: owner, pid: process.pid, cwd: ctx.cwd,
+			const input = { agent: launcherAgentLabel(env), session: owner, pid: process.pid, cwd: ctx.cwd,
 				state: blocked > 0 ? "blocked" as const : working ? "working" as const : "idle" as const,
 				task: title ? { title } : null };
 			const key = JSON.stringify(input); const time = now();

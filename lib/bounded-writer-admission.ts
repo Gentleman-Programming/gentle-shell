@@ -410,7 +410,7 @@ export function sourcePathWithinProject(path: string, cwd: string): string | und
 	const root = safeBootstrapDirectory(cwd);
 	if (!root) return undefined;
 	try {
-		const file = realpathSync(resolve(cwd, path.replace(/^@/, "").replace(/^~(?=\/|$)/, homedir())));
+		const file = realpathSync(resolve(cwd, path.replace(/^~(?=\/|$)/, homedir())));
 		const within = relative(root, file);
 		if (isAbsolute(within) || within === ".." || within.startsWith("../") || within.startsWith("..\\") || !isDevelopmentSurface(within)) return undefined;
 		return root;

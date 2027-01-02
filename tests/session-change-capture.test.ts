@@ -95,3 +95,25 @@ test("capture caps bound session entries without a Changes notice", async () => 
 	assert.ok(persisted > 0 && persisted < 80, `the session byte cap stops persisting evidence (${persisted})`);
 	assert.deepEqual(events, [], "Changes reads Git; capture emits no refresh or limit notice");
 }));
+
+test("literal-@ writes capture @sample rather than a sibling sample (#4130)", async () => fixture(async ({ root, fire, entries }) => {
+	await writeFile(join(root, "sample"), "plain initial\n");
+	await writeFile(join(root, "@sample"), "at initial\n");
+	const event = { toolCallId: "w-at", toolName: "write", input: { path: "@sample", content: "at updated\n" } };
+	await fire("tool_call", event);
+	await writeFile(join(root, "@sample"), event.input.content);
+	await fire("tool_result", { ...event, isError: false });
+	await fire("tool_execution_end", { toolCallId: "w-at", toolName: "write", isError: false });
+	assert.equal(entries.length, 1);
+	assert.equal(entries[0].customType, SESSION_CHANGE_ENTRY);
+	assert.deepEqual(entries[0].data.evidence, {
+		id: "w-at",
+		root,
+		path: "@sample",
+		before: { kind: "text", text: "at initial\n" },
+		after: { kind: "text", text: "at updated\n" },
+	});
+	assert.deepEqual(new SessionChanges("session", entries).model.files, [
+		{ path: "@sample", status: "modified", added: 1, deleted: 1 },
+	]);
+}));

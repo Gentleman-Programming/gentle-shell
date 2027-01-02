@@ -373,3 +373,20 @@ test("Windows root spelling accepts forward slashes as the native separator only
 	assert.equal(nativeRootSpelling("/srv/repo", "linux"), "/srv/repo");
 	assert.equal(nativeRootSpelling("/srv/re\\po", "darwin"), "/srv/re\\po");
 });
+
+test("resolveSessionWorktree keeps a leading @ literal and preserves ordinary paths (#4130)", (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "session-worktrees-literal-at-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const repo = join(dir, "repo");
+	const atRepo = join(dir, "@repo");
+	const empty = join(dir, "empty");
+	mkdirSync(empty);
+	writeFileSync(join(empty, "config"), "");
+	const env = { ...worktreeGitEnvironment(), GIT_CONFIG_GLOBAL: join(empty, "config"), GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1" };
+	for (const target of [repo, atRepo]) {
+		execFileSync("git", ["init", "--quiet", `--template=${empty}`, target], { env, stdio: "pipe" });
+	}
+	assert.deepEqual(resolveSessionWorktree("@repo", dir), { root: atRepo, commonDir: join(atRepo, ".git") });
+	assert.deepEqual(resolveSessionWorktree("./@repo", dir), { root: atRepo, commonDir: join(atRepo, ".git") });
+	assert.deepEqual(resolveSessionWorktree("repo", dir), { root: repo, commonDir: join(repo, ".git") });
+});

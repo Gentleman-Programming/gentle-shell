@@ -199,7 +199,8 @@ function write(state: TodoState, inputs: TodoTaskInput[], turn: number): TodoRes
 		tasks.push(built);
 	}
 	const next = { tasks, nextId, updatedTurn: turn };
-	return { state: next, text: `Todo list written: ${summaryText(next)}` };
+	// The ids follow the summary: a write that omits them assigns new ones (#737).
+	return { state: next, text: [`Todo list written: ${summaryText(next)}`, ...tasks.map(taskLine)].join("\n") };
 }
 
 function update(state: TodoState, params: TodoParams, turn: number): TodoResult {
@@ -308,8 +309,8 @@ export const TODO_CLOSED_STATE = "Current todo list: no open tasks.";
 /** The open-task snapshot delivered as a hidden transcript message; undefined when nothing is open. */
 export function todoStateMessage(state: TodoState): string | undefined {
 	if (todoSummary(state).open === 0) return undefined;
-	const lines = state.tasks.map((task, index) => `${index + 1}. [${task.status}] ${task.title}${task.note ? ` — ${task.note}` : ""}`);
-	return ["Current todo list:", ...lines].join("\n");
+	// Real ids, never positions: the model passes these numbers back to update (#737).
+	return ["Current todo list:", ...state.tasks.map(taskLine)].join("\n");
 }
 
 function taskRow(task: TodoTask, theme: TodoTheme, inner: number): string {

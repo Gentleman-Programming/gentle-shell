@@ -537,7 +537,7 @@ test("the system prompt carries only a byte-stable todo block; the current list 
 	assert.ok(state, "open tasks arrive as a trailing request-local message");
 	assert.equal(state.role, "custom");
 	assert.equal(state.display, false);
-	assert.match(String(state.content), /1\. \[pending\] Fix the bug/);
+	assert.match(String(state.content), /\[pending\] #1 Fix the bug/);
 	assert.doesNotMatch(widget()![0], /stale/);
 
 	// Silent turns: the UI card goes stale, the system prompt stays frozen (#1367).
@@ -554,7 +554,7 @@ test("the system prompt carries only a byte-stable todo block; the current list 
 	const updatedEvent = promptEvent();
 	await fire("before_agent_start", ctx, updatedEvent);
 	assert.equal(updatedEvent.systemPromptOptions.appendSystemPrompt, emptyEvent.systemPromptOptions.appendSystemPrompt, "a status change must not change the system prompt");
-	assert.match(String((await contextState(fire, ctx))!.content), /1\. \[in_progress\] Fix the bug — on it/);
+	assert.match(String((await contextState(fire, ctx))!.content), /\[in_progress\] #1 Fix the bug — on it/);
 	assert.doesNotMatch(widget()![0], /stale/);
 
 	await tools.get("todo")!.execute("c3", { action: "update", id: 1, status: "done" }, undefined, undefined, ctx);
@@ -636,7 +636,7 @@ test("a todo write in a running tool loop reaches the transcript before the next
 	await live.turn({ action: "update", id: 1, status: "done" });
 	await live.turn();
 	await live.request();
-	assert.match(live.visibleState(live.requests.at(-1)!) as string, /1\. \[done\] Fix the bug\n2\. \[pending\] Ship it/);
+	assert.match(live.visibleState(live.requests.at(-1)!) as string, /\[done\] #1 Fix the bug\n\[pending\] #2 Ship it/);
 	live.assertAppendOnly(0);
 });
 
@@ -664,7 +664,7 @@ test("an open list missing from the transcript (compaction, branch switch) is pe
 	await live.turn();
 	await live.turn();
 	await live.request();
-	for (const messages of live.requests.slice(healedFrom)) assert.match(String(live.visibleState(messages)), /\[pending\] Fix the bug/);
+	for (const messages of live.requests.slice(healedFrom)) assert.match(String(live.visibleState(messages)), /\[pending\] #1 Fix the bug/);
 	assert.equal(live.transcript.filter((message) => message.customType === "gentle-todo-state").length, 1, "the missing state is persisted exactly once");
 	// P1b: the request that re-sends the snapshot is extended too (it used to be skipped: its copy was saved later).
 	live.assertAppendOnly(healedFrom);
@@ -724,14 +724,14 @@ test("todo write and update persist gentle-todo-state custom message to transcri
 	const firstMsg = sent[0]!.message as { role: string; customType: string; content: string; display: boolean };
 	assert.equal(firstMsg.customType, "gentle-todo-state");
 	assert.equal(firstMsg.display, false);
-	assert.match(firstMsg.content, /1\. \[pending\] Task 1/);
+	assert.match(firstMsg.content, /\[pending\] #1 Task 1/);
 
 	// 2. todo update persists new state
 	await base.tools.get("todo")!.execute("c2", { action: "update", id: 1, status: "in_progress", note: "doing" }, undefined, undefined, ctx);
 	assert.equal(sent.length, 2);
 	assert.deepEqual(sent[1]!.options, { triggerTurn: false });
 	const secondMsg = sent[1]!.message as { content: string };
-	assert.match(secondMsg.content, /1\. \[in_progress\] Task 1 — doing/);
+	assert.match(secondMsg.content, /\[in_progress\] #1 Task 1 — doing/);
 
 	// 3. todo list does NOT persist extra messages
 	await base.tools.get("todo")!.execute("c3", { action: "list" }, undefined, undefined, ctx);
@@ -849,7 +849,7 @@ test("a list left with only dropped tasks open finishes and clears; a blocked-on
 		const event = promptEvent();
 		await fire("before_agent_start", ctx, event);
 		assert.doesNotMatch(event.systemPromptOptions.appendSystemPrompt, /Deploy/);
-		assert.match(String((await contextState(fire, ctx))!.content), /2\. \[blocked\] Deploy — waiting for an admin/);
+		assert.match(String((await contextState(fire, ctx))!.content), /\[blocked\] #4 Deploy — waiting for an admin/);
 	}
 	assert.match(widget()![2], /⊘ Deploy · waiting for an admin/);
 });

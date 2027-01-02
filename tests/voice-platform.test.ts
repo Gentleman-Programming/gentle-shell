@@ -6,6 +6,7 @@ import test from "node:test";
 import {
 	NODE_CPAL,
 	PARAKEET_MODEL_MANIFEST,
+	TINYASR_MODEL_MANIFEST,
 	SHERPA_ONNX_NODE,
 	VOICE_NOTICES,
 	VOICE_TARGETS,
@@ -124,12 +125,21 @@ test("the pinned manifest uses exact versions, sibling platform packages and the
 			["tokens.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"],
 		],
 	);
+	assert.equal(TINYASR_MODEL_MANIFEST.revision, "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239");
+	assert.deepEqual(
+		TINYASR_MODEL_MANIFEST.files.map((f) => [f.name, f.size, f.sha256]),
+		[
+			["en-es-it-pt.tzf.gz", 32201841, "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"],
+			["silero_vad.onnx.gz", 1936861, "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"],
+		],
+	);
 });
 
 test("the notices attribute the model, runtime and capture licenses and flag what is unresolved", () => {
 	const byComponent = new Map(VOICE_NOTICES.map((n) => [n.component, n]));
 	assert.equal(byComponent.get("parakeet-tdt-0.6b-v3")?.license, "CC-BY-4.0");
 	assert.match(byComponent.get("parakeet-tdt-0.6b-v3")?.attribution ?? "", /NVIDIA/);
+	assert.equal(byComponent.get("tinyasr")?.license, "Apache-2.0");
 	assert.equal(byComponent.get("sherpa-onnx-node")?.license, "Apache-2.0");
 	assert.equal(byComponent.get("node-cpal")?.license, "ISC");
 	assert.ok(VOICE_NOTICES.some((n) => n.unresolved !== undefined));

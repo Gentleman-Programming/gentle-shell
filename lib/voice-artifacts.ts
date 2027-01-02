@@ -163,6 +163,44 @@ export const PARAKEET_MODEL_MANIFEST: VoiceModelManifest = {
 	],
 };
 
+const TINYASR_REPO = "TelegramMessenger/TinyASR";
+const TINYASR_REVISION = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+
+// TinyASR's English, Spanish, Italian and Portuguese model at a fixed commit,
+// kept compressed as published. Both files answer 302 to the same CDN path.
+export const TINYASR_MODEL_MANIFEST: VoiceModelManifest = {
+	id: `tinyasr-en-es-it-pt-${TINYASR_REVISION.slice(0, 12)}`,
+	revision: TINYASR_REVISION,
+	baseUrl: `https://huggingface.co/${TINYASR_REPO}/resolve/${TINYASR_REVISION}/models`,
+	files: [
+		{ name: "en-es-it-pt.tzf.gz", size: 32201841, sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20" },
+		{ name: "silero_vad.onnx.gz", size: 1936861, sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13" },
+	],
+	redirects: [{ origin: "https://us.aws.cdn.hf.co", pathPrefix: "/xet-bridge-us/" }],
+};
+
+// The recognizer itself ships in this package as WebAssembly, built from
+// dkaraush/tinyasr at this commit. docs/voice.md has the build command.
+export const TINYASR_MODULE = {
+	path: "assets/voice/tinyasr.wasm",
+	revision: "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+	sha256: "fd316d198495beba9eafa0c35ed10f10b05e7633a9e22ac5187c3438d05349e9",
+} as const;
+
+// Mirrors scripts/voice-worker.cjs. TinyASR recognizes one language per recording.
+export const TINYASR_LANGUAGES = ["en", "es", "it", "pt"] as const;
+export type TinyAsrLanguage = (typeof TINYASR_LANGUAGES)[number];
+
+/** The speech engine to dictate with; Parakeet when nothing was chosen. */
+export type VoiceEngine = { id: "parakeet" } | { id: "tinyasr"; language: TinyAsrLanguage };
+
+export const VOICE_ENGINE_MODELS: Readonly<Record<VoiceEngine["id"], VoiceModelManifest>> = {
+	parakeet: PARAKEET_MODEL_MANIFEST,
+	tinyasr: TINYASR_MODEL_MANIFEST,
+};
+
+export const voiceModelBytes = (engine: VoiceEngine["id"]) => VOICE_ENGINE_MODELS[engine].files.reduce((sum, file) => sum + file.size, 0);
+
 export interface VoiceNotice {
 	component: string;
 	license: string;
@@ -179,6 +217,13 @@ export const VOICE_NOTICES: readonly VoiceNotice[] = [
 		source: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
 		attribution: "Parakeet TDT 0.6B v3 by NVIDIA, licensed under CC-BY-4.0; int8 sherpa-onnx export by csukuangfj.",
 		unresolved: `The ${PARAKEET_REPO} export has no license file or model card license of its own; the license is taken from the upstream NVIDIA model.`,
+	},
+	{
+		component: "tinyasr",
+		license: "Apache-2.0",
+		source: "https://github.com/dkaraush/tinyasr",
+		attribution: "TinyASR engine and models by Telegram Messenger, licensed under Apache-2.0; the download includes Silero VAD (MIT).",
+		unresolved: "The TinyASR model repository ships Silero VAD without its license text.",
 	},
 	{
 		component: "sherpa-onnx-node",

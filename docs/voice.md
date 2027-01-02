@@ -1,7 +1,8 @@
 # Optional local voice dictation
 
-Voice dictation is optional. It transcribes speech locally with NVIDIA Parakeet
-through sherpa-onnx, with no API key and no cloud inference. In the terminal,
+Voice dictation is optional. It transcribes speech locally on the CPU, with no
+API key and no cloud inference: with NVIDIA Parakeet through sherpa-onnx, or
+with the lighter [TinyASR](#speech-engine). In the terminal,
 everything happens from `/gentle:voice`; the desktop app drives the same
 pipeline through Desktop RPC (see [Desktop app](#desktop-app-desktop-rpc)).
 Nothing described here runs at startup.
@@ -24,7 +25,7 @@ Nothing described here runs at startup.
 
 | Topic | Behavior |
 |-------|----------|
-| Menu | Built-in select and confirm dialogs. **Show status and notices** reports the target, both components, limitations and licenses. **Disable push-to-talk (hold Space)** appears while it is on; **Enable push-to-talk (hold Space)** appears only when voice is installed. |
+| Menu | Built-in select and confirm dialogs. **Speech engine** chooses between [Parakeet and TinyASR](#speech-engine). **Show status and notices** reports the target, both components, limitations and licenses. **Disable push-to-talk (hold Space)** appears while it is on; **Enable push-to-talk (hold Space)** appears only when voice is installed. |
 | Download | Only after the confirmation; runtime first, then the model. A cancelled download keeps components that already finished. |
 | Dictation | A compact overlay shows preparing, recording, transcribing. Enter stops recording; the overlay stays until the transcript is ready. |
 | Recording limit | Recording stops by itself after 2 minutes by default, and the transcript is pasted without a key press. See [Recording limit](#recording-limit) to set a different limit. |
@@ -45,13 +46,13 @@ session directly — the TUI command and its push-to-talk are not involved.
 
 | Method | Behavior |
 |--------|----------|
-| `voice_status` | `{ installed, installing, download, recording, transcribing, error }`. `download` is `{ done_bytes, total_bytes }` or null; `error` is the last failure's code, never a raw message. |
-| `voice_install` | Starts the pinned install (runtime first, then the model) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
+| `voice_status` | About the chosen [engine](#speech-engine): `{ installed, installing, download, recording, transcribing, error }`. `download` is `{ done_bytes, total_bytes }` or null; `error` is the last failure's code, never a raw message. |
+| `voice_install` | Starts the pinned install of the chosen engine (runtime first, then the model) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
 | `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background. Wait for `voice_update` with `recording: true` before speaking. A failure carries an error code instead. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
 | `voice_cancel` | Discards the recording and releases the local worker, including an idle one. |
-| `voice_settings` | `{ installed, microphone, microphones, vocabulary, vocabulary_limit }`. `microphone` is the chosen `{ id, name }`, connected or not, or null for the system default. `microphones` is null until a first listing finished; a new one starts with each call and arrives in `voice_microphone`. |
-| `voice_set_settings` | Saves either `{ microphone }` (`{ id, name }` or null) or `{ vocabulary }` (the whole list) and answers like `voice_settings`. Anything it cannot save as sent is `invalid_request`. |
+| `voice_settings` | `{ installed, microphone, microphones, vocabulary, vocabulary_limit, engine, engines }`. `engine` is the chosen `{ id, language? }`. `engines` lists each `{ id, model_installed, download_bytes, languages }`: the model's download without the shared runtime, and the languages to choose from, or null when the engine detects it. `microphone` is the chosen `{ id, name }`, connected or not, or null for the system default. `microphones` is null until a first listing finished; a new one starts with each call and arrives in `voice_microphone`. |
+| `voice_set_settings` | Saves either `{ microphone }` (`{ id, name }` or null) or `{ vocabulary }` (the whole list) or `{ engine }` (`{ id: "parakeet" }` or `{ id: "tinyasr", language }`) and answers like `voice_settings`. Anything it cannot save as sent is `invalid_request`. The engine cannot change during an install (`already_installing`). |
 | `voice_test_start` | Opens the chosen microphone to show its level; no audio is kept and no model is loaded. Closes by itself after a minute, and when a dictation starts. Refuses `not_installed`, `already_recording`. |
 | `voice_test_stop` | Closes the microphone test, if one is running. |
 
@@ -90,6 +91,37 @@ the next session reads its progress through `voice_status`. The transcript
 crosses only in `voice_update`; the app inserts it into the composer draft and
 never sends it automatically. Like the TUI command, this domain is tested with
 fake installers and sessions only.
+
+## Speech engine
+
+Parakeet is the default. TinyASR is a smaller download that uses less memory and
+makes more mistakes, above all with technical words.
+
+| | Parakeet | TinyASR |
+|---|---|---|
+| Model download | about 670 MB | about 34 MB |
+| Languages | 25, detected | English, Spanish, Italian or Portuguese, chosen by you |
+| While you speak | decodes segments again and again | one continuous pass |
+| Runs as | native sherpa-onnx | WebAssembly shipped with Gentle Shell |
+
+Choose it in `/gentle:voice` → **Speech engine**, from an app that sends
+`voice_set_settings`, or in `voice-settings.json`:
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "pushToTalk": true,
+  "engine": { "id": "tinyasr", "language": "es" }
+}
+```
+
+Choosing downloads nothing: dictation is reported as not installed until you
+download that engine's model. Models you already have stay, and changing back
+needs no new download. An unknown engine or language means Parakeet. A Gentle
+Shell older than this setting ignores the whole file while `engine` is in it.
+
+TinyASR recognizes one language per recording and does not switch between them.
+Both engines use the same runtime download, which provides the microphone.
 
 ## Recording limit
 
@@ -141,7 +173,7 @@ same `voice-settings.json`, written the way you want to read them:
 Up to 100 entries of 40 characters at most, made of letters, digits, spaces and
 `. ' + # _ -`; anything else is skipped. Changes apply when the next recording
 starts, which loads the model again. The list makes a word more likely, it does
-not force it.
+not force it. TinyASR takes the list with each recording, without loading again.
 
 ## Push-to-talk (hold Space)
 
@@ -210,6 +242,19 @@ All versions, sizes and digests are pinned in `lib/voice-artifacts.ts`.
 | `sherpa-onnx-<platform>-<arch>@1.13.8` | npm registry | 9–14 MB | `dist.integrity` (SHA-512) |
 | `node-cpal@1.0.0` (microphone capture) | npm registry | 7.7 MB | `dist.integrity` (SHA-512) |
 | Parakeet TDT 0.6B v3, int8 | Hugging Face, commit `2bda32ec70b0` | about 670 MB | per-file size and SHA-256 |
+| TinyASR en, es, it, pt, instead of Parakeet when chosen | Hugging Face, commit `0b8ad96c026b` | about 34 MB | per-file size and SHA-256 |
+
+The TinyASR engine is not downloaded: it ships as `assets/voice/tinyasr.wasm`,
+which imports nothing from its host. To build it again, check out
+[dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) at
+`c2e03f26442ab2e4b9e14c3919a85eede2f86d84` and run this with Rust 1.99.1 and the
+`wasm32-unknown-unknown` target. The published bytes come from Windows; source
+paths in them can differ on another system.
+
+```bash
+RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo rustc --release \
+  --features c-api --crate-type cdylib --target wasm32-unknown-unknown
+```
 
 The model is the sherpa-onnx export
 `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`: `encoder.int8.onnx`,
@@ -227,6 +272,7 @@ voice/
     sherpa-onnx-<platform>-<arch>/
     node-cpal/
   models/parakeet-tdt-0.6b-v3-int8-2bda32ec70b0/
+  models/tinyasr-en-es-it-pt-0b8ad96c026b/
 ```
 
 The platform package sits next to `sherpa-onnx-node` because its loader resolves
@@ -318,6 +364,11 @@ submits the text or touches the editor; the caller decides what to do with it.
   recording, so stopping decodes only the rest; the terminal decodes them all
   after stopping. A segment that fails while recording is decoded again at the
   end. Quiet audio is never dropped from the transcript.
+- **TinyASR.** `scripts/voice-tinyasr.cjs` runs the engine in a thread of the
+  worker process, because one step can take half a second and the main thread
+  receives the microphone. Audio is fed as it arrives, at most a second at a time,
+  and waits in memory while the engine is busy, so a slow computer finishes later
+  instead of losing words. Segments, their cuts and repeated decodes do not apply.
 - **Dropped audio.** If the computer is too busy and capture loses audio,
   dictation continues and the text shows `…` where 100 ms or more are missing,
   as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
@@ -373,6 +424,9 @@ validated before loading.
 - **Model:** Parakeet TDT 0.6B v3 by NVIDIA, licensed under CC-BY-4.0. The int8
   sherpa-onnx export is by csukuangfj. The export repository has no license file
   of its own; its license is taken from the upstream NVIDIA model.
+- **TinyASR:** engine and models by Telegram Messenger, Apache-2.0; the license
+  ships as `assets/voice/tinyasr.LICENSE`. The model download includes Silero VAD
+  (MIT) without its license text.
 - **Runtime:** sherpa-onnx, Apache-2.0. The npm tarballs ship no LICENSE or
   NOTICE file. The platform packages bundle onnxruntime (MIT) without its
   license text.

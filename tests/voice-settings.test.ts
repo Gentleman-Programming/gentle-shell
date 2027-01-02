@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
 import test from "node:test";
-import { parseVoiceSettingsFile, readVoiceMaxRecordingMinutes, readVoicePushToTalk, readVoiceVocabulary, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk, readVoiceMicrophone, updateVoiceSettings } from "../lib/voice-settings.ts";
+import { parseVoiceSettingsFile, readVoiceEngine, readVoiceMaxRecordingMinutes, readVoicePushToTalk, readVoiceVocabulary, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk, readVoiceMicrophone, updateVoiceSettings } from "../lib/voice-settings.ts";
 
 // The persisted preferences, in isolated scratch config homes.
 const homes: string[] = [];
@@ -170,4 +170,24 @@ test("a malformed microphone falls back to the default and keeps the other setti
 		assert.equal(readVoiceMicrophone(options), undefined);
 		assert.equal(readVoicePushToTalk(options), true);
 	}
+});
+
+test("the speech engine is Parakeet until a usable one is saved, and choosing it keeps the other settings", () => {
+	const home = scratchHome();
+	const options = { gentlePiConfigHome: home };
+	const path = join(home, VOICE_SETTINGS_FILE);
+	assert.deepEqual(readVoiceEngine(options), { id: "parakeet" });
+	for (const engine of ["tinyasr", { id: "tinyasr" }, { id: "tinyasr", language: "fr" }, { id: "other" }]) {
+		writeFileSync(path, JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, vocabulary: ["engram"], engine }));
+		assert.deepEqual(readVoiceEngine(options), { id: "parakeet" }, JSON.stringify(engine));
+		assert.equal(readVoicePushToTalk(options), true);
+	}
+	updateVoiceSettings({ engine: { id: "tinyasr", language: "es" } }, options);
+	assert.deepEqual(readVoiceEngine(options), { id: "tinyasr", language: "es" });
+	writeVoicePushToTalk(false, options);
+	assert.deepEqual(readVoiceEngine(options), { id: "tinyasr", language: "es" });
+	assert.deepEqual(readVoiceVocabulary(options), ["engram"]);
+	// Back to Parakeet leaves a file an older Gentle Shell still reads.
+	updateVoiceSettings({ engine: { id: "parakeet" } }, options);
+	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, vocabulary: ["engram"] });
 });

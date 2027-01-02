@@ -12,6 +12,7 @@ import {
 	installVoiceModel,
 	installVoiceRuntime,
 	readVoiceComponentStatus,
+	readVoiceStatus,
 	resolveVoiceHome,
 	VoiceInstallError,
 	type VoiceFetch,
@@ -144,6 +145,16 @@ test("the voice home lives under the Gentle AI config home and reports component
 	const status = await readVoiceComponentStatus({ voiceHome, kind: "model", manifest: modelManifest() });
 	assert.equal(status.state, "missing");
 	assert.equal(existsSync(voiceHome), false, "status never creates the voice home");
+});
+
+test("the status is about the model asked for, and about Parakeet when none is", async (t) => {
+	const voiceHome = scratch(t);
+	const model = modelManifest();
+	await installVoiceModel({ voiceHome, manifest: model, fetch: fakeFetch(modelRoutes()).fetch });
+	assert.equal((await readVoiceStatus({ voiceHome, model })).model.state, "installed");
+	const byDefault = (await readVoiceStatus({ voiceHome })).model;
+	assert.equal(byDefault.state, "missing");
+	assert.match(byDefault.path, /parakeet/);
 });
 
 test("the model streams through permitted redirects, is verified and published atomically", async (t) => {

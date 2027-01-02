@@ -32,6 +32,10 @@ const { addAbortSignal } = require("node:stream");
 const SCHEMA = "gentle.voice/v1";
 const TARGETS = ["darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"];
 const MODEL_ROLES = ["encoder", "decoder", "joiner", "tokens"];
+// A request that names this engine streams to scripts/voice-tinyasr.cjs instead
+// of decoding segments with sherpa-onnx. It needs one language per recording.
+const TINYASR_ROLES = ["recognizer", "vad"];
+const TINYASR_LANGUAGES = ["en", "es", "it", "pt"];
 // The only runtime files ever loaded; sherpa-onnx and the default capture
 // facade must be listed as required files, the PulseAudio facade is required
 // only where it is selected.
@@ -106,6 +110,7 @@ const isSafeRelative = (value) => typeof value === "string" && value.split("/").
 const isVocabulary = (value) => Array.isArray(value) && value.length > 0 && value.length <= 100 && value.every((word) => typeof word === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'+#_-]{0,39}$/u.test(word));
 // Mirrors lib/voice-settings.ts.
 const isMicrophoneId = (value) => typeof value === "string" && /^[^\p{Cc}]{1,512}$/u.test(value);
+const isEngine = (value) => hasExactKeys(value, ["id", "language"]) && value.id === "tinyasr" && TINYASR_LANGUAGES.includes(value.language);
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
 function checkRuntimeRequest(runtime) {
@@ -132,14 +137,16 @@ function parseStart(message) {
 	}
 	if (isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
 	if (isMicrophoneId(message?.microphone)) baseKeys.push("microphone");
+	if (isEngine(message?.engine)) baseKeys.push("engine");
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
 	if (!hasExactKeys(model, ["root", "files"]) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
 	checkRuntimeRequest(runtime);
-	if (!hasExactKeys(model.files, MODEL_ROLES)) fail("invalid-request");
-	for (const role of MODEL_ROLES) {
+	const roles = message.engine ? TINYASR_ROLES : MODEL_ROLES;
+	if (!hasExactKeys(model.files, roles)) fail("invalid-request");
+	for (const role of roles) {
 		const file = model.files[role];
 		const valid = hasExactKeys(file, ["name", "size", "sha256"]) && isSafeRelative(file.name) && !file.name.includes("/") && isInteger(file.size, 1, Number.MAX_SAFE_INTEGER) && /^[0-9a-f]{64}$/.test(file.sha256);
 		if (!valid) fail("invalid-request");
@@ -199,14 +206,12 @@ async function validateRuntime(runtime, uid, extraFiles = []) {
 
 async function validateModel(model, uid, openRead, signal) {
 	const files = await readTree(model.root, uid, "model-invalid");
-	for (const role of MODEL_ROLES) {
-		const pin = model.files[role];
+	for (const pin of Object.values(model.files)) {
 		if (files.get(pin.name)?.size !== pin.size) fail("model-invalid");
 	}
 	// The digests are checked on every session: the marker only records sizes.
-	for (const role of MODEL_ROLES) {
+	for (const pin of Object.values(model.files)) {
 		if (signal.aborted) fail("model-invalid");
-		const pin = model.files[role];
 		const digest = await sha256(openRead, path.join(model.root, pin.name), signal).catch(() => fail("model-invalid"));
 		if (digest !== pin.sha256) fail("model-invalid");
 	}
@@ -384,6 +389,8 @@ class MonoRecorder {
 // Converts to 16 kHz. Downsampling averages each output sample's input window,
 // a box filter that keeps most aliasing out of the speech band; upsampling
 // interpolates linearly.
+const greatestDivisor = (a, b) => (b === 0 ? a : greatestDivisor(b, a % b));
+
 function resample(input, fromRate) {
 	if (fromRate === TARGET_RATE) return input;
 	const step = fromRate / TARGET_RATE;
@@ -415,6 +422,8 @@ class WorkerSession {
 		// Set once closing the stream failed, so its device may still be open.
 		this.closeFailed = false;
 		this.recorder = undefined;
+		// The streaming engine may be fed: its model verified.
+		this.streaming = false;
 		this.request = undefined;
 		// Settles once every model digest matched; rejects with model-invalid.
 		this.modelVerified = undefined;
@@ -433,6 +442,9 @@ class WorkerSession {
 		this.lastLevel = 0;
 		// Final text of the segments already decoded and released.
 		this.settledText = "";
+		// Streaming engine: the text of its open session, if one is open.
+		this.streamText = undefined;
+		this.lastPartial = "";
 	}
 
 
@@ -508,8 +520,9 @@ class WorkerSession {
 				JSON.stringify(request.runtime) !== JSON.stringify(previous.runtime) ||
 				JSON.stringify(request.model) !== JSON.stringify(previous.model)) fail("invalid-request");
 			// Both decode paths still await this take's model verification. The
-			// recognizer is built for one vocabulary; another one loads it again.
-			if (JSON.stringify(request.vocabulary) === JSON.stringify(previous.vocabulary)) this.recognizer = this.warm.recognizer;
+			// recognizer is built for one vocabulary; another one loads it again. The
+			// streaming engine takes the vocabulary with each session.
+			if (request.engine || JSON.stringify(request.vocabulary) === JSON.stringify(previous.vocabulary)) this.recognizer = this.warm.recognizer;
 			this.warm = undefined;
 		}
 		this.request = request;
@@ -545,6 +558,9 @@ class WorkerSession {
 		const { request } = this;
 		let scratch;
 		const fromModel = (role) => path.join(request.model.root, request.model.files[role].name);
+		if (request.engine) {
+			return this.io.loadTinyAsr({ recognizer: fromModel("recognizer"), vad: fromModel("vad") }).catch(() => fail("model-load"));
+		}
 		let asr;
 		try {
 			asr = this.io.loadModule(this.fromRuntime(SHERPA_ENTRY));
@@ -632,9 +648,80 @@ class WorkerSession {
 		this.send({ type: "recording" });
 		if (this.testing) return;
 		this.verifyModel();
-		if (this.partials) {
+		if (this.request.engine) {
+			this.modelVerified.then(() => {
+				this.streaming = true;
+				this.pump();
+			}).catch(() => {});
+		} else if (this.partials) {
 			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
 		}
+	}
+
+	// Streaming engine: gives it the audio captured so far, one pass at a time.
+	// Audio waits in the recorder while the engine is busy or still loading.
+	pump() {
+		if (!this.streaming || this.livePass || this.state !== "recording") return;
+		this.livePass = this.feed(false)
+			.catch((error) => this.fail(error))
+			.finally(() => {
+				this.livePass = undefined;
+			});
+	}
+
+	// Feeds up to a second at a time, in pieces that resample to whole samples so
+	// that joining them is seamless. A gap ends the engine's session, so words on
+	// both sides are never joined. `last` also feeds the remainder and settles it.
+	async feed(last) {
+		const { recorder } = this;
+		const { sampleRate } = recorder.config;
+		const unit = sampleRate / greatestDivisor(sampleRate, TARGET_RATE);
+		for (;;) {
+			const gap = recorder.gaps[0];
+			const due = (gap ?? recorder.length) - recorder.released;
+			const most = Math.min(due, sampleRate);
+			const count = most === due && (last || gap !== undefined) ? due : most - (most % unit);
+			if (count === 0 && gap === undefined) break;
+			const samples = resample(recorder.read(count), sampleRate);
+			if (samples.length > 0) {
+				this.recognizer ??= await this.loadRecognizer();
+				if (this.state === "ended") return;
+				if (this.streamText === undefined) await this.recognize((engine) => engine.open(this.request.engine.language, this.request.vocabulary));
+				this.streamText = await this.recognize((engine) => engine.push(samples));
+			}
+			if (this.state === "ended") return;
+			if (recorder.release(count)) {
+				await this.settleStream();
+				this.markGap();
+			}
+			if (last) continue;
+			if (this.state !== "recording") return;
+			this.sendStreamPartial();
+		}
+		if (last) await this.settleStream();
+	}
+
+	recognize(call) {
+		return call(this.recognizer).catch(() => fail("decode"));
+	}
+
+	async settleStream() {
+		if (this.streamText === undefined) return;
+		const text = await this.recognize((engine) => engine.finish());
+		this.streamText = undefined;
+		this.settledText = this.withSettled(text);
+	}
+
+	sendStreamPartial() {
+		const text = this.withSettled(this.streamText ?? "");
+		if (!this.partials || !text || text === this.lastPartial) return;
+		this.lastPartial = text;
+		this.send({ type: "partial", text });
+	}
+
+	// One mark per gap, in place of the punctuation the model put at the cut.
+	markGap() {
+		this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
 	}
 
 	// Decodes at most one segment of audio. Only called once the model verified,
@@ -669,9 +756,8 @@ class WorkerSession {
 		const text = await this.decode(segment);
 		if (this.state === "ended") return false;
 		this.settledText = this.withSettled(text);
-		// One mark per gap, in place of the punctuation the model put at the cut.
 		if (recorder.release(segment.length)) {
-			this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
+			this.markGap();
 			// The mark is new text to show, even if only quiet follows.
 			this.lastPartialSamples = Math.min(this.lastPartialSamples, recorder.released - 1);
 		}
@@ -735,6 +821,7 @@ class WorkerSession {
 			void this.transcribe().catch((error) => this.fail(error));
 			return;
 		}
+		this.pump();
 		const { level } = this.recorder.voice;
 		if ((this.partials || this.testing) && level !== this.lastLevel) {
 			this.lastLevel = level;
@@ -758,9 +845,15 @@ class WorkerSession {
 		// segment it settles is not decoded again, and one it fails is still due.
 		await this.livePass;
 		if (this.state !== "transcribing") return;
-		while (await this.settleSegment());
-		if (this.state !== "transcribing") return;
-		const text = this.withSettled(await this.decode(recorder.read(recorder.pending)));
+		let text;
+		if (this.request.engine) {
+			await this.feed(true);
+			text = this.settledText;
+		} else {
+			while (await this.settleSegment());
+			if (this.state !== "transcribing") return;
+			text = this.withSettled(await this.decode(recorder.read(recorder.pending)));
+		}
 		// Dropped audio without a single word around it is still no speech.
 		const wordless = recorder.overflowed && text === GAP_MARK;
 		await this.end({ type: "result", text: wordless ? "" : text, truncated: this.truncated });
@@ -840,6 +933,7 @@ if (require.main === module) {
 		write: (line) => process.stdout.write(line),
 		exit: (code) => process.stdout.write("", () => process.exit(code)),
 		loadModule: (file) => require(file),
+		loadTinyAsr: (files) => require("./voice-tinyasr.cjs").createTinyAsr(files),
 		platform: process.platform,
 		kernelRelease: release(),
 		arch: process.arch,

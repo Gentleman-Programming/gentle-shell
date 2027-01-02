@@ -5,6 +5,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import gentleVoice from "../extensions/gentle-voice.ts";
+import type { VoiceEngine } from "../lib/voice-artifacts.ts";
 import { VoiceInstallError, type VoiceInstallProgress, type VoiceInstallResult } from "../lib/voice-install.ts";
 import { VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-settings.ts";
 import { VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
@@ -851,4 +852,76 @@ test("a hold right after a word keeps one space before the pasted transcript", a
 	await until(() => session.calls.includes("stop"));
 	session.result.resolve({ text: "there", truncated: false });
 	await until(() => ui.editor() === "draft: hi there");
+});
+
+test("the menu switches the speech engine, and the download that follows is that engine's", async () => {
+	let engine: VoiceEngine = { id: "parakeet" };
+	// Another session changes the engine while the runtime downloads.
+	const h = harness({ install: async (kind) => {
+		if (kind === "runtime") engine = { id: "parakeet" };
+		return { kind, path: VOICE_HOME, alreadyInstalled: false };
+	} });
+	Object.assign(h.deps.settings!, { readEngine: () => engine, writeEngine: (next: VoiceEngine) => { engine = next; } });
+	const ui = fakeContext({ select: (_title, options) => options.find((option) => /^Speech engine: Parakeet$|TinyASR · Spanish/.test(option)) });
+	const pi = register(h);
+	await run(pi, ui);
+	assert.deepEqual(engine, { id: "tinyasr", language: "es" });
+	assert.equal(ui.selects[1]!.options.length, 5);
+	assert.match(ui.notices.at(-1)!.message, /TinyASR, Spanish/);
+	assert.deepEqual(h.installs, []);
+	const next = fakeContext({ select: pick(/download/i), confirm: () => true });
+	await run(pi, next);
+	assert.equal(h.installs.at(-1)!.options.engine, "tinyasr", "the confirmed engine is downloaded");
+	assert.match(JSON.stringify(next.confirms), /TinyASR English, Spanish, Italian and Portuguese model from Hugging Face: 34 MB/);
+	assert.ok(next.selects[0]!.options.includes("Speech engine: TinyASR, Spanish"));
+});
+
+// Parakeet is installed and TinyASR is not; the test changes the engine from outside the menu.
+function engineHarness(engine: VoiceEngine) {
+	const h = harness({ installed: true, pushToTalk: true });
+	const store = { engine, gate: Promise.resolve() };
+	h.deps.settings!.readEngine = () => store.engine;
+	h.deps.readStatus = async (target) => {
+		h.calls.push(`status:${target}`);
+		const state = store.engine.id === "parakeet" ? "installed" : "missing";
+		await store.gate;
+		return { voiceHome: VOICE_HOME, model: { kind: "model", state, path: VOICE_HOME }, runtime: { kind: "runtime", state: "installed", path: VOICE_HOME } };
+	};
+	return { h, store };
+}
+
+test("a hold checks the install again when the engine changed elsewhere", async () => {
+	const { h, store } = engineHarness({ id: "parakeet" });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	const session = await holdUntilRecording(h, ui);
+	h.clock.advance(RELEASE);
+	await until(() => session.calls.includes("stop"));
+	session.result.resolve({ text: "hola", truncated: false });
+	await until(() => ui.events.some((event) => event.startsWith("paste:")));
+	await tick();
+	store.engine = { id: "tinyasr", language: "es" };
+	holdSpace(h, ui, 4);
+	await until(() => ui.notices.length > 0);
+	assert.match(ui.notices.at(-1)!.message, /not installed/);
+	assert.equal(h.sessions.length, 1, "no dictation starts without its model");
+});
+
+test("an install check for the previous engine neither pauses push-to-talk nor counts", async () => {
+	const { h, store } = engineHarness({ id: "tinyasr", language: "es" });
+	let finish!: () => void;
+	store.gate = new Promise((resolve) => { finish = resolve; });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	holdSpace(h, ui, 4);
+	await until(() => h.calls.some((call) => call.startsWith("status:")));
+	store.engine = { id: "parakeet" };
+	finish();
+	await tick();
+	assert.deepEqual(ui.notices, []);
+	h.clock.advance(RELEASE);
+	h.calls.length = 0;
+	await holdUntilRecording(h, ui);
 });

@@ -1,12 +1,12 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, type Component, type TUI } from "@earendil-works/pi-tui";
 import { withOverlayRepaint } from "./overlay-repaint.ts";
-import { PARAKEET_MODEL_MANIFEST, VOICE_NOTICES, voiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
+import { TINYASR_LANGUAGES, VOICE_ENGINE_MODELS, VOICE_NOTICES, voiceModelBytes, voiceRuntimeManifest, type TinyAsrLanguage, type VoiceEngine, type VoiceTarget } from "./voice-artifacts.ts";
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallError, type VoiceComponentStatus, type VoiceInstallErrorCode, type VoiceInstallProgress, type VoiceInstallResult } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
 import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
-import { readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoicePushToTalk, readVoiceVocabulary, writeVoicePushToTalk } from "./voice-settings.ts";
+import { readVoiceEngine, readVoiceMaxRecordingMinutes, readVoiceMicrophone, readVoicePushToTalk, readVoiceVocabulary, updateVoiceSettings, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
 
 // /gentle:voice (S1-S3): the only entry point to optional local dictation. It
@@ -43,14 +43,18 @@ interface VoiceInstallRequest {
 	onProgress(progress: VoiceInstallProgress): void;
 }
 
+interface VoiceModelRequest extends VoiceInstallRequest {
+	engine: VoiceEngine["id"];
+}
+
 export interface VoiceCommandDeps {
 	env?: NodeJS.ProcessEnv;
 	probe?: () => VoicePlatformProbe;
 	readStatus?: (target: VoiceTarget) => Promise<VoiceStatusSnapshot>;
 	installRuntime?: (options: VoiceInstallRequest & { target: VoiceTarget }) => Promise<VoiceInstallResult>;
-	installModel?: (options: VoiceInstallRequest) => Promise<VoiceInstallResult>;
+	installModel?: (options: VoiceModelRequest) => Promise<VoiceInstallResult>;
 	createSession?: (options: { target: VoiceTarget; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
-	settings?: { read(): boolean; write(enabled: boolean): void; readMaxRecordingMinutes?(): number | undefined };
+	settings?: { read(): boolean; write(enabled: boolean): void; readMaxRecordingMinutes?(): number | undefined; readEngine?(): VoiceEngine; writeEngine?(engine: VoiceEngine): void };
 	pushToTalk?: PushToTalkOptions;
 }
 
@@ -188,8 +192,17 @@ const PREREQUISITE_ACTIONS: Partial<Record<string, string>> = {
 };
 
 const runtimeBytes = (target: VoiceTarget) => voiceRuntimeManifest(target).packages.reduce((sum, pkg) => sum + pkg.size, 0);
-const modelBytes = () => PARAKEET_MODEL_MANIFEST.files.reduce((sum, file) => sum + file.size, 0);
 const megabytes = (bytes: number) => `${Math.max(1, Math.round(bytes / MB))} MB`;
+
+const LANGUAGE_NAMES: Record<TinyAsrLanguage, string> = { en: "English", es: "Spanish", it: "Italian", pt: "Portuguese" };
+const MODEL_NAMES = { parakeet: "Parakeet TDT 0.6B v3 int8", tinyasr: "TinyASR English, Spanish, Italian and Portuguese" } as const;
+const engineName = (engine: VoiceEngine) => (engine.id === "tinyasr" ? `TinyASR, ${LANGUAGE_NAMES[engine.language]}` : "Parakeet");
+
+// What each choice of the engine menu saves.
+const ENGINE_CHOICES = new Map<string, VoiceEngine>([
+	[`Parakeet · 25 languages, most accurate (${megabytes(voiceModelBytes("parakeet"))})`, { id: "parakeet" }],
+	...TINYASR_LANGUAGES.map((language): [string, VoiceEngine] => [`TinyASR · ${LANGUAGE_NAMES[language]}, light (${megabytes(voiceModelBytes("tinyasr"))})`, { id: "tinyasr", language }]),
+]);
 
 function noticeLines(): string[] {
 	return VOICE_NOTICES.flatMap((notice) => [`- ${notice.attribution ?? `${notice.component}: ${notice.license}.`} Source: ${notice.source}`, ...(notice.unresolved ? [`  ${notice.unresolved}`] : [])]);
@@ -202,11 +215,12 @@ function limitationLines(diagnosis: VoicePlatformDiagnosis, platform: string): s
 
 const describe = (status: VoiceComponentStatus | undefined) => (!status ? "unknown" : status.state === "invalid" && status.reason ? `invalid (${status.reason})` : status.state);
 
-function statusReport(target: VoiceTarget, diagnosis: VoicePlatformDiagnosis, status: VoiceStatusSnapshot, platform: string): string {
+function statusReport(target: VoiceTarget, diagnosis: VoicePlatformDiagnosis, status: VoiceStatusSnapshot, platform: string, engine: VoiceEngine): string {
 	return [
 		"Voice dictation status",
 		`Target: ${target} (${diagnosis.support})`,
 		`Voice home: ${status.voiceHome}`,
+		`Engine: ${engineName(engine)}`,
 		`Model: ${describe(status.model)}`,
 		`Runtime: ${describe(status.runtime)}`,
 		"Limitations:",
@@ -260,17 +274,20 @@ interface Run {
 export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = {}): void {
 	const env = deps.env ?? process.env;
 	const probe = deps.probe ?? readVoicePlatformProbe;
-	const readStatus = deps.readStatus ?? ((target) => readVoiceStatus({ env, target }));
+	const readStatus = deps.readStatus ?? ((target) => readVoiceStatus({ env, target, model: VOICE_ENGINE_MODELS[readEngine().id] }));
 	// Production always installs and runs the pinned manifests: no manifest or
 	// fetch override is ever passed from here.
 	const installRuntime = deps.installRuntime ?? (({ target, signal, onProgress }) => installVoiceRuntime({ env, target, signal, onProgress }));
-	const installModel = deps.installModel ?? (({ signal, onProgress }) => installVoiceModel({ env, signal, onProgress }));
-	const createSession = deps.createSession ?? ((options) => createVoiceSession({ env, vocabulary: () => readVoiceVocabulary({ env }), microphone: () => readVoiceMicrophone({ env })?.id, ...options }));
+	const installModel = deps.installModel ?? (({ engine, signal, onProgress }) => installVoiceModel({ env, signal, onProgress, manifest: VOICE_ENGINE_MODELS[engine] }));
+	const createSession = deps.createSession ?? ((options) => createVoiceSession({ env, engine: readEngine(), vocabulary: () => readVoiceVocabulary({ env }), microphone: () => readVoiceMicrophone({ env })?.id, ...options }));
 	const settings = deps.settings ?? {
 		read: () => readVoicePushToTalk({ env }),
 		write: (enabled: boolean) => { writeVoicePushToTalk(enabled, { env }); },
 		readMaxRecordingMinutes: () => readVoiceMaxRecordingMinutes({ env }),
+		readEngine: () => readVoiceEngine({ env }),
+		writeEngine: (engine: VoiceEngine) => { updateVoiceSettings({ engine }, { env }); },
 	};
+	const readEngine = (): VoiceEngine => settings.readEngine?.() ?? { id: "parakeet" };
 	const resolveRecordingLimit = (): number => {
 		const minutes = settings.readMaxRecordingMinutes?.();
 		return minutes === undefined ? VOICE_SESSION_DEFAULTS.maxRecordingMs : minutes * 60_000;
@@ -316,35 +333,53 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			return;
 		}
 		const target = diagnosis.target;
+		const engine = readEngine();
 		const status = await readStatus(target);
 		if (!live()) return;
 		const runtimeMissing = status.runtime?.state !== "installed";
 		const modelMissing = status.model.state !== "installed";
-		const pending = (runtimeMissing ? runtimeBytes(target) : 0) + (modelMissing ? modelBytes() : 0);
+		const pending = (runtimeMissing ? runtimeBytes(target) : 0) + (modelMissing ? voiceModelBytes(engine.id) : 0);
 		const download = `Download voice dictation (about ${megabytes(pending)})`;
 		const ready = !runtimeMissing && !modelMissing;
-		if (ready) installed = { target, platform: platform.platform };
+		if (ready) installed = { target, platform: platform.platform, engine: engine.id };
 		else if (installed !== "checking") installed = undefined;
 		// Enable is offered only once voice is installed; Disable whenever it is on.
 		const pushToTalk = readToggle();
 		const toggle = pushToTalk ? [DISABLE_PUSH_TO_TALK] : ready ? [ENABLE_PUSH_TO_TALK] : [];
-		const choice = await ctx.ui.select(ready ? "Voice dictation · ready" : "Voice dictation · not installed", ready ? [START, ...toggle, STATUS] : [download, ...toggle, STATUS]);
+		const changeEngine = `Speech engine: ${engineName(engine)}`;
+		const choice = await ctx.ui.select(ready ? "Voice dictation · ready" : "Voice dictation · not installed", [ready ? START : download, ...toggle, changeEngine, STATUS]);
 		if (!live() || !choice) return;
-		if (choice === STATUS) say(statusReport(target, diagnosis, status, platform.platform), "info");
+		if (choice === STATUS) say(statusReport(target, diagnosis, status, platform.platform, engine), "info");
 		else if (choice === DISABLE_PUSH_TO_TALK || choice === ENABLE_PUSH_TO_TALK) setPushToTalk(ctx, choice === ENABLE_PUSH_TO_TALK, say);
-		else if (choice === download) await install(ctx, run, { target, diagnosis, status, platform: platform.platform, runtimeMissing, modelMissing }, say);
+		else if (choice === changeEngine) await chooseEngine(ctx, live, say);
+		else if (choice === download) await install(ctx, run, { target, diagnosis, status, platform: platform.platform, runtimeMissing, modelMissing, engine: engine.id }, say);
 		else if (choice === START) await dictate(ctx, run, target, platform.platform, say);
+	};
+
+	const chooseEngine = async (ctx: ExtensionCommandContext, live: () => boolean, say: Say): Promise<void> => {
+		const choice = await ctx.ui.select("Speech engine", [...ENGINE_CHOICES.keys()]);
+		const engine = choice === undefined ? undefined : ENGINE_CHOICES.get(choice);
+		if (!live() || !engine) return;
+		try {
+			settings.writeEngine?.(engine);
+		} catch {
+			say("The speech engine could not be saved.", "error");
+			return;
+		}
+		// The next hold checks that this engine's model is installed.
+		installed = undefined;
+		say(`Speech engine: ${engineName(engine)}. Run /gentle:voice to dictate, or to download it first.`, "info");
 	};
 
 	const install = async (
 		ctx: ExtensionCommandContext,
 		run: Run,
-		plan: { target: VoiceTarget; diagnosis: VoicePlatformDiagnosis; status: VoiceStatusSnapshot; platform: string; runtimeMissing: boolean; modelMissing: boolean },
+		plan: { target: VoiceTarget; diagnosis: VoicePlatformDiagnosis; status: VoiceStatusSnapshot; platform: string; runtimeMissing: boolean; modelMissing: boolean; engine: VoiceEngine["id"] },
 		say: (message: string, type: "info" | "warning" | "error") => void,
 	): Promise<void> => {
 		const items = [
 			...(plan.runtimeMissing ? [`- Voice runtime for ${plan.target} (sherpa-onnx, node-cpal) from the npm registry: ${megabytes(runtimeBytes(plan.target))}`] : []),
-			...(plan.modelMissing ? [`- Parakeet TDT 0.6B v3 int8 model from Hugging Face: ${megabytes(modelBytes())}`] : []),
+			...(plan.modelMissing ? [`- ${MODEL_NAMES[plan.engine]} model from Hugging Face: ${megabytes(voiceModelBytes(plan.engine))}`] : []),
 		];
 		const message = [
 			`Downloads into ${plan.status.voiceHome}:`,
@@ -367,7 +402,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		let failure: unknown;
 		try {
 			if (plan.runtimeMissing) await installRuntime({ target: plan.target, signal: controller.signal, onProgress });
-			if (plan.modelMissing && !controller.signal.aborted) await installModel({ signal: controller.signal, onProgress });
+			if (plan.modelMissing && !controller.signal.aborted) await installModel({ engine: plan.engine, signal: controller.signal, onProgress });
 		} catch (error) {
 			failure = error;
 		} finally {
@@ -379,7 +414,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		else {
 			// Push-to-talk is turned on by a successful download (assumption in
 			// the task document); the menu turns it off again.
-			installed = { target: plan.target, platform: plan.platform };
+			installed = { target: plan.target, platform: plan.platform, engine: plan.engine };
 			let enabled = false;
 			try {
 				if (run.generation === generation) {
@@ -434,8 +469,9 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	}
 	let armed: Armed | undefined;
 	// Learned at the first hold or from the command: a target once voice is
-	// known to be installed, "checking" while the lazy check runs.
-	let installed: { target: VoiceTarget; platform: string } | "checking" | undefined;
+	// known to be installed, "checking" while the lazy check runs. It counts only
+	// for its engine, which the desktop app or another session can change.
+	let installed: { target: VoiceTarget; platform: string; engine: VoiceEngine["id"] } | "checking" | undefined;
 
 	const readToggle = (): boolean => {
 		try {
@@ -483,26 +519,28 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	// meanwhile. A missing install disarms push-to-talk until it is re-enabled.
 	const checkInstalled = async (current: Armed): Promise<void> => {
 		const checkGeneration = generation;
-		let found: { target: VoiceTarget; platform: string } | undefined;
+		const engine = readEngine().id;
+		let found: typeof installed;
 		try {
 			const platform = probe();
 			const diagnosis = diagnoseVoicePlatform(platform);
 			if (diagnosis.support !== "unsupported" && diagnosis.target) {
 				const status = await readStatus(diagnosis.target);
-				if (status.runtime?.state === "installed" && status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform };
+				if (status.runtime?.state === "installed" && status.model.state === "installed") found = { target: diagnosis.target, platform: platform.platform, engine };
 			}
 		} catch {
 			/* an unreadable install counts as not installed */
 		}
-		if (installed === "checking") installed = found;
-		if (checkGeneration !== generation || armed !== current || found) return;
+		const changed = readEngine().id !== engine;
+		if (installed === "checking") installed = changed ? undefined : found;
+		if (checkGeneration !== generation || armed !== current || found || changed) return;
 		disarm();
 		current.ctx.ui.notify("Push-to-talk is paused: voice dictation is not installed. Run /gentle:voice to download it.", "warning");
 	};
 
 	const startHold = (current: Armed): boolean => {
 		if (armed !== current || active) return false;
-		if (installed === undefined) {
+		if (installed === undefined || (installed !== "checking" && installed.engine !== readEngine().id)) {
 			installed = "checking";
 			void checkInstalled(current);
 			return false;
@@ -569,7 +607,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	};
 
 	pi.registerCommand(VOICE_COMMAND_NAME, {
-		description: "Local voice dictation with Parakeet: download it once, then record and insert the transcript into the draft (never sent).",
+		description: "Local voice dictation with Parakeet or TinyASR: download it once, then record and insert the transcript into the draft (never sent).",
 		handler: async (_args, ctx) => command(ctx),
 	});
 	pi.on("session_start", (_event, ctx) => {

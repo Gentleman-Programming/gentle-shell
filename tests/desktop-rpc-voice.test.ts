@@ -18,6 +18,7 @@ import {
 } from "../lib/desktop-rpc-voice.ts";
 import { DESKTOP_RPC_SCHEMA, type DesktopRpcOutcome } from "../lib/desktop-rpc.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
+import { PARAKEET_MODEL_MANIFEST, TINYASR_MODEL_MANIFEST } from "../lib/voice-artifacts.ts";
 import { VoiceSessionError, type VoiceSession, type VoiceSessionOptions, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
 import type { VoiceInstallProgress, VoiceInstallResult } from "../lib/voice-install.ts";
 
@@ -41,7 +42,7 @@ class FakeSession {
 		this.options = options;
 	}
 
-	canResume(): boolean { return this.state === "finished"; }
+	canResume(_target: unknown, engine: unknown): boolean { return this.state === "finished" && JSON.stringify(engine) === JSON.stringify(this.options.engine); }
 
 	async startDesktop(): Promise<void> {
 		this.starts += 1;
@@ -743,7 +744,18 @@ function fakeTest() {
 test("voice_settings answers at once and the microphones follow in an event", async (t) => {
 	const listing = deferred<typeof MICROPHONES>();
 	const fixture = makeFixture({ installed: true, env: configHome(t), listMicrophones: () => listing.promise });
-	assert.deepEqual(okData(await call(fixture, "voice_settings")), { installed: true, microphone: null, microphones: null, vocabulary: [], vocabulary_limit: 100 });
+	assert.deepEqual(okData(await call(fixture, "voice_settings")), {
+		installed: true,
+		microphone: null,
+		microphones: null,
+		vocabulary: [],
+		vocabulary_limit: 100,
+		engine: { id: "parakeet" },
+		engines: [
+			{ id: "parakeet", model_installed: true, download_bytes: 670478772, languages: null },
+			{ id: "tinyasr", model_installed: true, download_bytes: 34138702, languages: ["en", "es", "it", "pt"] },
+		],
+	});
 	assert.deepEqual(microphoneUpdates(fixture), []);
 	listing.resolve(MICROPHONES);
 	await settle();
@@ -785,10 +797,92 @@ test("voice_set_settings saves one setting, answers with the saved ones and dict
 
 test("voice_set_settings refuses anything it cannot save as asked", async (t) => {
 	const fixture = makeFixture({ installed: true, env: configHome(t) });
-	for (const params of [{}, { other: 1 }, { vocabulary: "engram" }, { vocabulary: ["a/b"] }, { vocabulary: [" engram"] }, { vocabulary: ["engram", "engram"] }, { vocabulary: Array.from({ length: 101 }, (_, i) => `w${i}`) }, { microphone: "webcam" }, { microphone: { id: "", name: "x" } }, { vocabulary: [], microphone: null }]) {
+	for (const params of [{}, { other: 1 }, { vocabulary: "engram" }, { vocabulary: ["a/b"] }, { vocabulary: [" engram"] }, { vocabulary: ["engram", "engram"] }, { engine: null }, { engine: { id: "whisper" } }, { engine: { id: "tinyasr" } }, { engine: { id: "tinyasr", language: "fr" } }, { engine: { id: "parakeet", language: "es" } }, { engine: { id: "parakeet" }, vocabulary: [] }, { vocabulary: Array.from({ length: 101 }, (_, i) => `w${i}`) }, { microphone: "webcam" }, { microphone: { id: "", name: "x" } }, { vocabulary: [], microphone: null }]) {
 		assert.equal(errorCode(await fixture.bridge.handle("voice_set_settings", params)), INVALID_VOICE_PARAMS.code, JSON.stringify(params));
 	}
 	assert.deepEqual(okData(await call(fixture, "voice_settings")).vocabulary, []);
+});
+
+test("the chosen engine is the one checked, installed and dictated with, and never reuses the other's worker", async (t) => {
+	const env = configHome(t);
+	const checked: Array<string | undefined> = [];
+	const manifests: Array<string | undefined> = [];
+	const sessions: FakeSession[] = [];
+	let tinyInstalled = false;
+	let gate = Promise.resolve();
+	const component = (kind: "model" | "runtime", installed: boolean) => ({ kind, state: installed ? "installed" as const : "missing" as const, path: "/voice" });
+	const bridge = new DesktopVoiceBridge({
+		probe: () => ({ platform: "win32", arch: "x64" }),
+		voiceHome: "/voice",
+		env,
+		listMicrophones: async () => [],
+		readStatus: async (options) => {
+			checked.push(options?.model?.id);
+			await gate;
+			return { voiceHome: "/voice", model: component("model", options?.model === PARAKEET_MODEL_MANIFEST || tinyInstalled), runtime: component("runtime", true) };
+		},
+		installRuntime: async () => ({ kind: "runtime", path: "/voice", alreadyInstalled: true }),
+		installModel: async (options) => { manifests.push(options?.manifest?.id); tinyInstalled = true; return { kind: "model", path: "/voice", alreadyInstalled: false }; },
+		createSession: (options) => { const session = new FakeSession(options); sessions.push(session); return session as unknown as VoiceSession; },
+	});
+	bridge.attach({} as ExtensionContext);
+	bridge.wire(() => {});
+	const ask = (method: string, params: Record<string, unknown> = {}) => bridge.handle(method, params);
+	const take = async () => { okData(await ask("voice_start")); await settle(); okData(await ask("voice_stop")); await settle(); };
+
+	await take();
+	const saved = okData(await ask("voice_set_settings", { engine: { id: "tinyasr", language: "es" } }));
+	assert.deepEqual([saved.installed, saved.engine], [false, { id: "tinyasr", language: "es" }]);
+	assert.deepEqual((saved.engines as Array<{ id: string; model_installed: boolean }>).map((engine) => [engine.id, engine.model_installed]), [["parakeet", true], ["tinyasr", false]]);
+	assert.equal(errorCode(await ask("voice_start")), "not_installed");
+	okData(await ask("voice_install"));
+	assert.equal(errorCode(await ask("voice_set_settings", { engine: { id: "parakeet" } })), "already_installing");
+	await settle();
+	assert.deepEqual(manifests, [TINYASR_MODEL_MANIFEST.id]);
+	await take();
+	okData(await ask("voice_set_settings", { engine: { id: "parakeet" } }));
+	await take();
+	assert.deepEqual(sessions.map((session) => session.options.engine), [{ id: "parakeet" }, { id: "tinyasr", language: "es" }, { id: "parakeet" }]);
+	assert.equal(sessions[1]!.cancels, 1);
+
+	// A recording proves only its own engine's install.
+	tinyInstalled = false;
+	okData(await ask("voice_start"));
+	await settle();
+	assert.equal(okData(await ask("voice_status")).installed, true);
+	okData(await ask("voice_set_settings", { engine: { id: "tinyasr", language: "es" } }));
+	assert.deepEqual([okData(await ask("voice_status")).installed, okData(await ask("voice_status")).recording], [false, true]);
+	okData(await ask("voice_install"));
+	await settle();
+	assert.equal(okData(await ask("voice_status")).installed, true);
+
+	// An install is for the engine it checked, even if another is chosen meanwhile.
+	tinyInstalled = false;
+	const check = deferred<void>();
+	gate = check.promise;
+	const install = ask("voice_install");
+	await settle();
+	gate = Promise.resolve();
+	okData(await ask("voice_set_settings", { engine: { id: "parakeet" } }));
+	check.resolve();
+	okData(await install);
+	await settle();
+	assert.deepEqual(manifests, Array(3).fill(TINYASR_MODEL_MANIFEST.id));
+	bridge.reset();
+});
+
+test("a take uses the engine whose install was checked, even if another is chosen meanwhile", async (t) => {
+	const check = deferred<void>();
+	let reads = 0;
+	const fixture = makeFixture({ installed: true, env: configHome(t), beforeRead: () => ++reads === 1 ? check.promise : undefined });
+	const start = call(fixture, "voice_start");
+	await settle();
+	assert.equal(reads, 1);
+	okData(await fixture.bridge.handle("voice_set_settings", { engine: { id: "tinyasr", language: "es" } }));
+	check.resolve();
+	okData(await start);
+	assert.deepEqual(fixture.sessions.map((session) => session.options.engine), [{ id: "parakeet" }]);
+	fixture.bridge.reset();
 });
 
 test("a microphone test opens the chosen one, reports its level and closes on stop", async (t) => {

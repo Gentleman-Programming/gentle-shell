@@ -160,9 +160,9 @@ export async function readVoiceComponentStatus(options: { voiceHome: string; kin
 	return { kind, state: "installed", path };
 }
 
-export async function readVoiceStatus(options: { voiceHome?: string; env?: NodeJS.ProcessEnv; target?: VoiceTarget } = {}): Promise<{ voiceHome: string; model: VoiceComponentStatus; runtime?: VoiceComponentStatus }> {
+export async function readVoiceStatus(options: { voiceHome?: string; env?: NodeJS.ProcessEnv; target?: VoiceTarget; model?: VoiceModelManifest } = {}): Promise<{ voiceHome: string; model: VoiceComponentStatus; runtime?: VoiceComponentStatus }> {
 	const voiceHome = options.voiceHome ?? resolveVoiceHome(options.env);
-	const model = await readVoiceComponentStatus({ voiceHome, kind: "model", manifest: PARAKEET_MODEL_MANIFEST });
+	const model = await readVoiceComponentStatus({ voiceHome, kind: "model", manifest: options.model ?? PARAKEET_MODEL_MANIFEST });
 	if (!options.target || !VOICE_TARGETS.includes(options.target)) return { voiceHome, model };
 	const runtime = await readVoiceComponentStatus({ voiceHome, kind: "runtime", manifest: voiceRuntimeManifest(options.target) });
 	return { voiceHome, model, runtime };

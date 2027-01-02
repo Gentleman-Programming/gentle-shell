@@ -2,6 +2,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isChildSession } from "../lib/child-session.ts";
 import { resolveTpsSettings } from "../lib/tps-policy.ts";
+import { formatTpsSummary } from "../lib/tps-summary.ts";
 
 function isAssistantMessage(message: unknown): message is AssistantMessage {
 	if (!message || typeof message !== "object") return false;
@@ -23,7 +24,8 @@ export default function (pi: ExtensionAPI) {
 		agentStartMs = null;
 		if (!ctx.hasUI || startMs === null) return;
 
-		const elapsedMs = Date.now() - startMs;
+		const finishedAtMs = Date.now();
+		const elapsedMs = finishedAtMs - startMs;
 		if (elapsedMs <= 0) return;
 
 		let input = 0;
@@ -45,7 +47,16 @@ export default function (pi: ExtensionAPI) {
 
 		const elapsedSeconds = elapsedMs / 1000;
 		const tokensPerSecond = output / elapsedSeconds;
-		const message = `TPS ${tokensPerSecond.toFixed(1)} tok/s. out ${output.toLocaleString()}, in ${input.toLocaleString()}, cache r/w ${cacheRead.toLocaleString()}/${cacheWrite.toLocaleString()}, total ${totalTokens.toLocaleString()}, ${elapsedSeconds.toFixed(1)}s`;
+		const message = formatTpsSummary({
+			tokensPerSecond,
+			output,
+			input,
+			cacheRead,
+			cacheWrite,
+			totalTokens,
+			elapsedSeconds,
+			finishedAtMs,
+		});
 		// Reread on every run: a /gentle:customize toggle applies from the next run
 		// without a reload. Fail open: missing, malformed or unreadable policy keeps
 		// the notification (today's behavior).

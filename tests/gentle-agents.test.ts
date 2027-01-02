@@ -5001,6 +5001,79 @@ test("an agent outside every profile records its frontmatter as the model source
 	assert.equal(captures[0]!.request.modelSource, "definition");
 });
 
+test("subagent_run applies a launch-local model and thinking override without changing later launches", async t => {
+	const h = fakePi();
+	const runtime = deps();
+	const { ctx } = fakeContext();
+	Object.assign(ctx, { modelRegistry: { find: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true } });
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("override", { agent: "explore", task: "Map", mode: "background", model: "openai/gpt-6-luna", thinking: "minimal" }, undefined, undefined, ctx);
+		await tick();
+		const args = runtime.spawned[0]!;
+		assert.equal(args[args.indexOf("--model") + 1], "openai/gpt-6-luna:minimal");
+		assert.deepEqual(captures[0]!.request.model, { provider: "openai", id: "gpt-6-luna" });
+		assert.equal(captures[0]!.request.thinking, "minimal");
+		assert.equal(captures[0]!.request.modelSource, "launch");
+		assert.equal(captures[0]!.record.modelSource, "launch");
+		await h.tools.get("subagent_run")!.execute("plain", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.deepEqual(captures[1]!.request.model, { provider: "openai-codex", id: "gpt-5.6-terra" }, "the profile's routing stays untouched after the override");
+		assert.equal(captures[1]!.request.thinking, "low");
+		assert.notEqual(captures[1]!.request.modelSource, "launch");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		await tick();
+	}
+});
+
+test("subagent_run accepts a launch-local thinking override without changing the model", async t => {
+	const h = fakePi();
+	const runtime = deps();
+	const { ctx } = fakeContext();
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("thinking", { agent: "explore", task: "Map", mode: "background", thinking: "xhigh" }, undefined, undefined, ctx);
+		await tick();
+		assert.deepEqual(captures[0]!.request.model, { provider: "openai-codex", id: "gpt-5.6-terra" });
+		assert.equal(captures[0]!.request.thinking, "xhigh");
+		assert.notEqual(captures[0]!.request.modelSource, "launch");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		await tick();
+	}
+});
+
+test("subagent_run rejects invalid launch-local model overrides before queueing a child", async () => {
+	const h = fakePi();
+	const runtime = deps();
+	const { ctx } = fakeContext();
+	let auth = true;
+	Object.assign(ctx, {
+		modelRegistry: {
+			find: (provider: string, id: string) => provider === "openai" && id === "gpt-6-luna" ? { provider, id } : undefined,
+			hasConfiguredAuth: () => auth,
+		},
+	});
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	try {
+		await assert.rejects(h.tools.get("subagent_run")!.execute("format", { agent: "explore", task: "Map", mode: "background", model: "gpt-6-luna" }, undefined, undefined, ctx), /exact provider\/model-id/);
+		await assert.rejects(h.tools.get("subagent_run")!.execute("unknown", { agent: "explore", task: "Map", mode: "background", model: "missing/model" }, undefined, undefined, ctx), /Unknown subagent model/);
+		await assert.rejects(h.tools.get("subagent_run")!.execute("thinking", { agent: "explore", task: "Map", mode: "background", model: "openai/gpt-6-luna", thinking: "extreme" }, undefined, undefined, ctx), /thinking must be one of/);
+		auth = false;
+		await assert.rejects(h.tools.get("subagent_run")!.execute("auth", { agent: "explore", task: "Map", mode: "background", model: "openai/gpt-6-luna" }, undefined, undefined, ctx), /not available with the current credentials/);
+		assert.equal(runtime.children.length, 0);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		await tick();
+	}
+});
+
 test("a follow launch through the globally active profile records profile as the model source", async t => {
 	const captures = captureLaunches(t);
 	const base = pinFixture("source-follow-global");

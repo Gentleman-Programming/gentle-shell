@@ -1,7 +1,8 @@
-import { chmod, constants, link, lstat, mkdir, open, opendir, readdir, realpath, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { chmod, constants, link, lstat, mkdir, open, opendir, readdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
 
 const DIR_MODE = 0o700, FILE_MODE = 0o600, MAX_RECORD_BYTES = 8192, MAX_ENTRIES = 64, MAX_SOCKET_PATH_BYTES = 100;
 // Over-cap debris collection bounds: a presence directory may hold at most
@@ -9,7 +10,11 @@ const DIR_MODE = 0o700, FILE_MODE = 0o600, MAX_RECORD_BYTES = 8192, MAX_ENTRIES 
 // liveness probe gets a short bounded connect attempt. A genuine flood of
 // live listeners stays over the cap and keeps failing busy, unchanged.
 const SWEEP_MAX_FILES = 4096, SWEEP_PROBE_TIMEOUT_MS = 1_000, SWEEP_PROBE_CONCURRENCY = 8;
-const RUNTIME_TMP = "/tmp", RUNTIME_PREFIX = "gentle-pi-", PROFILE_HASH_HEX_LENGTH = 32, SOCKET_NAME_BYTES = 27;
+const RUNTIME_TMP = "/tmp", RUNTIME_PREFIX = "gentle-pi-", RUNTIME_PARENT_FILE = "runtime-parent", RUNTIME_PARENT_LOCK_FILE = `.${RUNTIME_PARENT_FILE}.lock`, PROFILE_HASH_HEX_LENGTH = 32, MIN_PROFILE_HASH_HEX_LENGTH = 16, SOCKET_NAME_BYTES = 27, ANDROID_SYSTEM_UID = 1000;
+const PIN_LOCK_STALE_MS = 5_000, PIN_LOCK_TIMEOUT_MS = 6_000, PIN_LOCK_INITIAL_DELAY_MS = 5, PIN_LOCK_MAX_DELAY_MS = 50, PIN_LOCK_RECLAIM_MAX_GENERATIONS = 16;
+const PIN_LOCK_TOKEN = /^[0-9a-f]{32}$/;
+const PIN_LOCK_BUSY_GUIDANCE = "runtime parent pin is busy; wait for active sessions or remove stale .runtime-parent.lock if no session is starting";
+const SCRATCH_DIR = /^(?:gp|ga)[A-Za-z0-9]{6}$/;
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, TOKEN = /^[A-Za-z0-9_-]{22}$/;
 const PRESENCE_FILE = /^([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.([A-Za-z0-9_-]{22})\.json$/;
 const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -67,19 +72,670 @@ export const isSafeRuntimeParent = (stat: RuntimeParent) => {
 	return (sameUser(stat) && (mode & 0o022) === 0) || (mode & 0o1777) === 0o1777;
 };
 
-export async function runtimeSocketDirectory(agentHome: string) {
+// An ancestor of a runtime parent must not let another unprivileged user rename
+// or replace components along the path: it must be a non-symlink directory owned
+// by the current user or root and either non-shared-writable or sticky. On
+// Android (Termux), /data and /data/data are owned by AID_SYSTEM (1000) with
+// 0771 (system-group writable, non-world-writable), which apps cannot write.
+export const isSafeRuntimeAncestor = (stat: RuntimeParent, platform: NodeJS.Platform = process.platform) => {
+	if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+	const mode = stat.mode & 0o7777;
+	if (sameUser(stat) || stat.uid === 0) return (mode & 0o022) === 0 || (mode & 0o1000) !== 0;
+	if (platform === "android" && stat.uid === ANDROID_SYSTEM_UID) return (mode & 0o002) === 0 || (mode & 0o1000) !== 0;
+	return false;
+};
+
+// Session scratch (extensions/session-scratch.ts) rewrites TMPDIR to a per-session
+// gpXXXXXX directory (and subagent runners nest gaXXXXXX under it), which both
+// splits sessions across different socket roots and eats Unix sun_path budget.
+// Peel those ephemeral scratch segments back to the shared temp root above them.
+function stableRuntimeParent(candidate: string): string {
+	let current = resolve(candidate);
+	while (SCRATCH_DIR.test(basename(current))) {
+		const parent = dirname(current);
+		if (parent === current || parent === "/") break;
+		current = parent;
+	}
+	return current;
+}
+
+// Prefer /tmp so desktop sessions share one socket root regardless of per-session
+// TMPDIR; fall back to TMPDIR and os.tmpdir() only when /tmp is missing or unsafe
+// (e.g. Termux's foreign-owned 0771 /tmp with writable $PREFIX/tmp).
+export function runtimeParentCandidates(env: Readonly<Record<string, string | undefined>> = process.env, fallback: string = tmpdir()): readonly string[] {
+	const seen = new Set<string>(), candidates: string[] = [];
+	for (const candidate of [RUNTIME_TMP, env.TMPDIR, fallback]) {
+		if (!candidate || !isAbsolute(candidate)) continue;
+		const normalized = stableRuntimeParent(candidate);
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		candidates.push(normalized);
+	}
+	return candidates;
+}
+
+async function safeRuntimeParent(candidate: string): Promise<string | undefined> {
+	if (!candidate || !isAbsolute(candidate)) return undefined;
 	try {
-		// macOS resolves /tmp to /private/tmp. This shared parent is not ours: it
-		// must be owner-only writable or a world-writable sticky tmp.
-		const shared = await realpath(RUNTIME_TMP), sharedStat = await lstat(shared);
-		if (!isSafeRuntimeParent(sharedStat)) fail("unsafe_path", "unsafe transport path");
-		const userRoot = join(shared, `${RUNTIME_PREFIX}${uid() ?? "unknown"}`);
-		await privateDirectory(userRoot, true);
-		const profile = createHash("sha256").update(agentHome).digest("hex").slice(0, PROFILE_HASH_HEX_LENGTH);
-		const sockets = join(userRoot, profile);
-		if (Buffer.byteLength(join(sockets, `${"x".repeat(SOCKET_NAME_BYTES - 5)}.sock`)) > MAX_SOCKET_PATH_BYTES) fail("unsafe_path", "unsafe transport path");
-		await privateDirectory(sockets, true);
+		const shared = await realpath(candidate), sharedStat = await lstat(shared);
+		if (!isSafeRuntimeParent(sharedStat)) return undefined;
+		for (let current = dirname(shared), previous = shared; current !== previous; previous = current, current = dirname(current)) {
+			try {
+				if (!isSafeRuntimeAncestor(await lstat(current))) return undefined;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				// Android SELinux can deny getattr on /data or /data/data while allowing
+				// traversal into the app's own sandbox.
+				if (process.platform === "android" && (code === "EACCES" || code === "EPERM")) continue;
+				return undefined;
+			}
+		}
+		return shared;
+	} catch { return undefined; }
+}
+
+export async function selectRuntimeParent(candidates: Iterable<string> = runtimeParentCandidates()): Promise<string> {
+	// macOS resolves /tmp to /private/tmp. Every candidate is validated via
+	// realpath + lstat as either owner-only writable or world-writable sticky tmp,
+	// with every ancestor checked against component replacement.
+	for (const candidate of candidates) {
+		const shared = await safeRuntimeParent(candidate);
+		if (shared) return shared;
+	}
+	fail("unsafe_path", "unsafe transport path");
+}
+
+// Long runtime parents (such as Termux's $PREFIX/tmp) can push a full 32-char
+// profile hash past the conservative 100-byte Unix sun_path bound. Truncate the
+// hash only when needed, keeping at least 16 hex chars (64-bit isolation) so
+// profiles do not collide; skip any parent where even 16 chars cannot fit.
+export function feasibleProfileHashLength(userRoot: string): number | undefined {
+	const fixedBytes = Buffer.byteLength(join(userRoot, "x", `${"x".repeat(SOCKET_NAME_BYTES - 5)}.sock`)) - 1;
+	const length = Math.min(PROFILE_HASH_HEX_LENGTH, MAX_SOCKET_PATH_BYTES - fixedBytes);
+	return length >= MIN_PROFILE_HASH_HEX_LENGTH ? length : undefined;
+}
+
+type SelectedRuntimeParent = Readonly<{ shared: string; userRoot: string; hashLength: number }>;
+type PinFileStat = Readonly<{ dev: number; ino: number }>;
+type PinnedRuntimeParentState =
+	| Readonly<{ status: "missing" }>
+	| Readonly<{ status: "invalid"; stat: PinFileStat }>
+	| Readonly<{ status: "unreadable" }>
+	| Readonly<{ status: "unsafe_profile" }>
+	| Readonly<{ status: "pinned"; path: string; stat: PinFileStat }>;
+type PinLockRecord = Readonly<{ version: 1; token: string; pid: number; createdAt: number }>;
+type PinLockIdentity = Readonly<{ dev: number; ino: number; token: string; pid: number; createdAt: number }>;
+type PinLockState =
+	| Readonly<{ status: "missing" }>
+	| Readonly<{ status: "unsafe" }>
+	| Readonly<{ status: "ambiguous" }>
+	| Readonly<{ status: "owned"; record: PinLockRecord; stat: Readonly<{ dev: number; ino: number; mtimeMs: number }> }>;
+
+export type RuntimeParentResolutionOptions = Readonly<{
+	lockStaleMs?: number;
+	lockTimeoutMs?: number;
+	beforeStaleLockUnlink?: () => Promise<void>;
+	afterReclaimMarkerAcquire?: () => Promise<void>;
+	beforePinPublish?: () => Promise<void>;
+	afterInitialPinRead?: () => Promise<void>;
+	openPinFile?: typeof open;
+	openPinLockFile?: typeof open;
+}>;
+
+function transportRoot(agentHome: string) {
+	return join(resolve(agentHome), "gentle-agents", "transport");
+}
+
+const delay = (ms: number) => new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms));
+
+function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+async function matchesPinStat(pinPath: string, expected: PinFileStat): Promise<boolean> {
+	try {
+		const stat = await lstat(pinPath);
+		return stat.dev === expected.dev && stat.ino === expected.ino;
+	} catch {
+		return false;
+	}
+}
+
+// Read the profile's pinned runtime parent as a JSON string so paths with
+// trailing whitespace or other legal POSIX characters round-trip losslessly.
+// Validate home, gentle-agents, and transport without following symlinks so a
+// symlinked or tampered profile directory can never redirect pin lookup.
+// Distinguish profile-validation failure ("unsafe_profile"), unreadable I/O
+// errors ("unreadable"), and positively invalid pin entries ("invalid") so
+// callers never delete an unreadable pin or break standalone safe-/tmp callers.
+async function readPinnedRuntimeParent(home: string, options?: RuntimeParentResolutionOptions): Promise<PinnedRuntimeParentState> {
+	const gentleAgents = join(home, "gentle-agents");
+	const root = join(gentleAgents, "transport");
+	for (const parent of [home, gentleAgents]) {
+		try {
+			const stat = await lstat(parent);
+			if (stat.isSymbolicLink() || !stat.isDirectory() || !sameUser(stat)) return { status: "unsafe_profile" };
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+			boundary(error);
+		}
+	}
+	try {
+		const rootStat = await lstat(root);
+		if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || !sameUser(rootStat) || (rootStat.mode & 0o777) !== DIR_MODE) {
+			return { status: "unsafe_profile" };
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+		boundary(error);
+	}
+	const pinPath = join(root, RUNTIME_PARENT_FILE);
+	const openFile = options?.openPinFile ?? open;
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	try {
+		handle = await openFile(pinPath, OPEN_FLAGS);
+		const stat = await handle.stat();
+		const pinStat: PinFileStat = { dev: stat.dev, ino: stat.ino };
+		if (!stat.isFile() || !sameUser(stat) || stat.size === 0 || stat.size > MAX_RECORD_BYTES) return { status: "invalid", stat: pinStat };
+		const buffer = Buffer.alloc(MAX_RECORD_BYTES + 1), { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead === 0 || bytesRead > MAX_RECORD_BYTES) return { status: "invalid", stat: pinStat };
+		let value: unknown;
+		try { value = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")); } catch { return { status: "invalid", stat: pinStat }; }
+		if (typeof value !== "string" || !value || !isAbsolute(value) || value.includes("\0")) return { status: "invalid", stat: pinStat };
+		return { status: "pinned", path: value, stat: pinStat };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+		if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO" || code === "EOPNOTSUPP") {
+			try {
+				const entry = await lstat(pinPath);
+				return { status: "invalid", stat: { dev: entry.dev, ino: entry.ino } };
+			} catch (lstatError) {
+				if ((lstatError as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+				return { status: "unreadable" };
+			}
+		}
+		return { status: "unreadable" };
+	} finally { await handle?.close().catch(() => {}); }
+}
+
+async function readPinLock(lockPath: string, openFile: typeof open = open): Promise<PinLockState> {
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	try {
+		handle = await openFile(lockPath, OPEN_FLAGS);
+		const stat = await handle.stat();
+		if (!stat.isFile() || !sameUser(stat)) return { status: "unsafe" };
+		if (stat.size === 0 || stat.size > MAX_RECORD_BYTES) return { status: "ambiguous" };
+		const buffer = Buffer.alloc(MAX_RECORD_BYTES + 1), { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead === 0 || bytesRead > MAX_RECORD_BYTES) return { status: "ambiguous" };
+		let value: unknown;
+		try { value = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")); } catch { return { status: "ambiguous" }; }
+		if (!plainRecord(value)) return { status: "ambiguous" };
+		const keys = Reflect.ownKeys(value);
+		if (keys.length !== 4 || !["version", "token", "pid", "createdAt"].every((key) => keys.includes(key))) return { status: "ambiguous" };
+		if (
+			value.version !== 1
+			|| typeof value.token !== "string" || !PIN_LOCK_TOKEN.test(value.token)
+			|| typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0
+			|| typeof value.createdAt !== "number" || !Number.isSafeInteger(value.createdAt) || value.createdAt < 0
+		) return { status: "ambiguous" };
+		return {
+			status: "owned",
+			record: { version: 1, token: value.token, pid: value.pid, createdAt: value.createdAt },
+			stat: { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs },
+		};
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+		if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO" || code === "EOPNOTSUPP") return { status: "unsafe" };
+		return { status: "ambiguous" };
+	} finally { await handle?.close().catch(() => {}); }
+}
+
+function pinLockIdentity(owned: Extract<PinLockState, { status: "owned" }>): PinLockIdentity {
+	return {
+		dev: owned.stat.dev,
+		ino: owned.stat.ino,
+		token: owned.record.token,
+		pid: owned.record.pid,
+		createdAt: owned.record.createdAt,
+	};
+}
+
+function matchesPinLockIdentity(state: PinLockState, expected: PinLockIdentity): boolean {
+	return state.status === "owned"
+		&& state.stat.dev === expected.dev
+		&& state.stat.ino === expected.ino
+		&& state.record.token === expected.token
+		&& state.record.pid === expected.pid
+		&& state.record.createdAt === expected.createdAt;
+}
+
+async function unlinkVerifiedPinLock(path: string, expected: PinLockIdentity, openFile: typeof open = open): Promise<void> {
+	const current = await readPinLock(path, openFile);
+	if (!matchesPinLockIdentity(current, expected)) return;
+	await unlink(path).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+}
+
+// Remove the reclaimer's own marker. It carries this live PID, so no other
+// starter may remove it, and leaving it behind would block every later start
+// for the profile until this process exits. Verify the full record when it is
+// readable; when the read is only ambiguous (a transient error such as EMFILE,
+// or a damaged record), fall back to fd-free lstat dev/ino identity so the
+// marker is still removed, but never unlink a path whose inode is not ours.
+async function unlinkOwnReclaimMarker(path: string, expected: PinLockIdentity, openFile: typeof open): Promise<void> {
+	const current = await readPinLock(path, openFile);
+	const ours = current.status === "owned"
+		? matchesPinLockIdentity(current, expected)
+		: current.status === "ambiguous" && await matchesPinStat(path, expected);
+	if (!ours) return;
+	await unlink(path).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+}
+
+function reclaimMarkerPath(root: string, lock: Extract<PinLockState, { status: "owned" }>, generation: number): string {
+	const base = join(
+		root,
+		`.${RUNTIME_PARENT_FILE}.reclaim.${lock.stat.dev.toString(36)}.${lock.stat.ino.toString(36)}.${lock.record.token}`,
+	);
+	return generation === 0 ? base : `${base}.${generation}`;
+}
+
+// Coordinate stale-lock unlinking through generation-chained reclaim markers
+// that carry the same structured ownership record as .runtime-parent.lock.
+// A live (including paused) reclaimer keeps exclusion indefinitely — markers
+// are never expired by age alone. If a reclaimer crashes after publishing its
+// marker and before unlinking the dead lock, a later starter verifies the
+// prior reclaimer's PID is dead (ESRCH) and claims the next generation slot
+// atomically via link(), then unlinks the dead lock and cleans up only exact
+// verified marker identities once the dead lock is gone.
+async function tryReclaimDeadLock(
+	root: string,
+	lockPath: string,
+	existing: Extract<PinLockState, { status: "owned" }>,
+	options?: RuntimeParentResolutionOptions,
+): Promise<boolean> {
+	await options?.beforeStaleLockUnlink?.();
+	const openLockFile = options?.openPinLockFile ?? open;
+	const targetLock = pinLockIdentity(existing);
+	const markerToken = randomBytes(16).toString("hex");
+	const markerRecord: PinLockRecord = { version: 1, token: markerToken, pid: process.pid, createdAt: Date.now() };
+	const markerTempPath = join(root, `.${RUNTIME_PARENT_FILE}.reclaim.${markerToken}.tmp`);
+	const deadMarkers: Array<Readonly<{ path: string; identity: PinLockIdentity }>> = [];
+	let acquiredMarker: Readonly<{ path: string; identity: PinLockIdentity }> | undefined;
+
+	try {
+		await writeFile(markerTempPath, `${JSON.stringify(markerRecord)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
+		await chmod(markerTempPath, FILE_MODE);
+		const tempStat = await lstat(markerTempPath);
+		const ownIdentity: PinLockIdentity = {
+			dev: tempStat.dev,
+			ino: tempStat.ino,
+			token: markerRecord.token,
+			pid: markerRecord.pid,
+			createdAt: markerRecord.createdAt,
+		};
+
+		for (let generation = 0; generation < PIN_LOCK_RECLAIM_MAX_GENERATIONS; generation += 1) {
+			const markerPath = reclaimMarkerPath(root, existing, generation);
+			try {
+				await link(markerTempPath, markerPath);
+				acquiredMarker = { path: markerPath, identity: ownIdentity };
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				const marker = await readPinLock(markerPath, openLockFile);
+				if (marker.status === "missing") {
+					if (!matchesPinLockIdentity(await readPinLock(lockPath, openLockFile), targetLock)) return true;
+					return false;
+				}
+				if (marker.status === "unsafe") fail("unsafe_path", "unsafe transport path");
+				if (marker.status === "ambiguous") return false;
+				if (isProcessAlive(marker.record.pid)) return false;
+				deadMarkers.push({ path: markerPath, identity: pinLockIdentity(marker) });
+			}
+		}
+	} finally {
+		await unlink(markerTempPath).catch(() => {});
+	}
+
+	if (!acquiredMarker) return false;
+
+	let lockGone = false;
+	try {
+		await options?.afterReclaimMarkerAcquire?.();
+		const current = await readPinLock(lockPath, openLockFile);
+		if (!matchesPinLockIdentity(current, targetLock)) {
+			// Only a missing lock or a provably different owner means the dead lock
+			// is gone. An unreadable ("ambiguous", e.g. EIO/EMFILE) or "unsafe" lock
+			// may still be the dead lock, so keep earlier dead markers and fail closed.
+			lockGone = current.status === "missing" || current.status === "owned";
+			return false;
+		}
+		await unlink(lockPath).catch((unlinkError: NodeJS.ErrnoException) => {
+			if (unlinkError.code !== "ENOENT") throw unlinkError;
+		});
+		lockGone = true;
+		return true;
+	} finally {
+		if (lockGone) {
+			for (let index = deadMarkers.length - 1; index >= 0; index -= 1) {
+				const dead = deadMarkers[index];
+				await unlinkVerifiedPinLock(dead.path, dead.identity, openLockFile).catch(() => {});
+			}
+		}
+		await unlinkOwnReclaimMarker(acquiredMarker.path, acquiredMarker.identity, openLockFile).catch(() => {});
+	}
+}
+
+async function writePinnedRuntimeParent(
+	root: string,
+	parent: string,
+	replaceStat: PinFileStat | undefined,
+	verifyLock: () => Promise<boolean>,
+): Promise<boolean> {
+	const target = join(root, RUNTIME_PARENT_FILE);
+	const temporary = join(root, `.${RUNTIME_PARENT_FILE}.${randomBytes(16).toString("hex")}.tmp`);
+	try {
+		await writeFile(temporary, `${JSON.stringify(parent)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
+		await chmod(temporary, FILE_MODE);
+		if (!await verifyLock()) return false;
+		if (!replaceStat) {
+			try {
+				await link(temporary, target);
+				return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+				throw error;
+			}
+		}
+		if (!await matchesPinStat(target, replaceStat)) return false;
+		await rename(temporary, target);
+		return true;
+	} finally {
+		await unlink(temporary).catch(() => {});
+	}
+}
+
+async function ensureHostDirectory(path: string, recursive = false) {
+	try {
+		await lstat(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") boundary(error);
+		await mkdir(path, { recursive }).catch((mkdirError: NodeJS.ErrnoException) => {
+			if (mkdirError.code !== "EEXIST") boundary(mkdirError);
+		});
+	}
+	await parentDirectory(path);
+}
+
+async function ensureTransportRoot(home: string, createRootParents: boolean): Promise<string> {
+	const gentleAgents = join(home, "gentle-agents");
+	const root = join(gentleAgents, "transport");
+	if (createRootParents) {
+		await ensureHostDirectory(home, true);
+		await ensureHostDirectory(gentleAgents);
+	} else {
+		await parentDirectory(home);
+		await parentDirectory(gentleAgents);
+	}
+	await privateDirectory(root, true);
+	return root;
+}
+
+async function withRuntimeParentLock<T>(
+	root: string,
+	action: (verifyLock: () => Promise<boolean>) => Promise<T>,
+	options?: RuntimeParentResolutionOptions,
+): Promise<T> {
+	const lockPath = join(root, RUNTIME_PARENT_LOCK_FILE);
+	const lockStaleMs = options?.lockStaleMs ?? PIN_LOCK_STALE_MS;
+	const lockTimeoutMs = options?.lockTimeoutMs ?? PIN_LOCK_TIMEOUT_MS;
+	const deadline = Date.now() + lockTimeoutMs;
+	let waitMs = PIN_LOCK_INITIAL_DELAY_MS;
+	let lockIdentity: PinLockIdentity | undefined;
+	for (;;) {
+		const token = randomBytes(16).toString("hex");
+		const tempPath = join(root, `.${RUNTIME_PARENT_FILE}.lock.${token}.tmp`);
+		let acquired = false;
+		try {
+			const payload: PinLockRecord = { version: 1, token, pid: process.pid, createdAt: Date.now() };
+			await writeFile(tempPath, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
+			await chmod(tempPath, FILE_MODE);
+			const tempStat = await lstat(tempPath);
+			await link(tempPath, lockPath);
+			lockIdentity = { dev: tempStat.dev, ino: tempStat.ino, token: payload.token, pid: payload.pid, createdAt: payload.createdAt };
+			acquired = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		} finally {
+			await unlink(tempPath).catch(() => {});
+		}
+		if (acquired) break;
+		const existing = await readPinLock(lockPath, options?.openPinLockFile);
+		if (existing.status === "missing") continue;
+		if (existing.status === "unsafe") fail("unsafe_path", "unsafe transport path");
+		if (
+			existing.status === "owned"
+			&& !isProcessAlive(existing.record.pid)
+			&& Date.now() - existing.stat.mtimeMs >= lockStaleMs
+		) {
+			if (await tryReclaimDeadLock(root, lockPath, existing, options)) continue;
+		}
+		if (Date.now() >= deadline) fail("busy", PIN_LOCK_BUSY_GUIDANCE);
+		await delay(waitMs);
+		waitMs = Math.min(PIN_LOCK_MAX_DELAY_MS, waitMs * 2);
+	}
+	const verifyLock = async (): Promise<boolean> => {
+		if (!lockIdentity) return false;
+		return matchesPinLockIdentity(await readPinLock(lockPath, options?.openPinLockFile), lockIdentity);
+	};
+	try {
+		return await action(verifyLock);
+	} finally {
+		try {
+			if (await verifyLock()) await unlink(lockPath);
+		} catch {}
+	}
+}
+
+async function adoptAfterLostLock(
+	home: string,
+	userSegment: string,
+	options?: RuntimeParentResolutionOptions,
+): Promise<string> {
+	const latest = await readPinnedRuntimeParent(home, options);
+	if (latest.status === "unreadable") fail("io_error", "transport I/O failed");
+	if (latest.status === "unsafe_profile") fail("unsafe_path", "unsafe transport path");
+	if (latest.status === "pinned") {
+		const winner = await selectFeasibleRuntimeParent(userSegment, [latest.path]);
+		if (winner) return prepareSocketsDirectory(home, winner);
+	}
+	fail("busy", PIN_LOCK_BUSY_GUIDANCE);
+}
+
+// Keep the desktop /tmp fast path write-free (no pin file, no lock file, no
+// profile directory creation) while still observing pins or in-flight fallback
+// locks published concurrently before returning /tmp.
+async function settleTmpFastPath(
+	home: string,
+	root: string,
+	userSegment: string,
+	preferredTmp: SelectedRuntimeParent,
+	standalone: boolean,
+	options?: RuntimeParentResolutionOptions,
+): Promise<string | undefined> {
+	const lockPath = join(root, RUNTIME_PARENT_LOCK_FILE);
+	const lockStaleMs = options?.lockStaleMs ?? PIN_LOCK_STALE_MS;
+	const lockTimeoutMs = options?.lockTimeoutMs ?? PIN_LOCK_TIMEOUT_MS;
+	const deadline = Date.now() + lockTimeoutMs;
+	let waitMs = PIN_LOCK_INITIAL_DELAY_MS;
+	let preparedTmpSockets: string | undefined;
+
+	for (;;) {
+		const pin = await readPinnedRuntimeParent(home, options);
+		if (pin.status === "unreadable") fail("io_error", "transport I/O failed");
+		if (pin.status === "unsafe_profile") {
+			if (standalone) return preparedTmpSockets ?? prepareSocketsDirectory(home, preferredTmp);
+			fail("unsafe_path", "unsafe transport path");
+		}
+		if (pin.status === "pinned") {
+			const reused = await selectFeasibleRuntimeParent(userSegment, [pin.path]);
+			if (reused) return prepareSocketsDirectory(home, reused);
+			return undefined;
+		}
+		if (pin.status === "invalid") return undefined;
+
+		const lock = await readPinLock(lockPath, options?.openPinLockFile);
+		if (lock.status === "missing") {
+			if (!preparedTmpSockets) {
+				preparedTmpSockets = await prepareSocketsDirectory(home, preferredTmp);
+				continue;
+			}
+			return preparedTmpSockets;
+		}
+		if (lock.status === "unsafe") fail("unsafe_path", "unsafe transport path");
+		if (
+			lock.status === "owned"
+			&& !isProcessAlive(lock.record.pid)
+			&& Date.now() - lock.stat.mtimeMs >= lockStaleMs
+		) {
+			return undefined;
+		}
+		if (Date.now() >= deadline) fail("busy", PIN_LOCK_BUSY_GUIDANCE);
+		await delay(waitMs);
+		waitMs = Math.min(PIN_LOCK_MAX_DELAY_MS, waitMs * 2);
+	}
+}
+
+async function selectFeasibleRuntimeParent(userSegment: string, candidates: Iterable<string>): Promise<SelectedRuntimeParent | undefined> {
+	for (const candidate of candidates) {
+		const shared = await safeRuntimeParent(candidate);
+		if (!shared) continue;
+		const userRoot = join(shared, userSegment);
+		const hashLength = feasibleProfileHashLength(userRoot);
+		if (hashLength === undefined) continue;
+		return { shared, userRoot, hashLength };
+	}
+	return undefined;
+}
+
+async function prepareSocketsDirectory(agentHome: string, selected: SelectedRuntimeParent): Promise<string> {
+	const profile = createHash("sha256").update(agentHome).digest("hex").slice(0, selected.hashLength);
+	const sockets = join(selected.userRoot, profile);
+	if (Buffer.byteLength(join(sockets, `${"x".repeat(SOCKET_NAME_BYTES - 5)}.sock`)) > MAX_SOCKET_PATH_BYTES) fail("unsafe_path", "unsafe transport path");
+	await privateDirectory(selected.userRoot, true);
+	await privateDirectory(sockets, true);
+	return sockets;
+}
+
+// Runtime-parent resolution policy:
+// 1. If the profile already has a valid, still-safe pinned fallback parent,
+//    reuse it even if /tmp later becomes safe so live peers stay on one root.
+// 2. Otherwise, when /tmp is the leading candidate and safe/feasible (standard
+//    desktop), use /tmp directly without creating or writing a pin file, while
+//    re-checking read-only for a concurrently published pin or in-flight lock.
+//    For the standalone helper (runtimeSocketDirectory), profile-validation
+//    failures still fall back to safe /tmp without touching rejected profile
+//    state. If a stale or malformed pin existed, clear it under the pin lock.
+// 3. Otherwise, coordinate fallback selection and pin replacement under an
+//    exclusive lock so concurrent creators and standalone socket helpers
+//    (such as the intercom daemon) converge on one shared fallback parent.
+async function resolveSocketsDirectory(
+	home: string,
+	candidates: Iterable<string>,
+	standalone: boolean,
+	options?: RuntimeParentResolutionOptions,
+): Promise<string> {
+	const userSegment = `${RUNTIME_PREFIX}${uid() ?? "unknown"}`;
+	const list = [...candidates];
+	const prefersTmp = list[0] === RUNTIME_TMP;
+	const fallbackCandidates = prefersTmp ? list.slice(1) : list;
+	const root = transportRoot(home);
+
+	const initialPin = await readPinnedRuntimeParent(home, options);
+	if (initialPin.status === "unreadable") fail("io_error", "transport I/O failed");
+	if (initialPin.status === "unsafe_profile") {
+		if (standalone && prefersTmp) {
+			const preferredTmp = await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]);
+			if (preferredTmp) return prepareSocketsDirectory(home, preferredTmp);
+		}
+		fail("unsafe_path", "unsafe transport path");
+	}
+	if (initialPin.status === "pinned") {
+		const reused = await selectFeasibleRuntimeParent(userSegment, [initialPin.path]);
+		if (reused) return prepareSocketsDirectory(home, reused);
+	}
+
+	const preferredTmp = prefersTmp ? await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]) : undefined;
+	if (preferredTmp && initialPin.status === "missing") {
+		await options?.afterInitialPinRead?.();
+		const settled = await settleTmpFastPath(home, root, userSegment, preferredTmp, standalone, options);
+		if (settled) return settled;
+	}
+
+	if (!preferredTmp && !await selectFeasibleRuntimeParent(userSegment, fallbackCandidates)) {
+		fail("unsafe_path", "unsafe transport path");
+	}
+
+	await ensureTransportRoot(home, standalone);
+	return withRuntimeParentLock(root, async (verifyLock) => {
+		const pinPath = join(root, RUNTIME_PARENT_FILE);
+		const currentPin = await readPinnedRuntimeParent(home, options);
+		if (currentPin.status === "unreadable") fail("io_error", "transport I/O failed");
+		if (currentPin.status === "unsafe_profile") fail("unsafe_path", "unsafe transport path");
+		if (currentPin.status === "pinned") {
+			const adopted = await selectFeasibleRuntimeParent(userSegment, [currentPin.path]);
+			if (adopted) return prepareSocketsDirectory(home, adopted);
+		}
+		if (prefersTmp) {
+			const latestTmp = await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]);
+			if (latestTmp) {
+				const sockets = await prepareSocketsDirectory(home, latestTmp);
+				if (currentPin.status !== "missing") {
+					await options?.beforePinPublish?.();
+					if (!await verifyLock() || !await matchesPinStat(pinPath, currentPin.stat)) {
+						return adoptAfterLostLock(home, userSegment, options);
+					}
+					await unlink(pinPath).catch((error: NodeJS.ErrnoException) => {
+						if (error.code !== "ENOENT") throw error;
+					});
+				}
+				return sockets;
+			}
+		}
+		const chosen = await selectFeasibleRuntimeParent(userSegment, fallbackCandidates);
+		if (!chosen) fail("unsafe_path", "unsafe transport path");
+		const sockets = await prepareSocketsDirectory(home, chosen);
+		await options?.beforePinPublish?.();
+		const published = await writePinnedRuntimeParent(
+			root,
+			chosen.shared,
+			currentPin.status === "missing" ? undefined : currentPin.stat,
+			verifyLock,
+		);
+		if (!published) return adoptAfterLostLock(home, userSegment, options);
 		return sockets;
+	}, options);
+}
+
+export async function runtimeSocketDirectory(
+	agentHome: string,
+	candidates: Iterable<string> = runtimeParentCandidates(),
+	options?: RuntimeParentResolutionOptions,
+) {
+	try {
+		return await resolveSocketsDirectory(resolve(agentHome), candidates, true, options);
 	} catch (error) { boundary(error); }
 }
 
@@ -94,16 +750,22 @@ export class SessionPresenceRegistry {
 		this.beforeCandidateOpen = beforeCandidateOpen;
 	}
 
-	static async create(agentHome: string, beforeCandidateOpen?: () => Promise<void>) {
+	static async create(
+		agentHome: string,
+		beforeCandidateOpen?: () => Promise<void>,
+		candidates: Iterable<string> = runtimeParentCandidates(),
+		options?: RuntimeParentResolutionOptions,
+	) {
 		if (process.platform === "win32") fail("io_error", "transport I/O failed");
 		const home = resolve(agentHome);
 		await parentDirectory(home);
 		await parentDirectory(join(home, "gentle-agents"));
-		const sockets = await runtimeSocketDirectory(home);
-		const registry = new SessionPresenceRegistry(home, sockets, beforeCandidateOpen);
-		await privateDirectory(registry.paths.root, true);
-		await privateDirectory(registry.paths.presence, true);
-		return registry;
+		const root = join(home, "gentle-agents", "transport");
+		const presence = join(root, "presence");
+		const sockets = await resolveSocketsDirectory(home, candidates, false, options).catch(boundary);
+		await privateDirectory(root, true);
+		await privateDirectory(presence, true);
+		return new SessionPresenceRegistry(home, sockets, beforeCandidateOpen);
 	}
 
 	async record(id: string, createdAt = Date.now()): Promise<PresenceRecord> {

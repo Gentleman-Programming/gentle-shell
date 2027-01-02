@@ -1,5 +1,5 @@
 # Child job loss diagnostics (#3947)
-Branch: fix/job-checkpoint-integrity · follow-up to #4188 · ask-on-risk · ~300 changed lines
+Branch: fix/recover-job-history · follow-up to #4189 · ask-on-risk · ~285 changed lines
 Runner: Node test, pnpm typecheck, pnpm test
 
 ## Specs
@@ -19,6 +19,9 @@ S9. "agregá los tests y seguí autónomamente hasta el merge, con RDD y la mism
 S10. "Implementá los tres niveles" — sync file and directory where supported, checksummed child job checkpoints with backup, explicit unknown status if neither is trustworthy.
 S11. "agregá los tests de inyección de fallos y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh." Inject sync, publication and corruption faults, verify recovery and no replay.
 
+S12. "Ok" — accepted protection of task history with checksums and a durable mirror, including fault injection and retention.
+S13. "Ok" — accepted orphan checkpoint recovery. Recover warnings for the owning session without reconstructing command or continuation authority.
+
 ## Tasks
 T1 S1–S3 inline, verified locally with suite limitations; one lifecycle change; independent verification for IPC and ordering (items 3, 4).
 
@@ -29,6 +32,8 @@ T3 S6–S7 inline, verified locally. Single lifecycle with both endpoints; indep
 T4 S8–S9 inline, locally verified. Single coordinated checkpoint protocol; independent verification items 1, 2, 4 (persistent data, ownership and ordering). Base 0a1cd55.
 
 T5 S10–S11 inline, locally verified. One persistence protocol. Risk: items 1, 3, 4 (format, shared history, publication ordering). Base d92eb71.
+
+T6 S12–S13 inline, locally verified. Shared read/write and ownership path; mapping delegated for session boundaries. Risk: items 1–4 (persisted format, ownership, shared history, publication order). Base 4adb4ba.
 
 ## Log
 L1 Arregla esto autonomamente hasta el merge https://github.com/Gentleman-Programming/gentle-shell/issues/3947
@@ -54,3 +59,6 @@ L20 RED: no pre-execution state in four cases and no warning after restart. GREE
 L21 T4 complete: 318fa08, 27c2758 and 7db5d5f (391 changed lines). RDD high: stale disk vs IPC and restart admission/read errors reproduced and fixed. Targeted validation approved and acknowledged. Final 83 tests plus fresh-parent test passed, types clean, GitHub 14/14. PR #4188 squash merged to main as d92eb71. Process interruption recovery only; never replay commands.
 L22 Implementá los tres niveles, agregá los tests de inyección de fallos y seguí autónomamente hasta el merge, con RDD y la misma sesión de gh.
 L23 RED: six initial failures and missing-copy retry. GREEN: related suite 786 passed, 3 Windows skips, typecheck and independent probes passed; added ordering regression. Unix directory sync pending CI.
+L24 T5 complete: 86c0065 and 1a935bc, 335 changed lines. Both RDD reviews approved and acknowledged. Injected terminal file and directory sync failures, retained both copies through retry. Linux logs confirmed these and publication directory fault. GitHub 14/14 checks passed. PR #4189 squash merged as 8f6ffb6 on main. Directory fsync unavailable via Node on Windows. Mirror is local and covers checkpoints only.
+L25 Ok — accepted both protections, fault injection tests, RDD and merge with the same gh session.
+L26 RED: six failures including silent history damage and restart after loss of both copies. GREEN: 793 passed, four Windows skips, typecheck clean and independent S1–S13 verification. Recovery is diagnostic only.

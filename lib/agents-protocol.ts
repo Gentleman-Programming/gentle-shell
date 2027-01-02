@@ -144,6 +144,8 @@ export interface TaskUsage {
 }
 
 export interface TaskRecord {
+	/** Recovered from the parent binding only; never a continuation grant. */
+	diagnosticOnly?: true;
 	/** Retained legacy payload, never interpreted or replayed as launch authority. */
 	sddRemediation?: unknown;
 	/** Exact runtime-generated SDD preflight block retained only for continuation transport. */

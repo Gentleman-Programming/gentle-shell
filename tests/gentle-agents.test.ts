@@ -5976,8 +5976,10 @@ test("a task that finishes live stays visible as history, in both scopes, and it
 	await opened;
 });
 
-for (const both of [false, true]) test(`durable job: restart with ${both ? "two damaged copies" : "a damaged primary"}`, async t => {
-	const profile = liveProfile(`child-job-restart-${both}`);
+for (const damage of ["primary", "both", "orphan", "empty"]) test(`durable job: restart scenario: ${damage}`, async t => {
+	const both = damage === "both";
+	const orphan = damage === "orphan" || damage === "empty";
+	const profile = liveProfile(`child-job-restart-${damage}`);
 	writeFileSync(join(profile, "agents", "explore.md"), "---\ndescription: check\ntools: [read, bash_background]\n---\nCheck.");
 	const dir = historyDir(home, profile);
 	const original = fakePi();
@@ -5998,17 +6000,36 @@ for (const both of [false, true]) test(`durable job: restart with ${both ? "two 
 	const jobs = fakeJobShell();
 	t.after(jobs.cleanup);
 	const { child } = childJobsChild(childEnv, { agentHome: profile, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
-	await child.tools.get("bash_background")!.execute("job", { command: "gh run watch 7" }, undefined, undefined, ctx);
+	if (damage !== "empty") await child.tools.get("bash_background")!.execute("job", { command: "gh run watch 7" }, undefined, undefined, ctx);
 	await child.fire("session_shutdown", ctx);
 
-	writeFileSync(file, "{");
+	if (damage !== "empty") writeFileSync(file, "{");
 	if (both) writeFileSync(file + ".bak", "{");
+	if (orphan) {
+		writeFileSync(join(dir, id + ".json"), "{");
+		writeFileSync(join(dir, id + ".history"), "{");
+	}
 	// A fresh store and runner have neither the old RPC stream nor the job frames.
 	const fresh = fakePi();
 	const next = deps();
 	gentleAgents(fresh.pi, env, { ...next.deps, env, agentHome: profile });
 	await fresh.fire("session_start", ctx);
+	const checkForeign = async () => {
+		ctx.sessionManager.getSessionId = () => "other";
+		const foreign = await fresh.tools.get("subagent_status")!.execute("s", { task_id: id }, undefined, undefined, ctx);
+		assert.match(foreign.content[0].text, /no task/);
+		ctx.sessionManager.getSessionId = () => "s1";
+	};
+	if (orphan) await checkForeign();
 	const status = await fresh.tools.get("subagent_status")!.execute("s", { task_id: id }, undefined, undefined, ctx);
+	if (damage === "empty") {
+		assert.match(status.content[0].text, /interrupted: task history unavailable/);
+		assert.doesNotMatch(status.content[0].text, /job state unknown|output not collected/);
+		assert.equal((await loadStoredTask(dir, id))?.task.uncollectedJobs, undefined);
+		assert.equal(next.children.length, 0);
+		await checkForeign();
+		return;
+	}
 	assert.match(status.content[0].text, both ? /interrupted.*job state unknown.*output not collected/ : /interrupted.*output not collected.*job-1/);
 	assert.equal(next.children.length, 0, "restart never reruns a shell command");
 	const recovered = await loadStoredTask(dir, id);
@@ -6017,6 +6038,12 @@ for (const both of [false, true]) test(`durable job: restart with ${both ? "two 
 	assert.equal(existsSync(file), false);
 	await fresh.tools.get("subagent_continue")!.execute("r", { task_id: id, prompt: "Check effects", mode: "background" }, undefined, undefined, ctx);
 	await tick();
+	if (orphan) {
+		assert.equal(next.children.length, 0);
+		assert.equal(recovered?.task.sessionPath, null);
+		await checkForeign();
+		return;
+	}
 	assert.match(String(next.children[0].written.find(c => c.type === "prompt")?.message), both ? /do not poll/ : /job-1.*do not poll/);
 });
 

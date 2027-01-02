@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { checkpointJobs, jobKey, prepareJobCheckpoint, readJobCheckpoint } from "../lib/child-job-checkpoint.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask } from "../lib/agents-history.ts";
+import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveJobLaunch, saveTask } from "../lib/agents-history.ts";
 import { applyTaskEvent, emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 
 // Gentle Agents history: JSON per task, async, lazy, pruned by count.
@@ -27,6 +27,9 @@ test("confirmed history keeps results readable but withholds continuation from o
 	assert.equal((await loadStoredTask(folder, record.id))?.task.sessionPath, "/child");
 	assert.equal((await loadHistory(folder))[0].task.confirmedWorkspace, record.confirmedWorkspace);
 	assert.equal((await loadHistory(folder))[0].task.sessionPath, "/child");
+	// Legacy records have no integrity envelope or mirror.
+	delete raw.checksum;
+	rmSync(join(folder, "bound.history"), { force: true });
 	for (const invalid of ["", "bad", undefined]) {
 		raw.task.confirmedWorkspace = invalid;
 		writeFileSync(file, JSON.stringify(raw));
@@ -54,7 +57,7 @@ test("saveTask writes a task with its thread and loadStoredTask reads it back", 
 	assert.deepEqual(stored?.thread.items, [{ kind: "text", text: "hello" }]);
 	assert.equal(await loadStoredTask(dir, "missing"), undefined);
 	assert.equal(await loadStoredTask(dir, "../etc/passwd"), undefined);
-	assert.deepEqual(readdirSync(dir), ["a1.json"], "no temp file is left behind");
+	assert.deepEqual(readdirSync(dir).sort(), ["a1.history", "a1.json"], "no temp file is left behind");
 });
 
 test("loadHistory skips broken files, sorts newest first, and pruneHistory keeps the newest N", async () => {
@@ -151,7 +154,7 @@ test("durable job: reject foreign or invalid evidence and remove it after termin
 		assert.deepEqual(readJobCheckpoint(folder, record), state, "use the independently verified backup");
 	}
 	await saveTask(folder, { ...record, status: TASK_STATUS.FAILED }, emptyThread());
-	assert.deepEqual(readdirSync(folder), ["owner.json"]);
+	assert.deepEqual(readdirSync(folder).sort(), ["owner.history", "owner.json"]);
 });
 
 for (const operation of ["writeFileSync", "fsyncSync", "renameSync"] as const) {
@@ -272,7 +275,100 @@ for (const stage of ["file", "directory"]) {
 		for (const path of [primary, primary + ".bak"]) assert.equal(readFileSync(path, "utf8"), before);
 		assert.ok(!readdirSync(folder).some(name => name.endsWith(".tmp")));
 		await saveTask(folder, record, emptyThread());
-		assert.deepEqual(readdirSync(folder), ["terminal.json"]);
+		assert.deepEqual(readdirSync(folder).sort(), ["terminal.history", "terminal.json"]);
 		assert.equal((await loadStoredTask(folder, record.id))?.task.status, TASK_STATUS.COMPLETED);
 	});
 }
+
+test("history mirror: detect valid JSON damage, recover a missing primary and prune all copies", async () => {
+	const folder = join(root, "mirrored");
+	const record = task("mirror", 1);
+	await saveTask(folder, record, emptyThread());
+	const primary = join(folder, "mirror.json");
+	const raw = JSON.parse(readFileSync(primary, "utf8"));
+	raw.task.result = "wrong";
+	writeFileSync(primary, JSON.stringify(raw));
+	assert.equal((await loadStoredTask(folder, record.id))?.task.result, "ok");
+	assert.equal((await loadHistory(folder)).length, 1);
+	rmSync(primary);
+	assert.equal((await loadHistory(folder))[0]?.task.result, "ok");
+	assert.equal(await pruneHistory(folder, 0), 1);
+	assert.deepEqual(readdirSync(folder), []);
+});
+
+test("orphan: discover only a verified task binding, never a renamed or corrupted one", async () => {
+	const folder = join(root, "orphan");
+	const record = { ...task("orphan", 1), status: TASK_STATUS.RUNNING, prompt: "secret", sessionPath: "/private" };
+	saveJobLaunch(folder, record, emptyThread());
+	const key = prepareJobCheckpoint(folder, record);
+	checkpointJobs(folder, key, { running: 1, pending: true, jobs: ["job-1 (gh)"] });
+	for (const suffix of [".json", ".history"]) rmSync(join(folder, record.id + suffix), { force: true });
+	const [found] = await loadHistory(folder);
+	assert.equal(found?.task.id, record.id);
+	assert.equal(found.task.sessionPath, null);
+	assert.equal(found.task.result, null);
+	assert.deepEqual(found.thread, emptyThread());
+	assert.ok(fs.existsSync(join(folder, key + ".jobs.open")), "listing must not fence the child");
+	const path = join(folder, "orphan.recovery");
+	const raw = readFileSync(path, "utf8");
+	assert.doesNotMatch(raw, /secret|private/);
+	writeFileSync(join(folder, "foreign.recovery"), raw);
+	writeFileSync(path, raw.replace('"s"', '"other"'));
+	assert.deepEqual(await loadHistory(folder), []);
+});
+
+test("history mirror: publication failure preserves job evidence and successful retry retires it", async t => {
+	const folder = join(root, "failed-mirror");
+	const record = task("partial", 1);
+	saveJobLaunch(folder, { ...record, status: TASK_STATUS.RUNNING }, emptyThread());
+	const key = prepareJobCheckpoint(folder, record);
+	const rename = promises.rename;
+	const fault = t.mock.method(promises, "rename", async (...args: Parameters<typeof rename>) => {
+		if (String(args[1]).endsWith(".history")) throw new Error("mirror failure");
+		return rename(...args);
+	});
+	syncBuiltinESMExports();
+	try { await assert.rejects(saveTask(folder, record, emptyThread()), /mirror failure/); }
+	finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	for (const name of [key + ".jobs", key + ".jobs.bak", "partial.recovery"]) assert.ok(fs.existsSync(join(folder, name)));
+	await saveTask(folder, record, emptyThread());
+	assert.deepEqual(readdirSync(folder).sort(), ["partial.history", "partial.json"]);
+});
+
+test("history mirror: transient access failures must not turn a live launch into an orphan", async t => {
+	const folder = join(root, "locked-history");
+	const record = { ...task("locked", 1), status: TASK_STATUS.RUNNING };
+	saveJobLaunch(folder, record, emptyThread());
+	const key = prepareJobCheckpoint(folder, record);
+	const read = promises.readFile;
+	const fault = t.mock.method(promises, "readFile", async (path: string) => {
+		if (path.endsWith(".json")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+		return read(path, "utf8");
+	});
+	syncBuiltinESMExports();
+	try { assert.equal(await loadStoredTask(folder, record.id), undefined); }
+	finally { fault.mock.restore(); syncBuiltinESMExports(); }
+	assert.ok(fs.existsSync(join(folder, key + ".jobs.open")));
+	assert.equal((await loadStoredTask(folder, record.id))?.task.prompt, record.prompt);
+});
+
+test("history mirror: checksum damage cannot downgrade a job launch to legacy authority", async () => {
+	const folder = join(root, "downgrade");
+	const record = { ...task("modern", 1), status: TASK_STATUS.RUNNING, sessionPath: "/private" };
+	saveJobLaunch(folder, record, emptyThread());
+	prepareJobCheckpoint(folder, record);
+	rmSync(join(folder, "modern.history"));
+	const primary = join(folder, "modern.json");
+	const raw = readFileSync(primary, "utf8");
+	const stripped = JSON.parse(raw);
+	delete stripped.checksum;
+	for (const damaged of [raw.replace('"checksum"', '"checksuX"'), JSON.stringify(stripped)]) {
+		writeFileSync(primary, damaged);
+		const recovered = await loadStoredTask(folder, record.id);
+		assert.equal(recovered?.task.diagnosticOnly, true);
+		assert.equal(recovered.task.sessionPath, null);
+		assert.equal(recovered.task.prompt, "");
+	}
+	writeFileSync(join(folder, "modern.recovery"), "{");
+	assert.equal(await loadStoredTask(folder, record.id), undefined);
+});

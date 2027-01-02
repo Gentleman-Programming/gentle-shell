@@ -2476,9 +2476,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
 		const snapshot = readJobCheckpoint(tasksDir, stored.task, true);
-		const jobs = snapshot === "unknown" ? [] : snapshot?.jobs;
+		const unknown = snapshot === "unknown" || (snapshot === undefined && stored.task.diagnosticOnly);
+		const jobs = snapshot === "unknown" ? [] : snapshot?.jobs ?? (unknown ? [] : undefined);
 		const interrupted = stored.task.error ?? "interrupted: parent process terminated while task was in flight";
-		const reason = snapshot === "unknown" ? interrupted + "; job state unknown" : interrupted;
+		const reason = unknown ? interrupted + "; job state unknown" : interrupted;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
 			status: TASK_STATUS.FAILED,
@@ -2494,13 +2495,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// Tasks from earlier sessions come back from disk on demand.
 	const resolveTask = async (id: string): Promise<TaskRecord | undefined> => {
 		const live = store.get(id);
+		if (live?.diagnosticOnly && live.parentSessionId !== activeSessionId()) return undefined;
 		if (live && !restoredTaskIds.has(id)) return live;
 		const stored = await loadStoredTask(tasksDir, id);
 		if (stored) {
-			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
+			if ((stored.task.diagnosticOnly || !isFinished(stored.task.status)) && stored.task.parentSessionId !== activeSessionId()) {
 				return undefined;
 			}
 			const reconciled = await reconcileStored(stored);
+			if (reconciled.task.diagnosticOnly && reconciled.task.parentSessionId !== activeSessionId()) return undefined;
 			restoredTaskIds.add(reconciled.task.id);
 			store.restore(reconciled.task, reconciled.thread);
 			store.update(reconciled.task.id, reconciled.task);

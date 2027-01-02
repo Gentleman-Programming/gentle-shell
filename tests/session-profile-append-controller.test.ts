@@ -556,10 +556,11 @@ test("invalid encoder input fails before append without corrupting existing auth
 });
 
 // A stability recheck that throws after a successful append takes the catch
-// path; the record must stay untrusted even though the disk is sound. The
-// fourth branch read after the append is that recheck.
+// path; the record must stay untrusted even though the disk is sound. A first
+// successful run finds which branch read after the append is that recheck: the
+// last one.
 test("a throwing post-append stability recheck is never adopted later", () => {
-  const failingRead = 4;
+ const run = (failingRead: number) => {
   let rows: any[] = [],
    text: string | undefined,
    serial = 0,
@@ -603,15 +604,19 @@ test("a throwing post-append stability recheck is never adopted later", () => {
   );
   const result = controller.bind("new", {});
   armed = false;
-  assert.equal(result.status, "indeterminate");
-  assert.equal(
-   (result.state as { reason?: string }).reason,
-   "append-not-corroborated",
-  );
-  const later = controller.refresh();
-  assert.equal(later.status, "indeterminate", "a reported failure is never adopted later");
-  armed = false;
-  bound(controller.bind("again", {}), "again");
+  return { controller, result, reads };
+ };
+ const sound = run(Number.POSITIVE_INFINITY);
+ assert.equal(sound.result.status, "persisted");
+ const { controller, result } = run(sound.reads);
+ assert.equal(result.status, "indeterminate");
+ assert.equal(
+  (result.state as { reason?: string }).reason,
+  "append-not-corroborated",
+ );
+ const later = controller.refresh();
+ assert.equal(later.status, "indeterminate", "a reported failure is never adopted later");
+ bound(controller.bind("again", {}), "again");
 });
 
 for (const operation of ["bind", "clear"] as const) {
@@ -839,4 +844,175 @@ test("detached and reloaded attachments reject bindSnapshot without appending", 
  assert.deepEqual(owner.bindSnapshot("stale", team, "digest-2"), rejected);
  assert.deepEqual(f.rows, entries);
  assert.equal(calls, 1);
+});
+
+// gentle-shell#4096: ordinary entries can carry megabytes of base64 image data.
+const image = "iVBORw0KGgo".repeat(20_000);
+function imageMessage(id: string, parentId: string | null) {
+ return {
+  type: "message",
+  id,
+  parentId,
+  timestamp: "now",
+  message: {
+   role: "toolResult",
+   content: [{ type: "image", data: image, mimeType: "image/png" }],
+  },
+ };
+}
+function longestStringified(run: () => void): number {
+ const original = JSON.stringify;
+ let longest = 0;
+ JSON.stringify = ((...args: Parameters<typeof original>) => {
+  const text = original(...args);
+  longest = Math.max(longest, text?.length ?? 0);
+  return text;
+ }) as typeof original;
+ try {
+  run();
+ } finally {
+  JSON.stringify = original;
+ }
+ return longest;
+}
+test("refresh, bind and clear never stringify ordinary image content and still resolve the profile", () => {
+ const f = fixture();
+ f.rows.push(imageMessage("before", null));
+ f.save();
+ f.mode = "disk";
+ assert.equal(f.controller.bind("chosen", {}).status, "persisted");
+ // The fixture's own save would stringify the image inside the measured run.
+ f.mode = "normal";
+ f.rows.push(imageMessage("after", f.rows.at(-1).id));
+ f.save();
+ let refreshed: SessionProfileAppendOutcome | undefined;
+ const longest = longestStringified(() => {
+  refreshed = f.controller.refresh();
+  f.controller.bind("next", {});
+  f.controller.clear();
+ });
+ assert.ok(refreshed);
+ assert.equal(refreshed.status, "persisted");
+ bound(refreshed, "chosen");
+ assert.ok(longest > 0);
+ assert.ok(longest < image.length, `stringified ${longest} characters`);
+});
+for (const changed of ["content", "id", "parentId", "timestamp", "type"] as const) {
+ test(`ordinary ${changed} change during a refresh ${changed === "content" ? "keeps the profile" : "is source-changed"}`, () => {
+  const f = fixture();
+  f.rows.push(imageMessage("ordinary", null));
+  f.mode = "disk";
+  f.controller.bind("chosen", {});
+  const candidate = createSessionProfileAppendController(f.source, f.append, {
+   readFile: () => {
+    const row = f.rows[0];
+    if (changed === "content") row.message.content = [];
+    else row[changed] = "changed";
+    return f.text!;
+   },
+  });
+  const result = candidate.refresh();
+  if (changed === "content") {
+   assert.equal(result.status, "persisted");
+   bound(result, "chosen");
+  } else
+   assert.deepEqual(result, {
+    status: "indeterminate",
+    state: { status: "indeterminate", reason: "source-changed" },
+   });
+ });
+}
+
+test("refresh reads the branch once before and once after the file, copying only profile records", () => {
+ const f = fixture();
+ f.mode = "disk";
+ for (let index = 0; index < 200; index++) {
+  f.rows.push(imageMessage(`message-${index}`, f.rows.at(-1)?.id ?? null));
+ }
+ f.controller.bind("chosen", {});
+ const text = f.text!;
+ const steps: string[] = [];
+ const candidate = createSessionProfileAppendController(
+  { ...f.source, getBranch: () => (steps.push("branch"), f.rows) },
+  f.append,
+  { readFile: () => (steps.push("file"), text) },
+ );
+ const { stringify, parse } = JSON;
+ const clone = globalThis.structuredClone;
+ let written = 0,
+  copied = 0;
+ JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+  const result = stringify(...args);
+  written += result?.length ?? 0;
+  return result;
+ }) as typeof stringify;
+ // Session lines are parsed too; count only what is not a line of the file.
+ const lines = new Set(text.split("\n"));
+ JSON.parse = ((...args: Parameters<typeof parse>) => {
+  if (!lines.has(args[0])) copied += args[0].length;
+  return parse(...args);
+ }) as typeof parse;
+ globalThis.structuredClone = () => {
+  throw new Error("structuredClone");
+ };
+ let outcome: SessionProfileAppendOutcome;
+ try {
+  outcome = candidate.refresh();
+ } finally {
+  JSON.stringify = stringify;
+  JSON.parse = parse;
+  globalThis.structuredClone = clone;
+ }
+ bound(outcome, "chosen");
+ assert.deepEqual(steps, ["branch", "file", "branch"]);
+ // Two structural passes, never the 200 images (44 MB).
+ assert.ok(written < 200 * 2 * 200, `stringified ${written} characters`);
+ // The branch itself is never parsed back: only the small profile record is.
+ assert.ok(copied < 2_000, `copied ${copied} characters`);
+});
+test("a file read line by line still marks the session file as established", () => {
+ const f = fixture();
+ let missing = false;
+ const candidate = createSessionProfileAppendController(f.source, f.append, {
+  readFile: function* () {
+   if (missing) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+   // Rejected on the first line, so the reader stops early.
+   yield JSON.stringify({ type: "session", id: "wrong" });
+   yield "never reached";
+  },
+ });
+ assert.deepEqual(candidate.refresh().state, {
+  status: "indeterminate",
+  reason: "session-header-mismatch",
+  lineNumber: 1,
+ });
+ missing = true;
+ // An established file that disappears never counts as "not written yet".
+ assert.deepEqual(candidate.bind("new", {}), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "append-not-corroborated" },
+ });
+});
+test("a session file lost after its first line is established, one missing from the start is not", () => {
+ for (const lines of [0, 1]) {
+  const f = fixture();
+  let reads = 0;
+  const candidate = createSessionProfileAppendController(f.source, f.append, {
+   readFile: function* () {
+    if (reads++ === 0 && lines === 1)
+     yield JSON.stringify({ type: "session", id: "session" });
+    throw Object.assign(new Error("missing"), { code: "ENOENT" });
+   },
+  });
+  const result = candidate.bind("new", {});
+  assert.equal(reads, 2);
+  if (lines === 0) {
+   assert.equal(result.status, "not-persisted");
+   bound(result, "new");
+  } else
+   assert.deepEqual(result, {
+    status: "indeterminate",
+    state: { status: "indeterminate", reason: "append-not-corroborated" },
+   });
+ }
 });

@@ -1,10 +1,15 @@
 // Observable append authority and explicit lifecycle seams; no SDK or consumers.
-import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
+ corroborateSessionProfile,
  hasSessionProfileCandidateMetadata,
- readSessionProfileDisk,
+ readSessionProfileChain,
+ sameLinks,
+ sessionProfileLines,
+ startsWithLinks,
+ type DiskProfileOptions,
  type DiskProfileResult,
+ type SessionProfileChain,
  type SessionProfileSource,
 } from "./session-profile-disk-reader.ts";
 import {
@@ -28,7 +33,12 @@ type Entry = {
  data?: unknown;
  [key: string]: unknown;
 };
-type Capture = { session: string; file: string | undefined; branch: Entry[] };
+type Chain = Omit<SessionProfileChain, "ids" | "records"> & {
+ ids: string[];
+ records: { index: number; entry: Entry }[];
+};
+type Location = { session: string; file: string | undefined };
+type Capture = Location & { chain: Chain };
 type Scope = {
  failed: Set<string>;
  established: boolean;
@@ -66,7 +76,7 @@ export type SessionProfileAppendOutcome = {
   | { status: "indeterminate"; reason: SessionProfileControllerReason };
 };
 export interface SessionProfileAppendOptions {
- readFile?: (path: string) => string;
+ readFile?: DiskProfileOptions["readFile"];
 }
 export interface SessionProfileForkView extends SessionProfileSource {
  getBranch(fromId?: string): readonly unknown[];
@@ -124,14 +134,22 @@ type ForkSnapshot = {
  owner: object;
  generation: number;
  source: SessionProfileSource;
- scope: Capture;
- path: Entry[];
+ scope: Location;
+ /** The copied path as chain links: structure and profile records only. */
+ links: string[];
  leaf: string | null;
  failed: Set<string>;
  untrusted: Set<string>;
  ambiguous: boolean;
 };
-type ForkTransfer = ForkSnapshot & { targetFile?: string; consumed: boolean };
+type ForkTransfer = Omit<ForkSnapshot, "links"> & {
+ targetFile?: string;
+ consumed: boolean;
+ links?: string[];
+ /** The copied path as whole entries: what a controller from before links
+  * stored. After a live update it can still be the source of a fork. */
+ path?: unknown[];
+};
 type ForkStore = {
  version: 1;
  preparations: WeakMap<object, ForkSnapshot>;
@@ -171,14 +189,29 @@ function detached<T>(value: T): T {
 function unavailable(reason: SessionProfileControllerReason): SessionProfileAppendOutcome {
  return { status: "indeterminate", state: { status: "indeterminate", reason } };
 }
-function sameScope(a: Capture, b: Capture): boolean {
+function sameScope(a: Location, b: Location): boolean {
  return a.session === b.session && a.file === b.file;
 }
-function prefix(a: Entry[], b: Entry[]): boolean {
- return b.length >= a.length && isDeepStrictEqual(a, b.slice(0, a.length));
+function linkEntry(link: string): Entry {
+ return JSON.parse(link);
 }
-function noConversation(branch: Entry[]): boolean {
- return !branch.some((entry) => entry.type === "message");
+/** The observable chain of a public branch, or a throw the caller fails closed on. */
+function observe(raw: readonly unknown[]): Chain {
+ if (!Array.isArray(raw)) throw new Error("branch");
+ // Match the reader's own-field requirements before JSON can hide inherited
+ // metadata or an entry's toJSON can manufacture otherwise missing fields.
+ for (const value of raw) {
+  if (
+   isSessionProfileFamilyEntry(value) &&
+   !hasSessionProfileCandidateMetadata(value)
+  )
+   throw new Error("profile-metadata");
+ }
+ const chain = readSessionProfileChain(raw);
+ if (chain.ids.some((id) => typeof id !== "string" || !id))
+  throw new Error("metadata");
+ if (new Set(chain.ids).size !== chain.ids.length) throw new Error("duplicate");
+ return chain as Chain;
 }
 
 /**
@@ -207,39 +240,14 @@ export function createSessionProfileAppendController(
  let generation = 0;
  const identity = {};
  let active: Scope | undefined;
- let readFile: ((file: string) => string) | undefined =
-  options.readFile ?? ((file: string) => readFileSync(file, "utf8"));
+ let readFile = options.readFile;
  function capture(): Capture {
   if (!source) throw new Error("detached-source");
   const session = source.getSessionId(),
    file = source.getSessionFile();
   if (!session || (file !== undefined && (typeof file !== "string" || !file)))
    throw new Error("source");
-  const raw = source.getBranch();
-  if (!Array.isArray(raw)) throw new Error("branch");
-  // Match the reader's own-field requirements before JSON can hide inherited
-  // metadata or an entry's toJSON can manufacture otherwise missing fields.
-  for (const value of raw) {
-   if (
-    isSessionProfileFamilyEntry(value) &&
-    !hasSessionProfileCandidateMetadata(value)
-   )
-    throw new Error("profile-metadata");
-  }
-  const branch = detached(raw) as Entry[];
-  if (
-   branch.some(
-    (entry) =>
-     !entry ||
-     typeof entry !== "object" ||
-     typeof entry.id !== "string" ||
-     !entry.id,
-   )
-  )
-   throw new Error("metadata");
-  if (new Set(branch.map((entry) => entry.id)).size !== branch.length)
-   throw new Error("duplicate");
-  return { session, file, branch };
+  return { session, file, chain: observe(source.getBranch()) };
  }
  function scope(c: Capture): Scope {
   let files = scopes.get(c.session);
@@ -267,22 +275,27 @@ export function createSessionProfileAppendController(
  }
  function stable(c: Capture): boolean {
   const now = capture();
-  return sameScope(c, now) && isDeepStrictEqual(c.branch, now.branch);
+  return sameScope(c, now) && sameLinks(c.chain.links, now.chain.links);
  }
+ // Compares the captured branch with the file. Every caller then checks
+ // stable(c) before it uses the result, so nothing here re-reads the branch.
  function authority(c: Capture, s: Scope) {
   let missing = c.file === undefined;
-  const state = readSessionProfileDisk(source, {
+  const state = corroborateSessionProfile(c.session, c.file, c.chain, {
    knownFailedEntryIds: s.failed,
-   readFile(file) {
+   *readFile(file) {
     try {
-     if (!readFile) throw new Error("detached-reader");
-     const text = readFile(file);
-     s.established = true;
-     return text;
+     for (const line of sessionProfileLines(file, readFile)) {
+      // A file that gave a line exists, even if a later read throws ENOENT.
+      s.established = true;
+      yield line;
+     }
     } catch (error) {
      missing = (error as NodeJS.ErrnoException)?.code === "ENOENT";
-     if (!missing) s.established = true;
      throw error;
+    } finally {
+     // Also when the reader stops early on a line it rejects.
+     if (!missing) s.established = true;
     }
    },
   });
@@ -296,18 +309,17 @@ export function createSessionProfileAppendController(
     !s.established &&
     !s.ambiguous &&
     s.failed.size === 0 &&
-    noConversation(c.branch) &&
-    stable(c),
+    !c.chain.links.some((link) => linkEntry(link).type === "message"),
   };
  }
  function selected(c: Capture, s: Scope): Entry | undefined {
-  return c.branch.findLast((entry) => isSessionProfileFamilyEntry(entry) && !s.failed.has(entry.id));
+  return c.chain.records.findLast(({ entry }) => !s.failed.has(entry.id))?.entry;
  }
  function uncertainSelection(c: Capture, s: Scope): boolean {
   // Under unknown branch movement, even the raw newest family entry must be
   // a separately corroborated recovery. Exclusion cannot revive an older
   // certified selection when the newest entry's provenance is ambiguous.
-  const latest = c.branch.findLast(isSessionProfileFamilyEntry);
+  const latest = c.chain.records.at(-1)?.entry;
   return (
    (latest !== undefined && s.untrusted.has(latest.id)) ||
    (s.uncertain &&
@@ -384,7 +396,7 @@ export function createSessionProfileAppendController(
       source.getSessionId() === before.session &&
       source.getSessionFile() === before.file
      ) {
-      const old = new Set(before.branch.map((entry) => entry.id));
+      const old = new Set(before.chain.ids);
       for (const value of source.getBranch()) {
        if (value && typeof value === "object") {
         const entry = value as Entry;
@@ -413,11 +425,13 @@ export function createSessionProfileAppendController(
    changed.pending = undefined;
    return unavailable("append-scope-changed");
   }
-  const oldIds = new Set(before.branch.map((entry) => entry.id));
-  const added = after.branch.filter((entry) => !oldIds.has(entry.id));
+  const oldIds = new Set(before.chain.ids);
+  const added = after.chain.ids.filter((id) => !oldIds.has(id));
+  const extended = startsWithLinks(after.chain.links, before.chain.links);
   if (threw) {
-   for (const entry of added) if (isSessionProfileFamilyEntry(entry)) s.failed.add(entry.id);
-   if (!prefix(before.branch, after.branch)) {
+   for (const { entry } of after.chain.records)
+    if (!oldIds.has(entry.id)) s.failed.add(entry.id);
+   if (!extended) {
     s.ambiguous = true;
     s.uncertain = true;
    }
@@ -437,27 +451,28 @@ export function createSessionProfileAppendController(
   }
   // Public branch evidence, never the callback's return value, identifies the
   // one new selected profile record. Neither old nor mismatched records count.
-  const entry = added[0];
+  const last = after.chain.records.at(-1);
   if (
-   !prefix(before.branch, after.branch) ||
+   !extended ||
    added.length !== 1 ||
-   !entry ||
-   after.branch.at(-1)?.id !== entry.id ||
-   entry.type !== "custom" ||
-   entry.customType !== SESSION_PROFILE_CUSTOM_TYPE ||
-   !isDeepStrictEqual(entry.data, payload) ||
-   s.failed.has(entry.id)
+   !last ||
+   last.entry.id !== added[0] ||
+   last.index !== after.chain.ids.length - 1 ||
+   last.entry.customType !== SESSION_PROFILE_CUSTOM_TYPE ||
+   !isDeepStrictEqual(last.entry.data, payload) ||
+   s.failed.has(last.entry.id)
   ) {
    s.ambiguous = true;
    s.uncertain = true;
    return unavailable("append-record-ambiguous");
   }
+  const { entry } = last;
   try {
    const observed = authority(after, s);
    if (!stable(after)) return unavailable("source-changed");
    if (
     observed.state.status !== "indeterminate" &&
-    observed.state.entryIndex === after.branch.length - 1
+    observed.state.entryIndex === last.index
    ) {
     s.ambiguous = false;
     s.certified.set(entry.id, detached(entry));
@@ -503,11 +518,10 @@ export function createSessionProfileAppendController(
    refresh: () => (live() ? refresh() : unavailable("detached-source")),
   };
  }
- function negativeEvidence(path: Entry[], s?: Scope) {
+ function negativeEvidence(records: Chain["records"], s?: Scope) {
   const failed = new Set<string>(),
    untrusted = new Set<string>();
-  for (const entry of path) {
-   if (!isSessionProfileFamilyEntry(entry)) continue;
+  for (const { entry } of records) {
    if (s?.failed.has(entry.id)) failed.add(entry.id);
    if (
     s?.untrusted.has(entry.id) ||
@@ -529,14 +543,15 @@ export function createSessionProfileAppendController(
    )
     throw new Error("fork-source");
    const c = capture();
-   const selected = detached(view.getEntry(target.entryId)) as Entry & {
-    message?: { role?: string };
-   };
+   const rawSelected = view.getEntry(target.entryId) as
+    | { message?: { role?: string } }
+    | undefined;
+   const selected = linkEntry(readSessionProfileChain([rawSelected]).links[0]);
    if (
     !selected ||
     selected.id !== target.entryId ||
     (target.position === "before" &&
-     (selected.type !== "message" || selected.message?.role !== "user"))
+     (selected.type !== "message" || rawSelected?.message?.role !== "user"))
    )
     throw new Error("fork-target");
    const leaf =
@@ -545,24 +560,8 @@ export function createSessionProfileAppendController(
      : (selected.parentId as string | null);
    if (leaf !== null && (typeof leaf !== "string" || !leaf))
     throw new Error("fork-target");
-   const raw = leaf === null ? [] : view.getBranch(leaf);
-   if (!Array.isArray(raw)) throw new Error("fork-path");
-   for (const value of raw) {
-    if (!value || typeof value !== "object") throw new Error("fork-metadata");
-    const e = value as Entry;
-    if (
-     isSessionProfileFamilyEntry(e) &&
-     !hasSessionProfileCandidateMetadata(e)
-    )
-     throw new Error("fork-metadata");
-   }
-   const path = detached(raw) as Entry[];
-   if (
-    (leaf !== null && path.at(-1)?.id !== leaf) ||
-    path.some((e) => typeof e.id !== "string" || !e.id) ||
-    new Set(path.map((e) => e.id)).size !== path.length ||
-    !stable(c)
-   )
+   const path = observe(leaf === null ? [] : view.getBranch(leaf));
+   if ((leaf !== null && path.ids.at(-1) !== leaf) || !stable(c))
     throw new Error("fork-path");
    const s = scopes.get(c.session)?.get(c.file);
    const token = Object.freeze({}) as SessionProfileForkPreparation;
@@ -570,10 +569,10 @@ export function createSessionProfileAppendController(
     owner: identity,
     generation,
     source,
-    scope: c,
-    path,
+    scope: { session: c.session, file: c.file },
+    links: path.links,
     leaf,
-    ...negativeEvidence(path, s),
+    ...negativeEvidence(path.records, s),
    });
    return { status: "captured", evidence: token };
   } catch {
@@ -597,16 +596,17 @@ export function createSessionProfileAppendController(
     )
      throw new Error("fork-preparation");
     const view = source as SessionProfileForkView;
-    const path =
-     prepared.leaf === null ? [] : detached(view.getBranch(prepared.leaf));
+    const path = observe(
+     prepared.leaf === null ? [] : view.getBranch(prepared.leaf),
+    );
     if (
-     !isDeepStrictEqual(prepared.path, path) ||
+     !sameLinks(prepared.links, path.links) ||
      !stable(current) ||
      (current.file !== undefined && !context.targetSessionFile)
     )
      throw new Error("fork-transition");
     const latest = negativeEvidence(
-     prepared.path,
+     path.records,
      scopes.get(current.session)?.get(current.file),
     );
     token = Object.freeze({}) as SessionProfileForkHandoff;
@@ -660,13 +660,19 @@ export function createSessionProfileAppendController(
    (c.file === undefined && view !== evidence.source)
   )
    throw new Error("fork-destination");
-  const expected = evidence.path.filter((e) => e.type !== "label");
+  // With neither field this throws, and attach marks the destination ambiguous.
+  const links =
+   evidence.links ?? readSessionProfileChain(evidence.path!).links;
+  const path = links.map(linkEntry);
+  const expected = path.filter((e) => e.type !== "label");
   // The source cut may itself be a removed label. Its destination boundary is
   // the last retained record, not an original label ID or a recreated label.
   const copyLeaf = expected.at(-1)?.id ?? null;
   // Validate the actual destination cut, not a matching ancestor subbranch.
   // Recreated labels may follow the cut, but no later retained record may.
-  const copied = c.branch.filter((e) => e.type !== "label");
+  const copied = c.chain.links
+   .map(linkEntry)
+   .filter((e) => e.type !== "label");
   // Orphan recovery can produce a suffix, not a fabricated complete ancestry.
   const suffix = expected.slice(expected.length - copied.length);
   if (
@@ -677,7 +683,7 @@ export function createSessionProfileAppendController(
    throw new Error("fork-path");
   const replacements = new Map<string, string>();
   let labels: string[] = [];
-  for (const e of evidence.path) {
+  for (const e of path) {
    if (e.type === "label") {
     labels.push(e.id);
     continue;
@@ -699,7 +705,7 @@ export function createSessionProfileAppendController(
    if (evidence.untrusted.has(to.id)) s.untrusted.add(to.id);
   }
   if (!stable(c)) throw new Error("fork-source-changed");
-  if (copied.some(isSessionProfileFamilyEntry) && evidence.ambiguous) {
+  if (c.chain.records.length > 0 && evidence.ambiguous) {
    s.ambiguous = true;
    s.uncertain = true;
   }
@@ -715,8 +721,7 @@ export function createSessionProfileAppendController(
   detach();
   source = currentSource;
   appendEntry = currentAppend;
-  readFile =
-   currentOptions.readFile ?? ((file: string) => readFileSync(file, "utf8"));
+  readFile = currentOptions.readFile;
   scopes = sourceScopes.get(currentSource) ?? new Map();
   sourceScopes.set(currentSource, scopes);
   if (context.reason === "fork") {

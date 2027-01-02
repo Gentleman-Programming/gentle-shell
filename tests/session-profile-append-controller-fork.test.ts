@@ -66,6 +66,7 @@ function fork(
  target: SessionProfileForkTarget,
  copy: (prepared: boolean) => SessionManager,
  options: SessionProfileAppendOptions = {},
+ crossing: (handoff: object) => void = () => {},
 ) {
  const captured = parent.captureForkEvidence(target, manager);
  const previousSessionFile = manager.getSessionFile();
@@ -78,6 +79,7 @@ function fork(
    captured.status === "captured" ? captured.evidence : undefined,
  });
  if (inPlace) child = copy(captured.status === "captured");
+ if (handoff) crossing(handoff);
  let appends = 0;
  const append = (type: string, data: unknown) => {
   appends++;
@@ -455,4 +457,156 @@ test("empty destination cannot claim a prepared non-empty copied path", () => {
   status: "indeterminate",
   state: { status: "indeterminate", reason: "append-not-corroborated" },
  });
+});
+
+for (const position of ["before", "at"] as const) {
+ test(`fork ${position} copies past a compaction without stringifying image content`, () => {
+  const f = fixture();
+  const data = "iVBORw0KGgo".repeat(20_000);
+  const appendImage = () =>
+   f.manager.appendMessage({
+    role: "user",
+    content: [{ type: "image", data, mimeType: "image/png" }],
+    timestamp: 1,
+   });
+  appendImage();
+  f.controller.bind("retained", {});
+  const label = f.manager.appendLabelChange(f.manager.getLeafId()!, "kept");
+  flush(f.manager);
+  // Pi rewrites a removed label's firstKeptEntryId in the copy.
+  const cut = f.manager.appendCompaction("summary", label, 1);
+  const entryId = position === "at" ? cut : appendImage();
+  const target = { entryId, position };
+  const original = JSON.stringify;
+  let longest = 0;
+  JSON.stringify = ((...args: Parameters<typeof original>) => {
+   const text = original(...args);
+   longest = Math.max(longest, text?.length ?? 0);
+   return text;
+  }) as typeof original;
+  try {
+   assert.equal(
+    f.controller.captureForkEvidence(target, f.manager).status,
+    "captured",
+   );
+  } finally {
+   JSON.stringify = original;
+  }
+  assert.ok(longest > 0);
+  assert.ok(longest < data.length, `stringified ${longest} characters`);
+  name(
+   fork(f.controller, f.manager, target, () => persistedCopy(f.manager, cut))
+    .outcome,
+   "retained",
+  );
+ });
+}
+
+for (const changed of ["type", "timestamp", "firstKeptEntryId"] as const) {
+ test(`copied ordinary ${changed} mutation fails closed`, () => {
+  const f = fixture();
+  flush(f.manager);
+  f.controller.bind("trusted", {});
+  const cut = f.manager.appendCompaction("summary", f.manager.getLeafId()!, 1);
+  const forked = fork(
+   f.controller,
+   f.manager,
+   { entryId: cut, position: "at" },
+   () => {
+    const copy = persistedCopy(f.manager, cut);
+    (copy.getEntry(cut) as unknown as Record<string, unknown>)[changed] = "changed";
+    return copy;
+   },
+  );
+  assert.equal(forked.captured.status, "captured");
+  assert.deepEqual(forked.outcome, {
+   status: "indeterminate",
+   state: { status: "indeterminate", reason: "ambiguous-append" },
+  });
+ });
+}
+test("a prepared path changed before detach gives no handoff", () => {
+ const f = fixture();
+ flush(f.manager);
+ f.controller.bind("trusted", {});
+ const captured = f.controller.captureForkEvidence(
+  { entryId: f.manager.getLeafId()!, position: "at" },
+  f.manager,
+ );
+ assert.ok(captured.status === "captured");
+ (f.manager.getBranch()[0] as { timestamp: string }).timestamp = "changed";
+ assert.equal(
+  f.controller.detach({
+   reason: "fork",
+   targetSessionFile: "child.jsonl",
+   preparation: captured.evidence,
+  }),
+  undefined,
+ );
+});
+
+// A live update can leave the previous controller, which stored the copied path
+// as whole entries instead of links, on the source side of a fork.
+function asWholeEntries(path: readonly unknown[]) {
+ return (handoff: object) => {
+  const store = Reflect.get(
+   globalThis,
+   Symbol.for("gentle-pi.session-profile.fork-evidence"),
+  ) as { version: number; transfers: WeakMap<object, Record<string, unknown>> };
+  assert.equal(store.version, 1);
+  const { links, ...transfer } = store.transfers.get(handoff)!;
+  assert.ok(links);
+  store.transfers.set(handoff, {
+   ...transfer,
+   path: JSON.parse(JSON.stringify(path)),
+  });
+ };
+}
+for (const changed of [false, true]) {
+ test(`a transfer of whole entries from the previous controller ${changed ? "still rejects a changed copy" : "keeps the copied profile"}`, () => {
+  const f = fixture();
+  flush(f.manager);
+  f.controller.bind("trusted", {});
+  const cut = f.manager.appendCompaction("summary", f.manager.getLeafId()!, 1);
+  const forked = fork(
+   f.controller,
+   f.manager,
+   { entryId: cut, position: "at" },
+   () => {
+    const copy = persistedCopy(f.manager, cut);
+    if (changed) copy.getEntry(cut)!.timestamp = "changed";
+    return copy;
+   },
+   {},
+   asWholeEntries(f.manager.getBranch(cut)),
+  );
+  if (changed)
+   assert.deepEqual(forked.outcome, {
+    status: "indeterminate",
+    state: { status: "indeterminate", reason: "ambiguous-append" },
+   });
+  else {
+   assert.equal(forked.outcome.status, "persisted");
+   name(forked.outcome, "trusted");
+  }
+ });
+}
+test("a transfer of whole entries from the previous controller keeps its failure quarantine", () => {
+ const f = fixture();
+ flush(f.manager);
+ f.controller.bind("trusted", {});
+ f.failing(true);
+ f.controller.bind("known-failed", {});
+ f.failing(false);
+ const cut = f.manager.getLeafId()!;
+ const forked = fork(
+  f.controller,
+  f.manager,
+  { entryId: cut, position: "at" },
+  () => persistedCopy(f.manager, cut),
+  {},
+  asWholeEntries(f.manager.getBranch(cut)),
+ );
+ assert.equal(forked.outcome.status, "persisted");
+ name(forked.outcome, "trusted");
 });

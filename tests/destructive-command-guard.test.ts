@@ -3,7 +3,7 @@ import test from "node:test";
 import { recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { __testing } from "../extensions/gentle-ai.ts";
 
-const { findSensitiveCommandPath, shellCommandWords } = __testing;
+const { evaluateGuardedCommand, findSensitiveCommandPath, shellCommandWords } = __testing;
 
 const destructive = [
 	`psql -c 'DROP TABLE users'`,
@@ -146,6 +146,169 @@ for (const command of [
 		assert.deepEqual(recognizeDestructiveCommands(command), []);
 	});
 }
+
+// gentle-shell#3689: a `#` comment (word-start only, outside quotes) must
+// not hide later backtick substitutions via an apostrophe in the comment,
+// and a backtick inside a comment runs nothing.
+test("shell comments do not hide backtick substitutions, and comment backticks run nothing (#3689)", () => {
+	for (const command of [
+		"# don't\necho `rm -rf data`",
+		"echo ok; # don't\necho `rm -rf data`",
+		'echo "# not a comment"; echo `rm -rf data`',
+		"echo '# not a comment'; echo `rm -rf data`",
+		"echo foo#bar `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ok # `rm -rf data`",
+		"# `rm -rf data`",
+		"echo ok # don't `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+	const both = recognizeDestructiveCommands("echo ok # `rm -rf ignored`\necho `rm -rf data`");
+	assert.equal(both.filter((match) => match.kind === "filesystem").length, 1);
+});
+
+// CodeRabbit on #3913: a `#` inside an unquoted parameter expansion is part
+// of the expansion word, not a comment, so it must not hide a backtick
+// substitution; a genuine comment after the expansion closes still hides it.
+test("a # inside a parameter expansion does not hide a backtick substitution (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:- #`rm -rf data`}",
+		"echo ${a:-${b:- #`rm -rf data`}}",
+		"echo ${a:-`rm -rf data`}",
+		'echo ${a:- "#`rm -rf data`"}',
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${a:-foo} # `rm -rf data`",
+		"echo $${a:- #`rm -rf data`}",
+		"echo '${' # `rm -rf data`",
+		"echo \\${a:- #`rm -rf data`}",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: a real comment inside a command substitution nested in
+// a parameter expansion stays a comment, so its apostrophe cannot open quote
+// state and hide a later backtick substitution; a genuine comment still hides
+// a backtick inside it.
+test("a real comment inside a nested command substitution does not hide a later backtick substitution (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$( # don't\n printf ok)}; echo `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$( # don't\n printf ok)}; echo ok # `rm -rf data`",
+		"echo ${a:-foo} # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: a `}` that is an argument inside a nested command
+// substitution does not close the enclosing parameter expansion, so the `#`
+// after it stays literal and the backtick substitution remains visible.
+test("a brace inside a nested command substitution does not close a parameter expansion (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$(printf %s }) #`rm -rf data`}",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$(printf %s x)} #`rm -rf data`",
+		"echo ${a:-foo} #`rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: shell word-start whitespace is only space, tab and
+// newline; CR and NBSP are word characters, so a `#` after them is literal
+// and cannot hide a backtick substitution.
+test("CR and NBSP before a # do not open a comment (#3913)", () => {
+	for (const command of [
+		"echo x\r#`rm -rf data`",
+		"echo x\u00a0#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo x #`rm -rf data`",
+		"echo x\t#`rm -rf data`",
+		"echo x\n#`rm -rf data`",
+		"echo x\r\n#`rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: a `#` immediately after `$(` is at word start in the
+// new command substitution, so it opens a comment whose apostrophe cannot hide
+// the trailing backtick substitution.
+test("a # immediately after a command substitution opener opens a comment (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$(# don't\n printf ok)}; echo `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$(# don't\n printf ok)}; echo ok # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: closing `$()` does not end the shell word, so a `#`
+// immediately after it is literal and the backtick substitution remains
+// visible; a space before `#` still opens a genuine comment, and closing an
+// ordinary nested subshell keeps its operator word-start behavior.
+test("a # after a closing command substitution is literal, after a nested subshell is a comment (#3913)", () => {
+	for (const command of [
+		"echo $(printf ok)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(printf ok) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: a `)` terminating a `case` pattern inside a command
+// substitution is not the substitution closer, so a `#` immediately after the
+// real closer stays literal and the backtick substitution remains visible.
+test("a case-pattern terminator inside a command substitution does not close it (#3913)", () => {
+	for (const command of [
+		"echo $(case x in x) printf ok;; esac)#`rm -rf data`",
+		"echo $(case x in (x) printf ok;; esac)#`rm -rf data`",
+		"echo $(case x in x) # don't\n printf ok;; esac)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(case x in x) printf ok;; esac) # `rm -rf data`",
+		"echo $(case x in (x) printf ok;; esac) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: `esac` is a reserved word only in command position.
+// As an argument inside a case body it must not close the live case, or a
+// later pattern `)` would be mistaken for the substitution closer and hide a
+// backtick substitution behind `#`; whitespace before `#` still opens a comment.
+test("an esac argument inside a case body does not close the live case (#3913)", () => {
+	for (const command of [
+		"echo $(case x in x) printf esac;; y) printf ok;; esac)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(case x in x) printf esac;; y) printf ok;; esac) # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: the reported esac-argument command must reach guard
+// evaluation as a filesystem data-loss confirmation; with whitespace before
+// `#` the backtick substitution is a genuine comment and nothing is guarded.
+test("an esac argument command still confirms filesystem data loss (#3913)", () => {
+	const config = { autonomousMode: false, guardedCommands: {} };
+	const evaluation = evaluateGuardedCommand("echo $(case x in x) printf esac;; y) printf ok;; esac)#`rm -rf data`", config);
+	assert.equal(evaluation.action, "confirm");
+	assert.equal(evaluation.dataLoss, true);
+	assert.equal(evaluateGuardedCommand("echo $(case x in x) printf esac;; y) printf ok;; esac) # `rm -rf data`", config).action, "not-guarded");
+});
+
+// CodeRabbit on #3913: `<(...)` and `>(...)` are word-producing process
+// substitutions, so a `#` immediately after their matching closer is literal
+// and the backtick substitution remains visible; `#` after whitespace or an
+// ordinary subshell operator still opens a comment.
+test("a # after a closing process substitution is literal, after whitespace is a comment (#3913)", () => {
+	for (const command of [
+		"echo <(printf ok)#`rm -rf data`",
+		"echo >(cat)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo <(printf ok) # `rm -rf data`",
+		"echo >(cat) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
 
 // Only a direct, unwrapped, unquoted `rm` exposes its literal targets; the
 // YOLO temp-scratch waiver has nothing to inspect anywhere else.

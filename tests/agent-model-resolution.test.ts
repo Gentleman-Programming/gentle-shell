@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { resolveAgentHomeDirectory, resolveEffectiveAgentModel, resolvePinnedAgentProfile } from "../lib/agent-model-resolution.ts";
 import type { AgentDefinition } from "../lib/agents-config.ts";
+import { TERMINAL_ERROR_CATEGORY as C, assistantErrorCategory } from "../lib/agents-protocol.ts";
+import { COOLDOWN_MS, ModelCooldown, pickModel, shouldFallBack } from "../lib/model-fallback-policy.ts";
 
 // gentle-shell#1731 S3/AC3: the subagent launch and the harness model-routing
 // fact resolve the effective subagent model through one helper, so the fact
@@ -101,6 +103,27 @@ test("resolvePinnedAgentProfile returns the launch profile with its model and th
 	assert.deepEqual(profile.model, { provider: "openai", id: "alpha" });
 	assert.equal(profile.thinking, "minimal");
 	assert.equal(profile.source.model, "profile");
+});
+
+test("an unclassified terminal error neither moves the conversation nor records a cooldown (CR #3916 architecture findings)", () => {
+	const category = assistantErrorCategory({ stopReason: "error", errorMessage: "Provider finish_reason: content_filter" });
+	assert.equal(category, C.UNAVAILABLE);
+	assert.equal(shouldFallBack(category), false, "unknown errors never move on");
+	const cooldown = new ModelCooldown();
+	const chain = [{ model: "other-provider/model" }];
+	cooldown.mark("acme/primary", category!, 1_000);
+	assert.equal(cooldown.available("acme/primary", 1_001), true, "no shared transient cooldown for an unknown cause");
+	assert.deepEqual(pickModel("acme/primary", chain, { cooldown, now: 1_001 }), { model: "acme/primary", fallback: false }, "a later independent launch starts on its explicit primary");
+});
+
+test("a classified insufficient-balance error still moves and cools down with the exhausted window", () => {
+	const category = assistantErrorCategory({ stopReason: "error", errorMessage: "402 insufficient_balance: insufficient balance" });
+	assert.equal(category, C.QUOTA);
+	assert.equal(shouldFallBack(category), true);
+	const cooldown = new ModelCooldown();
+	cooldown.mark("nan/model", category!, 1_000);
+	assert.equal(cooldown.available("nan/model", 1_000 + COOLDOWN_MS.exhausted - 1), false);
+	assert.deepEqual(pickModel("nan/model", [{ model: "openai/gpt" }], { cooldown, now: 1_001 }), { model: "openai/gpt", fallback: true });
 });
 
 test("resolveAgentHomeDirectory follows the environment, expands tildes, and keeps explicit overrides literal", () => {

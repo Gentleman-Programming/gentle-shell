@@ -1,11 +1,58 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TERMINAL_ERROR_CATEGORY as C } from "../lib/agents-protocol.ts";
+import { TERMINAL_ERROR_CATEGORY as C, assistantErrorCategory } from "../lib/agents-protocol.ts";
 import { COOLDOWN_MS, ModelCooldown, pickModel, sharedCooldown, shouldFallBack, syncUsageCooldown } from "../lib/model-fallback-policy.ts";
 
 test("only quota, auth and spent transient errors move a run to its next model", () => {
 	for (const category of [C.QUOTA, C.AUTH, C.RATE_LIMIT, C.PROVIDER_UNAVAILABLE, C.TIMEOUT, C.NETWORK]) assert.equal(shouldFallBack(category), true, category);
 	for (const category of [C.CONTEXT_LENGTH, C.INVALID_REQUEST, C.UNAVAILABLE, undefined]) assert.equal(shouldFallBack(category), false, String(category));
+});
+
+test("#3132 NaN 402 insufficient_balance is quota and falls back with the exhausted cooldown", () => {
+	const category = assistantErrorCategory({
+		stopReason: "error",
+		errorMessage: `402 {"error":{"message":"You have used this period's credits. Buy a credit pack at https://cloud.nan.builders/dashboard?buy=credits or wait until 2026-12-01 UTC (your renewal date).","type":"insufficient_balance","param":null,"code":"insufficient_balance"}}`,
+	});
+	assert.equal(category, C.QUOTA);
+	assert.equal(shouldFallBack(category), true);
+	assert.equal(assistantErrorCategory({ stopReason: "error", errorMessage: `402 {"error":{"message":"monthly cap reached","type":"monthly_cap_reached","code":"monthly_cap_reached"}}` }), C.QUOTA);
+	assert.equal(assistantErrorCategory({ stopReason: "error", errorMessage: "insufficient balance" }), C.QUOTA);
+	const cooldown = new ModelCooldown();
+	cooldown.mark("nan/model", category!, 1_000);
+	assert.equal(cooldown.available("nan/model", 1_000 + COOLDOWN_MS.exhausted - 1), false);
+	assert.equal(cooldown.available("nan/model", 1_000 + COOLDOWN_MS.exhausted), true);
+});
+
+test("#3868 antigravity login missing or expired is auth and falls back with the exhausted cooldown", () => {
+	const category = assistantErrorCategory({
+		stopReason: "error",
+		errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn.",
+	});
+	assert.equal(category, C.AUTH);
+	assert.equal(shouldFallBack(category), true);
+	const cooldown = new ModelCooldown();
+	cooldown.mark("antigravity/model", category!, 1_000);
+	assert.equal(cooldown.available("antigravity/model", 1_000 + COOLDOWN_MS.exhausted - 1), false);
+	assert.equal(cooldown.available("antigravity/model", 1_000 + COOLDOWN_MS.exhausted), true);
+});
+
+test("#3695 an unclassified terminal error never advances the chain nor records a cooldown; definitively non-retryable categories still do not", () => {
+	const category = assistantErrorCategory({ stopReason: "error", errorMessage: "Provider finish_reason: content_filter" });
+	assert.equal(category, C.UNAVAILABLE);
+	assert.equal(shouldFallBack(category), false, "unknown errors never move on (#3916)");
+	assert.equal(assistantErrorCategory({ stopReason: "error", errorMessage: "" }), C.UNAVAILABLE);
+	const cooldown = new ModelCooldown();
+	cooldown.mark("acme/model", category!, 1_000);
+	assert.equal(cooldown.available("acme/model", 1_001), true, "unknown cause records no shared cooldown");
+	assert.deepEqual(pickModel("acme/model", [{ model: "openai/gpt" }], { cooldown, now: 1_001 }), { model: "acme/model", fallback: false }, "later independent work starts on its explicit primary");
+	for (const [message, expected] of [
+		["400 prompt is too long: maximum context length exceeded", C.CONTEXT_LENGTH],
+		["400 invalid request: bad schema", C.INVALID_REQUEST],
+	] as const) {
+		const denied = assistantErrorCategory({ stopReason: "error", errorMessage: message });
+		assert.equal(denied, expected, message);
+		assert.equal(shouldFallBack(denied), false, message);
+	}
 });
 
 test("a model that ran out cools down for every agent; exhausted limits wait longer than transient ones", () => {

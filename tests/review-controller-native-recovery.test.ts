@@ -979,7 +979,7 @@ test("registered RECOVER relays the committed receipt when the run is cancelled 
 });
 
 test("registered RECOVER keeps a remembered foreign root for the successor STATUS", async (t) => {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-recover-root-")));
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-recover-root-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 	git("init", "-q");

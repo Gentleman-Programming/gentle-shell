@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfaces, allowedEditSurfacesForAgent, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { normalizeSurfaceEntry, surfacesOverlap } from "../lib/writer-surfaces.ts";
 
 // cost-speed P9b: a rejected `## Allowed edit surfaces` section names the invalid entry (quoted, bounded,
 // control characters escaped), its position, why it is invalid and the fix, then one short rule sentence.
@@ -31,7 +32,7 @@ test("the rule sentence is the exported constant, sent once, after the specific 
 for (const [label, section, expected] of [
 	["prose after a blank line", "src/a.ts\n\nRequirements: one parent transaction.", entry("Requirements: one parent transaction.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
 	["list-marked prose", "- src/a.ts\n- Then run the focused test file.", entry("- Then run the focused test file.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
-	["trailing comment after a path", "src/a.ts  # the model", entry("src/a.ts  # the model", "non-empty line 1", "has text after the path; move that text below another Markdown heading")],
+	["annotated comma list", "src/a.ts,src/b.ts (note)", entry("src/a.ts,src/b.ts (note)", "non-empty line 1", "lists several paths; put one path per line")],
 	["path with spaces, no backticks", "- docs/with space.md", entry("- docs/with space.md", "non-empty line 1", "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading")],
 	["prose that is never a path", "- ~ notes for later", entry("- ~ notes for later", "non-empty line 1", "is not a path; move it below another Markdown heading")],
 	["absolute path", "- /etc/passwd", entry("- /etc/passwd", "non-empty line 1", "is absolute or home-relative; use a repository-relative path")],
@@ -93,7 +94,7 @@ test("echo is bounded to 80 UTF-8 bytes and secret-looking values are masked", (
 	assert.match(token, /"- use \*\*\* here"/);
 });
 
-// Messages only: the accept/reject decision is the one the existing pins hold.
+// Messages only, except #3921: an annotated entry (path + a documented annotation marker) admits its path.
 test("accepted inputs stay accepted", () => {
 	for (const [section, paths] of [
 		["src/a.ts", ["src/a.ts"]],
@@ -105,6 +106,14 @@ test("accepted inputs stay accepted", () => {
 		["./src/a.ts", ["./src/a.ts"]],
 		["#Return", ["#Return"]],
 		["   src/a.ts   ", ["src/a.ts"]],
+		// #3921: annotated entries admit the path token and drop the annotation (bare and backticked).
+		["- `src/a.ts` \u2014 new file", ["src/a.ts"]],
+		["`src/a.ts` (new)", ["src/a.ts"]],
+		["src/a.ts (new file)", ["src/a.ts"]],
+		["src/a.ts  # the model", ["src/a.ts"]],
+		["src/a.ts: the parser", ["src/a.ts"]],
+		["- src/app.ts (the entry point)", ["src/app.ts"]],
+		["src/a.ts:", ["src/a.ts"]], // bare trailing colon, nothing after it (#3969 review)
 	] as const) {
 		const task = `Task.\n${H}${section}\n## Return\nReport`;
 		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
@@ -113,12 +122,140 @@ test("accepted inputs stay accepted", () => {
 });
 
 test("rejected inputs stay rejected", () => {
-	for (const section of ["", "Requirements: x.", "src/a.ts  # c", "/abs", ".", "..", "**/*.ts", "a b/c.md", "src/a\u0007.ts", "-", "`x", "    ## Return", "``"]) {
+	for (const section of ["", "Requirements: x.", "src/a.ts notes", "/abs", ".", "..", "**/*.ts", "a b/c.md", "src/a\u0007.ts", "-", "`x", "    ## Return", "``"]) {
 		const task = `${H}${section}`;
 		assert.equal(allowedEditSurfaces(task), undefined, JSON.stringify(section));
 		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task })?.block, true, JSON.stringify(section));
 	}
 	assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-explore", task: "no heading" }), undefined, "non-writers are untouched");
+});
+
+// #3921: the remaining documented annotation forms admit their path; annotated malformed
+// first tokens (absolute, `..`, root glob) and prose still reject. The five forms pinned as
+// rejections before #3921 now sit in "accepted inputs stay accepted" above.
+test("annotated entries admit their path and drop the annotation (#3921)", () => {
+	for (const [section, paths] of [
+		["- design/site/02-page.html (generated only by running the build script)", ["design/site/02-page.html"]],
+		["src/a.ts \u2013 new file", ["src/a.ts"]],
+		["src/a.ts - new file", ["src/a.ts"]],
+		["src/a.ts // the model", ["src/a.ts"]],
+		["src/a.ts : the parser", ["src/a.ts"]],
+		["`docs/with space.md` (generated)", ["docs/with space.md"]],
+		["src/**/*.test.ts (tests)", ["src/**/*.test.ts"]],
+		["src/{a,b}.ts (note)", ["src/{a,b}.ts"]], // comma inside a brace glob is not a list
+		["`docs/a,b.md` (note)", ["docs/a,b.md"]], // comma inside a backticked filename is not a list
+		["- src/a.ts\n- docs/guide.md (the guide)", ["docs/guide.md", "src/a.ts"]],
+	] as const) {
+		const task = `Task.\n${H}${section}\n## Return\nReport`;
+		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
+		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task }), undefined, section);
+	}
+	for (const section of ["Goal: do the thing", "/abs/path.ts (note)", "../x.ts (note)", "**/*.ts (note)", "src/a.ts,src/b.ts (note)"]) {
+		const task = `${H}${section}`;
+		assert.equal(allowedEditSurfaces(task), undefined, section);
+		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task })?.block, true, section);
+	}
+});
+
+// #3921 review: annotation stripping belongs at admission only. An admitted path that itself
+// contains ` - ` must survive normalizeSurfaceEntry unchanged, or overlap checks miss conflicts.
+test("an admitted backticked path containing ` - ` still overlaps a matching glob (#3921 review)", () => {
+	const admitted = allowedEditSurfaces(`${H}\`docs/foo - bar.md\``);
+	assert.deepEqual(admitted, ["docs/foo - bar.md"]);
+	assert.equal(normalizeSurfaceEntry("docs/foo - bar.md"), "docs/foo - bar.md");
+	assert.equal(surfacesOverlap(admitted![0], "docs/*bar.md"), true);
+});
+
+// #3969 review: a bare trailing colon admits the colon-less path, so its overlap key equals
+// the colon-less form instead of staying disjoint from it.
+test("a bare trailing colon admits the colon-less path and overlaps it (#3969 review)", () => {
+	const admitted = allowedEditSurfaces(`${H}src/a.ts:`);
+	assert.deepEqual(admitted, ["src/a.ts"]);
+	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
+});
+
+// #3969 architecture review: a literal trailing-colon path (admitted backticked) must overlap
+// BOTH its colon-less alias (the bare spelling's reserved path) and globs matching the literal
+// spelling — checking only the stripped alias would miss the latter, and vice versa.
+test("a literal trailing-colon path overlaps its colon-less alias and matching globs (#3969 architecture review)", () => {
+	const admitted = allowedEditSurfaces(`${H}\`src/a.ts:\``);
+	assert.deepEqual(admitted, ["src/a.ts:"]);
+	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts:");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true, "colon-less alias");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts?"), true, "glob matching the literal colon");
+	assert.equal(surfacesOverlap("docs/foo:", "docs/foo:/bar.md"), true, "literal directory scope");
+	assert.equal(surfacesOverlap("`src/:`", "src/a.ts"), true, "alias of src/: normalizes to src");
+	assert.equal(surfacesOverlap("src/.:", "src/a.ts"), true, "alias of src/.: normalizes to src");
+	assert.equal(surfacesOverlap(admitted![0], "src/b.ts"), false, "unrelated paths stay disjoint");
+});
+
+// #3969 rollback: the persisted prompt carries the admitted surfaces backticked, a form the
+// pre-#3921 parser already accepts, so continuation inheritance survives rollback. The fixture
+// below reproduces that parser's one relevant rule: whitespace in an unquoted entry rejects.
+function preAnnotationSurfaces(prompt: string): string[] | undefined {
+	const section = prompt.split(H)[1];
+	if (section === undefined) return undefined;
+	const paths: string[] = [];
+	for (const raw of section.split("\n")) {
+		if (/^ {0,3}#{1,6} /.test(raw)) break;
+		const line = raw.replace(/^ {0,3}/, "").replace(/^(?:[-*+]|\d+[.)]) +/, "").replace(/ +$/, "");
+		if (!line) continue;
+		const quoted = line.match(/^`([^`]+)`$/);
+		const path = quoted?.[1] ?? line;
+		if (!quoted && /\p{White_Space}/u.test(path)) return undefined;
+		paths.push(path);
+	}
+	return paths.sort();
+}
+
+test("normalized prompt rewrites annotated entries to backticked admitted paths and survives the old parser (#3969 rollback)", () => {
+	const prompt = `Task.\n\n${H}- src/app.ts (the entry point)\n- design/page.html (generated only)\n\n## Return\nReport`;
+	const surfaces = allowedEditSurfaces(prompt);
+	assert.deepEqual(surfaces, ["design/page.html", "src/app.ts"]);
+	assert.equal(preAnnotationSurfaces(prompt), undefined, "old parser rejects the annotated original");
+	const persisted = withNormalizedAllowedEditSurfaces(prompt, surfaces!);
+	assert.match(persisted, /`src\/app\.ts`/);
+	assert.ok(persisted.endsWith("## Return\nReport"), "text after the section is preserved");
+	assert.deepEqual(preAnnotationSurfaces(persisted), surfaces, "old parser reads the persisted form");
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, persisted);
+	assert.deepEqual(allowedEditSurfaces(inherited), surfaces);
+});
+
+test("legacy saved prompt without the persisted form falls back to re-parsing (#3969 rollback)", () => {
+	const legacy = `Task.\n\n${H}- src/app.ts\n- design/page.html\n\n## Return\nReport`;
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, legacy);
+	assert.deepEqual(allowedEditSurfaces(inherited), ["design/page.html", "src/app.ts"]);
+	assert.equal(withNormalizedAllowedEditSurfaces("no section here", ["src/a.ts"]), "no section here");
+});
+
+// #3969 review: scope supplied only through context must still persist — the task record
+// saves only the prompt, so the canonical section is appended there when the prompt has none.
+test("context-only surfaces persist into the prompt and survive continuation (#3969 review)", () => {
+	const prompt = "Implement the entry point.";
+	const context = `${H}- src/app.ts (entry point)`;
+	const surfaces = allowedEditSurfaces(prompt, context);
+	assert.deepEqual(surfaces, ["src/app.ts"]);
+	const persisted = withPersistedAllowedEditSurfaces(prompt, surfaces!);
+	assert.deepEqual(preAnnotationSurfaces(persisted), ["src/app.ts"], "old parser reads the appended section");
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, persisted);
+	assert.deepEqual(allowedEditSurfaces(inherited), ["src/app.ts"]);
+	// A prompt that already carries the section is normalized in place, never duplicated.
+	const own = withPersistedAllowedEditSurfaces(prompt + `\n\n${H}src/app.ts (entry point)`, surfaces!);
+	assert.equal(own.split("## Allowed edit surfaces").length - 1, 1);
+	assert.deepEqual(preAnnotationSurfaces(own), ["src/app.ts"]);
+});
+
+// #3969 architecture review: Judgment Day dispatch keeps literal parsing — a bare trailing
+// colon in its canonical section reserves the literal path (the worker receives the original
+// batch), so a glob matching the literal still conflicts at the registry. Generic writers
+// keep the stripped bare-colon admission pinned above.
+test("Judgment Day admission preserves a bare trailing colon literally (#3969 architecture review)", () => {
+	const task = `${H}src/a.ts:`;
+	assert.deepEqual(allowedEditSurfacesForAgent("jd-fix-agent", task), ["src/a.ts:"]);
+	assert.deepEqual(allowedEditSurfacesForAgent("gentle-ai-worker", task), ["src/a.ts"]);
+	assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "jd-fix-agent", task }), undefined);
+	assert.equal(surfacesOverlap(allowedEditSurfacesForAgent("jd-fix-agent", task)![0], "src/a.ts?"), true, "registry claim vs glob matching the literal");
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the
@@ -138,11 +275,6 @@ function applyFix(entry: string, message: string, intent: "path" | "prose"): str
 }
 
 for (const [entry, why, intent, expected] of [
-	["- `src/a.ts` \u2014 new file", "has text outside its backticked path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["`src/a.ts` (new)", "has text outside its backticked path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts (new file)", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts  # the model", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts: the parser", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
 	["src/a.ts, src/b.ts", "lists several paths; put one path per line", "path", ["src/a.ts", "src/b.ts"]],
 	["Files: src/a.ts", "has a label before the path; keep only the path", "path", ["src/a.ts"]],
 	["docs/my file.md", "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading", "path", ["docs/my file.md"]],

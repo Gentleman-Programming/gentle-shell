@@ -256,7 +256,8 @@ test("a comment being written keeps its element and view when the panel toggles 
 	canvas.viewport.rect = { left: 0, top: 50, width: 1800, height: 900 };
 	canvas.document.getElementById("gd-panel-toggle").dispatch("click");
 	assert.equal(popover.hidden, false, "the comment box stays open");
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "01-a.html · #cta");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "First · Buy now", "named by its text");
+	assert.equal(canvas.document.getElementById("gd-popover-target").title, "01-a.html · #cta", "the selector in the tooltip");
 	assert.equal(canvas.world.style.transform, view, "the view waits until the comment box closes");
 	// Once it closes, the next size change fits again.
 	canvas.document.getElementById("gd-popover-cancel").dispatch("click");
@@ -276,7 +277,7 @@ test("a pick on another artboard clears the previous artboard's pick; a new pick
 	canvas.message(second.frame.contentWindow, inspectorPick(second.frame, pick));
 	assert.equal(clears(first), 1, "the first artboard's highlight is cleared");
 	assert.equal(clears(second), 0);
-	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "02-b.html · #cta");
+	assert.equal(canvas.document.getElementById("gd-popover-target").textContent, "Second · Buy now");
 });
 
 test("a comment whose element reports a 0x0 rect (hidden or not rendered) gets no pin", async () => {
@@ -295,4 +296,57 @@ test("a comment whose element reports a 0x0 rect (hidden or not rendered) gets n
 	const items = canvas.document.getElementById("gd-comment-list").children;
 	assert.equal(items.length, 2, "the hidden element's comment stays in the list");
 	assert.ok(items.every((item) => texts(item, "gd-badge-detached").length === 0), "a hidden element is not a detached comment");
+});
+
+test("the comment box's message sits beside Attach screenshot, never among the buttons", () => {
+	const html = read("index.html");
+	const at = html.indexOf('id="gd-popover-message"');
+	assert.ok(html.indexOf('<div class="gd-shot">') < at && at < html.indexOf('<div class="gd-popover-actions">'));
+	assert.match(read("canvas.css"), /\n\.gd-popover-message \{[^}]*flex: 1;[^}]*min-width: 0;/);
+});
+
+const openComment = async (canvas: CanvasFixture) => {
+	commentMode(canvas);
+	const { frame } = canvas.boards[0];
+	canvas.message(frame.contentWindow, inspectorPick(frame, { type: "gd:pick", selector: "header > button", excerpt: "Add a bike", rect: { x: 1, y: 1, width: 2, height: 2 } }));
+	assert.equal(canvas.document.getElementById("gd-popover").hidden, false);
+};
+
+/** A key pressed on a control of the comment box: the fake page does not nest them, so it is given to the box. */
+const pressIn = (canvas: CanvasFixture, id: string, init: Record<string, unknown>) => canvas.document.getElementById("gd-popover").dispatch("keydown", { target: canvas.document.getElementById(id), ...init });
+
+test("Ctrl+Enter and Cmd+Enter send the comment being written, once; Enter alone is a new line", async () => {
+	const canvas = await loadCanvas();
+	await openComment(canvas);
+	let submitted = 0;
+	(canvas.document.getElementById("gd-popover-form") as FakeElement & { requestSubmit(): void }).requestSubmit = () => { submitted += 1; };
+	assert.equal(pressIn(canvas, "gd-popover-text", { key: "Enter" }).defaultPrevented, false);
+	assert.equal(submitted, 0);
+	assert.equal(pressIn(canvas, "gd-popover-text", { key: "Enter", ctrlKey: true }).defaultPrevented, true);
+	assert.equal(pressIn(canvas, "gd-popover-text", { key: "Enter", metaKey: true }).defaultPrevented, true);
+	assert.equal(submitted, 2);
+	// A held key, a word still being composed, or a comment already on its way sends nothing more.
+	pressIn(canvas, "gd-popover-text", { key: "Enter", ctrlKey: true, repeat: true });
+	pressIn(canvas, "gd-popover-text", { key: "Enter", ctrlKey: true, isComposing: true });
+	canvas.document.getElementById("gd-popover-send").disabled = true;
+	pressIn(canvas, "gd-popover-text", { key: "Enter", ctrlKey: true });
+	assert.equal(submitted, 2);
+});
+
+test("Tab goes around the open comment box instead of to the designs behind it", async () => {
+	const canvas = await loadCanvas();
+	await openComment(canvas);
+	const at = (id: string) => canvas.document.getElementById(id);
+	at("gd-shot-preview").hidden = true;
+	at("gd-popover-text").focus();
+	assert.equal(pressIn(canvas, "gd-popover-text", { key: "Tab" }).defaultPrevented, false, "inside the box the browser moves on");
+	assert.equal(pressIn(canvas, "gd-popover-text", { key: "Tab", shiftKey: true }).defaultPrevented, true);
+	assert.equal(canvas.document.activeElement, at("gd-popover-send"));
+	assert.equal(pressIn(canvas, "gd-popover-send", { key: "Tab" }).defaultPrevented, true);
+	assert.equal(canvas.document.activeElement, at("gd-popover-text"));
+	// While a comment is on its way the last button is off: the one before it is the end.
+	at("gd-popover-send").disabled = true;
+	at("gd-popover-part").disabled = true;
+	pressIn(canvas, "gd-popover-text", { key: "Tab", shiftKey: true });
+	assert.equal(canvas.document.activeElement, at("gd-popover-cancel"));
 });

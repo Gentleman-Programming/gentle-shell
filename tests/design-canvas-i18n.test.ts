@@ -95,7 +95,7 @@ const ENGLISH = {
 	row: ["Move around the canvas", "Change", "Change the key for “Move around the canvas” (V)", "Reset"],
 	nav: "Navigating",
 	implement: ["Implement this", "Implement First in the project", "Confirm implementing First", "Send it to the session to implement?"],
-	shield: ["Use First", "Click to use this design", "First artboard"],
+	shield: ["Open First", "Click to open", "First artboard"],
 	docTitle: "Alpha · Gentle Design",
 };
 
@@ -112,7 +112,7 @@ const SPANISH = {
 	row: ["Moverte por el canvas", "Cambiar", "Cambiar la tecla de “Moverte por el canvas” (V)", "Restablecer"],
 	nav: "Navegando",
 	implement: ["Implementar", "Implementar First en el proyecto", "Confirmar la implementación de First", "¿Enviarla a la sesión para implementarla?"],
-	shield: ["Usar First", "Haz clic para usar este diseño", "Propuesta First"],
+	shield: ["Abrir First", "Haz clic para abrir", "Propuesta First"],
 	// The design's title and the product's name: nothing to translate.
 	docTitle: "Alpha · Gentle Design",
 };

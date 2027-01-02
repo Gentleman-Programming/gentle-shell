@@ -508,7 +508,7 @@ test("focus leaving the panel hides it after the grace, unless it stays in the p
 	assert.equal(shown(canvas), false, "Esc closes it at once");
 	assert.equal(esc.defaultPrevented, true, "and only it: Comment mode stays on");
 	assert.equal(canvas.document.activeElement?.id, "gd-viewport", "focus goes back to the canvas");
-	assert.equal($(canvas, "gd-status").textContent, "Comment mode: click an element in an artboard");
+	assert.equal($(canvas, "gd-status").textContent, "Click an element");
 
 	focusOn(canvas, 0);
 	inspect(canvas, first.frame, OFF);
@@ -541,7 +541,7 @@ test("while the panel shows, quick passes over other elements keep it, so the po
 	canvas.run();
 	assert.equal(title(), "p.or", "no report changes it while the pointer is on it");
 	$(canvas, "gd-inspector-fix").dispatch("click");
-	assert.equal($(canvas, "gd-popover-target").textContent, "01-a.html · main > p.or", "Ask the agent to fix opens the element the panel showed");
+	assert.equal($(canvas, "gd-popover-target").textContent, "First · or pay with card", "Ask the agent to fix opens the element the panel showed");
 	assert.match($(canvas, "gd-popover-text").value, /^Fix the values on main > p\.or /);
 });
 
@@ -793,7 +793,7 @@ test("Ask the agent to fix opens the comment box on that element, prefilled with
 	$(canvas, "gd-inspector-fix").dispatch("click");
 	assert.equal($(canvas, "gd-popover").hidden, false);
 	assert.equal(shown(canvas), false, "the comment box takes the panel's place");
-	assert.equal($(canvas, "gd-popover-target").textContent, "01-a.html · main > p.or");
+	assert.equal($(canvas, "gd-popover-target").textContent, "First · or pay with card");
 	const text = $(canvas, "gd-popover-text").value;
 	const lines = text.split("\n");
 	assert.equal(lines[0], "Fix the values on main > p.or that are off the design system (design/system.md):");

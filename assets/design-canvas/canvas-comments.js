@@ -30,7 +30,7 @@ const TEXT = Object.freeze({
 	error: "error",
 	save: "Save",
 	send: "Send",
-	commentMode: "Comment mode: click an element in an artboard",
+	commentMode: "Click an element",
 });
 
 const LIMITS = { pins: 500 };
@@ -227,9 +227,15 @@ export function init(ctx) {
 		const pin = board?.pins.querySelector(`[data-id="${win.CSS.escape(id)}"]`);
 		const target = pin ?? board?.frame;
 		if (!target) return;
+		// Mid-glide the artboard measures where it was, not where it is going.
+		actions.endGlide();
 		const viewport = els.viewport.getBoundingClientRect();
 		const rect = target.getBoundingClientRect();
+		actions.glide();
+		const { fitted } = state;
 		actions.panBy(viewport.left + viewport.width / 2 - (rect.left + rect.width / 2), viewport.top + viewport.height / 2 - (rect.top + rect.height / 2));
+		// Going to a comment isn't moving the view yourself: the next size change fits an overview again.
+		store.setView({ fitted });
 	}
 
 	async function setCommentStatus(id, status) {

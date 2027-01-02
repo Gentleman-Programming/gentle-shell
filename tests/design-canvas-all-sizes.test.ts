@@ -256,7 +256,7 @@ test("in All sizes every size frame takes picks; the popover opens beside the pi
 	phone.rect = { left: 100, top: 200, width: 150, height: 325 };
 	canvas.message(phone.contentWindow, inspectorPick(phone, PICK));
 	assert.equal(popover.hidden, false);
-	assert.equal($(canvas, "gd-popover-target").textContent, "01-a.html · #cta");
+	assert.equal($(canvas, "gd-popover-target").textContent, "First · Buy");
 	// The frame is shown at 150/390 of its width.
 	assert.equal(popover.style.left, `${100 + 30 * (150 / 390)}px`);
 	assert.equal(popover.style.top, `${200 + (40 + 20) * (150 / 390) + 8}px`);
@@ -629,4 +629,9 @@ test("index.html has the All sizes icon, and canvas.css styles the frames, the c
 	assert.match(section, /\.gd-commenting \.gd-size-scaled[^{]*{[^}]*outline:[^}]*var\(--gd-accent\)/);
 	assert.match(section, /\.gd-exporting \.gd-overflow-flag \{ visibility: hidden; \}/);
 	assert.ok(!/border-radius:\s*50%/.test(section), "S4: no dots");
+	// A phone's frame in a narrow canvas is about 60 px wide: its name and its warning still read.
+	assert.match(block(".gd-size-frame"), /container-type: inline-size;/);
+	assert.match(section, /@container \(max-width: 160px\) \{\n\t\.gd-size-head > \.gd-i, \.gd-size-dim, \.gd-size-scale \{ display: none; \}\n\t\.gd-size-head > \.gd-i \+ \* \{ margin-left: 0; \}\n\}/, "the three names alone, all alike");
+	assert.match(section, /@container \(max-width: 90px\) \{\n\t\.gd-overflow-flag \{[^}]*right: 0;[^}]*\}/);
+	assert.match(section, /@container \(max-width: 60px\) \{\n\t\.gd-overflow-text \{ font-size: 0; \}\n\t\.gd-overflow-text::before \{ content: "!";/);
 });

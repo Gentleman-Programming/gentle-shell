@@ -86,6 +86,7 @@ test("boot registers window listeners in main's order, with and without ResizeOb
 		boot(win, doc);
 		// blur: Space held to pan lets go when the window loses focus (canvas-layout.js); languagechange: Match the browser follows it (canvas-i18n.js).
 		assert.deepEqual(order, ro ? ["blur", "message", "resize", "resize", "languagechange"] : ["blur", "message", "resize", "resize", "resize", "languagechange"]);
-		assert.deepEqual(observed, ro ? [doc.getElementById("gd-viewport")] : []);
+		// The comment box moves up as it grows (canvas-popover.js).
+		assert.deepEqual(observed, ro ? [doc.getElementById("gd-popover"), doc.getElementById("gd-viewport")] : []);
 	}
 });

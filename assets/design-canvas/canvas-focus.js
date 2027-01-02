@@ -4,7 +4,7 @@
 // out below the artboard's label (layoutSizes).
 
 // canvas-layout S5: an open artboard keeps 8 px from the viewport's edges, and 48 px below it for the
-// floating "Back to canvas" button (32 px high, 8 px from the bottom).
+// floating "Back to canvas" button (32 px high, 8 px from the bottom). A host has the way back in its own bar.
 const FOCUS_MARGIN = 8;
 const BACK_SPACE = 48;
 // Every focus session starts at Desktop.
@@ -20,6 +20,7 @@ export function init(ctx) {
 	const { els, store, actions } = ctx;
 	const { state } = store;
 	const T = ctx.i18n.text("focus", TEXT);
+	const spaceBelow = () => (actions.hosted() ? FOCUS_MARGIN : BACK_SPACE);
 
 	function allBoards() {
 		return state.systemBoard ? [state.systemBoard, ...state.boards] : state.boards;
@@ -110,6 +111,8 @@ export function init(ctx) {
 		// The label above the frame wraps at the frame's width, at its size on screen: apply both before measuring it.
 		setFrameSize(board, width, board.viewHeight);
 		els.world.style.setProperty("--gd-focus-label", String(1 / zoom));
+		// At All sizes the label is as wide as the artboard, which can be wider than the canvas.
+		els.world.style.setProperty("--gd-focus-room", `${focusRoom()}px`);
 		// Layout offsets inside the world ignore its transform, so re-centering is idempotent
 		// (a scaled bounding rect carries sub-pixel error that shifted the board by 1 px). The artboard
 		// sits where the layout put it, and its frame box below its label, inside it.
@@ -118,7 +121,7 @@ export function init(ctx) {
 		const top = board.wrapper.offsetTop + box.offsetTop;
 		const labelSpace = box.offsetTop;
 		const minTop = FOCUS_MARGIN + labelSpace * zoom;
-		const available = viewport.height - minTop - BACK_SPACE;
+		const available = viewport.height - minTop - spaceBelow();
 		const tall = all || height * zoom > available;
 		setFrameSize(board, width, tall ? Math.max(120, Math.floor(available / zoom)) : height);
 		store.setView({
@@ -127,8 +130,8 @@ export function init(ctx) {
 			y: Math.round((tall ? minTop : Math.max(minTop, (viewport.height - height * zoom) / 2)) - top * zoom),
 		});
 		actions.applyView();
-		// The size frames sit a margin below the label, beside the margins and above the Back to canvas band.
-		actions.layoutSizes(board, { top: minTop + FOCUS_MARGIN, side: FOCUS_MARGIN, bottom: BACK_SPACE, width: viewport.width, height: viewport.height });
+		// The size frames sit a margin below the label, beside the margins and above the band below.
+		actions.layoutSizes(board, { top: minTop + FOCUS_MARGIN, side: FOCUS_MARGIN, bottom: spaceBelow(), width: viewport.width, height: viewport.height });
 		actions.renderDevice();
 		if (keep) actions.placeInspector();
 	}
@@ -157,7 +160,7 @@ export function init(ctx) {
 		// The rail's Overview sits under Compare: a reload while it is open must not turn it back on.
 		els.railFit.disabled = Boolean(focused || state.compare);
 		els.design.disabled = Boolean(focused) || state.designCount === 0;
-		els.back.hidden = !focused;
+		els.back.hidden = !focused || actions.hosted();
 		renderNavMode();
 		els.navMode.classList.toggle("gd-using", Boolean(focused));
 		actions.renderArrange();

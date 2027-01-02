@@ -49,7 +49,9 @@ export function init(ctx) {
 		const previous = state.pick && state.pick.surface;
 		if (previous && previous !== surface) previous.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 		store.setPopover({ pick: { board, surface, viewport: actions.viewportOf(surface), ...pick } });
-		els.target.textContent = `${board.artboard.file} · ${pick.selector}`;
+		// Named by its artboard and its text; an element without text, by what it is. The tooltip has the file.
+		els.target.textContent = `${board.artboard.title} · ${pick.excerpt || pick.selector.split(" > ").at(-1)}`;
+		els.target.title = `${board.artboard.file} · ${pick.selector}`;
 		showMessage("", false);
 		els.send.disabled = false;
 		actions.renderPartButton();
@@ -62,11 +64,23 @@ export function init(ctx) {
 		let left = frameRect.left + pick.rect.x * scale;
 		let top = frameRect.top + (pick.rect.y + pick.rect.height) * scale + 8;
 		if (top + height > win.innerHeight - 12) top = frameRect.top + pick.rect.y * scale - height - 8;
-		left = Math.min(Math.max(12, left), win.innerWidth - width - 12);
-		top = Math.min(Math.max(12, top), win.innerHeight - height - 12);
+		// Its start wins when it doesn't fit: that is where you write.
+		left = Math.max(12, Math.min(left, win.innerWidth - width - 12));
 		els.popover.style.left = `${left}px`;
-		els.popover.style.top = `${top}px`;
+		els.popover.style.top = `${topInside(top)}px`;
 		els.text.focus();
+	}
+
+	/** `top`, or the nearest place where the whole box is in the window. */
+	function topInside(top) {
+		return Math.max(12, Math.min(top, win.innerHeight - els.popover.offsetHeight - 12));
+	}
+
+	// A screenshot, a message or a taller text make the box grow: it moves up so its buttons stay in the window.
+	if (typeof win.ResizeObserver === "function") {
+		new win.ResizeObserver(() => {
+			if (!els.popover.hidden) els.popover.style.top = `${topInside(Number.parseFloat(els.popover.style.top))}px`;
+		}).observe(els.popover);
 	}
 
 	function clearShot() {
@@ -172,6 +186,16 @@ export function init(ctx) {
 		if (event.key === "Escape") {
 			event.preventDefault();
 			closePopover();
+		} else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+			event.preventDefault();
+			if (!event.repeat && !event.isComposing && !els.send.disabled) els.form.requestSubmit();
+		} else if (event.key === "Tab") {
+			// The designs behind the box take no focus while it is open: Tab goes around its controls.
+			const controls = [els.text, els.shotPreview.hidden ? els.shotAttach : els.shotRemove, els.cancel, els.partAdd, els.send].filter((control) => !control.disabled);
+			const [from, to] = event.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
+			if (event.target !== from) return;
+			event.preventDefault();
+			to.focus();
 		}
 	});
 	doc.addEventListener("keydown", (event) => {
@@ -187,6 +211,9 @@ export function init(ctx) {
 			actions.exitFocus();
 		} else if (state.commenting && els.popover.hidden && event.target === doc.body) actions.setCommenting(false);
 	});
+
+	// What was wrong with the text goes as the text changes.
+	els.text.addEventListener("input", () => { if (els.message.classList.contains("gd-error")) showMessage("", false); });
 
 	els.form.addEventListener("submit", async (event) => {
 		event.preventDefault();

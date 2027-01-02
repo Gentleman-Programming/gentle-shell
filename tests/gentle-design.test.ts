@@ -1008,6 +1008,15 @@ test("skills/design/SKILL.md is named gentle-design and documents the manifest f
 	}
 });
 
+test("skills/design/SKILL.md keeps the canvas address out of a reply in the desktop app, which shows the canvas itself", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	for (const order of ["Report the URL it returns", "Give the canvas URL from step 10"]) {
+		const line = source.split("\n").find((text) => text.includes(order));
+		assert.ok(line, order);
+		assert.match(line.slice(line.indexOf(order)), /^[^.]*desktop app/, `"${order}" leaves the desktop app out`);
+	}
+});
+
 // S11: the gentle_design tool reaches every /gentle:design action without the
 // command, and a system-prompt hint makes the gentle-design flow the default.
 

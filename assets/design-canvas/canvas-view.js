@@ -189,13 +189,20 @@ export function init(ctx) {
 	els.viewport.addEventListener("pointerleave", () => actions.setHoverBoard(null));
 
 	els.viewport.addEventListener("keydown", (event) => {
-		if (event.target !== els.viewport || state.focus) return;
+		const { target } = event;
+		if (event.defaultPrevented || state.focus || ["input", "textarea", "select"].includes(target.localName)) return;
+		// Ctrl and + on a button is the browser's own zoom.
+		if (target !== els.viewport && (event.ctrlKey || event.metaKey || event.altKey)) return;
 		const step = event.shiftKey ? 200 : 50;
-		const actions = {
+		// A button or an artboard reached with Tab keeps the arrows for itself; the zoom works from any of them.
+		const pans = target === els.viewport && {
 			ArrowLeft: () => panBy(step, 0),
 			ArrowRight: () => panBy(-step, 0),
 			ArrowUp: () => panBy(0, step),
 			ArrowDown: () => panBy(0, -step),
+		};
+		const actions = {
+			...pans,
 			"+": () => zoomAtCenter(1.25),
 			"=": () => zoomAtCenter(1.25),
 			"-": () => zoomAtCenter(0.8),
@@ -211,5 +218,5 @@ export function init(ctx) {
 	els.zoomOut.addEventListener("click", () => zoomAtCenter(0.8));
 	els.fit.addEventListener("click", showAll);
 
-	return { applyView, glide, zoomAt, zoomAtCenter, panBy, fit, showAll, refit, handleWheel };
+	return { applyView, glide, endGlide, zoomAt, zoomAtCenter, panBy, fit, showAll, refit, handleWheel };
 }

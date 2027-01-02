@@ -64,9 +64,9 @@ export const ES = Object.freeze({
 		invalidDesign: (slug) => `${slug} (design.json no válido)`,
 		frameTitle: (title) => `Propuesta ${title}`,
 		viewSystem: (title) => `Ver ${title} (solo lectura)`,
-		use: (title) => `Usar ${title}`,
+		use: (title) => `Abrir ${title}`,
 		systemHint: "Haz clic para ver el design system",
-		useHint: "Haz clic para usar este diseño",
+		useHint: "Haz clic para abrir",
 		implement: "Implementar",
 		implementAria: (title) => `Implementar ${title} en el proyecto`,
 		confirmAria: (title) => `Confirmar la implementación de ${title}`,
@@ -186,7 +186,7 @@ export const ES = Object.freeze({
 		error: "error",
 		save: "Guardar",
 		send: "Enviar",
-		commentMode: "Modo Comentar: haz clic en un elemento de una propuesta",
+		commentMode: "Haz clic en un elemento",
 	},
 	popover: {
 		shotType: "Adjunta una imagen PNG, JPEG, WebP o GIF.",
@@ -393,5 +393,6 @@ export const ES = Object.freeze({
 		cancel: "Cancelar",
 		implementOnly: "Implementar solo esto",
 		send: "Enviar",
+		sendTitle: "Ctrl+Enter",
 	},
 });

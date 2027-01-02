@@ -12,7 +12,7 @@ const SHORTCUTS_KEY = "gentle-design:shortcuts";
 const SHORTCUT_IDS = ["navigate", "comment", "fit", "panel", "minimap", "help"];
 const DEFAULT_KEYS = ["V", "C", "F", "]", "M", "?"];
 const SYSTEM_REPLY = { "/t/api/system": { exists: true, file: "system.html", width: 1440, height: 1200 } };
-const COMMENT_STATUS = "Comment mode: click an element in an artboard";
+const COMMENT_STATUS = "Click an element";
 const UNSAVED = "This browser could not save the change, so it holds for this page only.";
 
 /** The canvas with an in-memory (or a throwing) localStorage; `stored` seeds the shortcuts entry (a string goes in as is). */

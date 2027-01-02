@@ -5,6 +5,8 @@
 // The map box in CSS px (canvas.css gives .gd-minimap-map the same size), the pad kept
 // free around the blocks, the smallest block drawn, and the smallest visible-area outline.
 const MINIMAP = Object.freeze({ width: 204, height: 96, pad: 6, minBlock: 2, minView: 4 });
+// The smallest canvas it shows in, in square px: in less it would cover over a tenth of it, and the artboards with it.
+const ROOM = 640 * 480;
 
 // Every string this module shows, in English; canvas-i18n-es.js has the Spanish (its own plural).
 const TEXT = Object.freeze({
@@ -119,7 +121,8 @@ export function init(ctx) {
 	function renderMinimapView() {
 		if (!map || !viewport || !on) return;
 		// With every board in view there is nowhere to go: the map would only cover the canvas.
-		els.minimap.hidden = !dragging && allInView();
+		const small = viewport.width * viewport.height < ROOM;
+		els.minimap.hidden = !dragging && (small || allInView());
 		const [left, width] = viewSpan(map.x - (state.x / state.zoom) * map.scale, map.x + ((viewport.width - state.x) / state.zoom) * map.scale, MINIMAP.width);
 		const [top, height] = viewSpan(map.y - (state.y / state.zoom) * map.scale, map.y + ((viewport.height - state.y) / state.zoom) * map.scale, MINIMAP.height);
 		els.minimapView.style.left = rounded(left);

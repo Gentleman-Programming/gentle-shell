@@ -47,13 +47,22 @@ test("a resize changes the arrangement only for a clear gain, and never one the 
 	const canvas = await overview(two, 600, 760);
 	assert.deepEqual(pressed(canvas), ["column"]);
 	// A row would now be a little larger: not worth moving everything.
-	resize(canvas, 1080, 700);
+	resize(canvas, 1000, 700);
 	assert.deepEqual(pressed(canvas), ["column"]);
 	resize(canvas, 1800, 700);
 	assert.deepEqual(pressed(canvas), ["row"]);
 	$(canvas, "gd-arrange-column").dispatch("click");
 	resize(canvas, 1900, 700);
 	assert.deepEqual(pressed(canvas), ["column"], "the one chosen stays");
+});
+
+test("the arrangement a side panel changed comes back when the panel closes", async () => {
+	const canvas = await overview([1, 2, 3].map((number) => board(number, { width: 1180, height: 820 })), 656, 770);
+	assert.deepEqual(pressed(canvas), ["grid"]);
+	resize(canvas, 392, 770);
+	assert.deepEqual(pressed(canvas), ["column"]);
+	resize(canvas, 656, 770);
+	assert.deepEqual(pressed(canvas), ["grid"]);
 });
 
 test("the labels get room in the world for their size on screen at the fitted zoom", async () => {

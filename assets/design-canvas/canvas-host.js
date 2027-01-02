@@ -159,5 +159,5 @@ export function init(ctx) {
 		changed();
 	}
 
-	return { startHost, pickForHost };
+	return { startHost, pickForHost, hosted: () => Boolean(host) };
 }

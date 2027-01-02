@@ -549,7 +549,7 @@ test("Ask the agent to fix opens the comment box on that artboard's element, pre
 	openQuality(canvas);
 	focusOn(canvas, 1);
 	fixButton(canvas, 0).dispatch("click");
-	assert.deepEqual([canvas.navMode.textContent, $(canvas, "gd-popover").hidden, $(canvas, "gd-popover-target").textContent], ["Navigating", false, "01-a.html · main > p.or"], "another artboard's focus ends first");
+	assert.deepEqual([canvas.navMode.textContent, $(canvas, "gd-popover").hidden, $(canvas, "gd-popover-target").textContent], ["Navigating", false, "First · or pay with card"], "another artboard's focus ends first");
 	assert.equal($(canvas, "gd-popover-text").value, `Accessibility check on main > p.or: Low contrast.\n${DETAIL}\nFix it so it meets WCAG 2.2 AA, keeping the design's tokens.`);
 	assert.deepEqual(lastOf(first.frame, "gd:highlight"), { type: "gd:highlight", selector: "main > p.or" });
 	$(canvas, "gd-popover-text").value += "\nAlso on hover.";

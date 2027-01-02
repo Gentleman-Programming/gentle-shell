@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readlinkSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import pathModule from "node:path";
 import { syncBuiltinESMExports } from "node:module";
@@ -584,7 +584,12 @@ async function writeInstallLockOwner(packageRoot: string, owner: Record<string, 
 	return lockPath;
 }
 
-const deadLockOwner = () => ({ createdAt: Date.now(), nonce: "a".repeat(64), pid: exitedProcessPid(), hostname: hostname() });
+function currentPidNamespace(): string | undefined {
+	if (process.platform !== "linux") return undefined;
+	try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
+}
+
+const deadLockOwner = () => ({ createdAt: Date.now(), nonce: "a".repeat(64), pid: exitedProcessPid(), hostname: hostname(), pidNamespace: currentPidNamespace() });
 
 test("Windows source installation reclaims a provably gone owner's lock and removes its abandoned staging bundle", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-"));
@@ -605,7 +610,7 @@ test("Windows source installation reclaims a provably gone owner's lock and remo
 test("Windows source installation does not reclaim a lock whose owner is alive even when old", async () => {
 	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-live-old-lock-"));
 	try {
-		await writeInstallLockOwner(packageRoot, { createdAt: 0, nonce: "b".repeat(64), pid: process.pid, hostname: hostname() });
+		await writeInstallLockOwner(packageRoot, { createdAt: 0, nonce: "b".repeat(64), pid: process.pid, hostname: hostname(), pidNamespace: currentPidNamespace() });
 		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-live`);
 		await mkdir(stagingPath, { recursive: true });
 		const fixture = await hardenedWindowsGoFixture(packageRoot);
@@ -623,14 +628,27 @@ test("Windows source installation does not reclaim a dead owner's lock from anot
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 
-test("Windows source installation reclaims an abandoned reclaim claim only when its owner is gone", async () => {
-	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-retry-"));
+test("Windows source installation does not reclaim a lock from a different PID namespace", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-namespace-lock-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, { ...deadLockOwner(), pidNamespace: "pid:[4026532000]" });
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-other-container`);
+		await mkdir(stagingPath, { recursive: true });
+		await writeFile(join(stagingPath, "partial.tar.gz"), "partial");
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(stagingPath), true, "a lock from another PID namespace leaves the lock and staging alone");
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation keeps a lock with an abandoned reclaim claim", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-stale-"));
 	try {
 		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
 		await writeFile(join(lockPath, "reclaim.json"), `${JSON.stringify(deadLockOwner())}\n`);
 		const fixture = await hardenedWindowsGoFixture(packageRoot);
-		const result = await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable });
-		assert.equal(result.installed, true);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), true);
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 
@@ -673,39 +691,6 @@ test("a racing retry that observed the abandoned lock leaves a replacement owner
 		const result = await replacement;
 		assert.equal(result.installed, true);
 		assert.equal(existsSync(lockPath), false);
-	} finally { await rm(packageRoot, { recursive: true, force: true }); }
-});
-
-test("a retry cannot take over an abandoned claim while another retry holds the takeover marker", async () => {
-	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-takeover-"));
-	try {
-		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
-		await writeFile(join(lockPath, "reclaim.json"), `${JSON.stringify(deadLockOwner())}\n`);
-		const fixtureA = await hardenedWindowsGoFixture(packageRoot);
-		const fixtureB = await hardenedWindowsGoFixture(packageRoot);
-		let signalTakeover: (() => void) | undefined;
-		const takeoverHeld = new Promise<void>((resolve) => { signalTakeover = resolve; });
-		let releaseTakeover: (() => void) | undefined;
-		const holdTakeover = new Promise<void>((resolve) => { releaseTakeover = resolve; });
-		const installerA = installGentleAi({
-			packageRoot, platform: "win32", arch: "x64",
-			execFile: fixtureA.run, resolveGoExecutable: fixtureA.resolveGoExecutable,
-			beforeInstallLockReclaimStaleClaimRemoval: async () => {
-				signalTakeover?.();
-				await holdTakeover;
-			},
-		});
-		await takeoverHeld;
-		await assert.rejects(
-			() => installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixtureB.run, resolveGoExecutable: fixtureB.resolveGoExecutable }),
-			(error: unknown) => error instanceof Error && error.message.includes(lockPath) && /confirm no installer is active/i.test(error.message),
-		);
-		assert.equal(existsSync(join(lockPath, "reclaim.json")), true, "the racing retry leaves the stale claim and takeover marker to the retry that holds it");
-		releaseTakeover?.();
-		const result = await installerA;
-		assert.equal(result.installed, true);
-		assert.equal(existsSync(lockPath), false);
-		assert.equal((await tombstones(packageRoot)).length, 0);
 	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 

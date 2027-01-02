@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createWriteStream, existsSync } from "node:fs";
+import { createWriteStream, existsSync, readlinkSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -484,6 +484,32 @@ function lockOwnerHostname(options) {
 	return options.hostname ?? hostname();
 }
 
+let cachedPidNamespace;
+let cachedPidNamespaceKnown = false;
+
+// Containers in one Kubernetes pod can share a hostname without sharing a PID
+// namespace, so a dead recorded PID on the same hostname only proves the owner
+// is gone when both processes see the same PID namespace. On Linux the
+// namespace inode behind /proc/self/ns/pid names it. Non-Linux hosts have no
+// PID namespaces and record no namespace (undefined in both places).
+function currentPidNamespace() {
+	if (cachedPidNamespaceKnown) return cachedPidNamespace;
+	cachedPidNamespaceKnown = true;
+	if (process.platform !== "linux") return cachedPidNamespace;
+	try {
+		cachedPidNamespace = readlinkSync("/proc/self/ns/pid");
+	} catch {
+		// Without a readable namespace no owner can be proved to share this
+		// process list: a per-process sentinel never matches another process.
+		cachedPidNamespace = `unavailable:${randomBytes(8).toString("hex")}`;
+	}
+	return cachedPidNamespace;
+}
+
+function lockOwnerPidNamespace(options) {
+	return options.pidNamespace ?? currentPidNamespace();
+}
+
 function defaultIsProcessAlive(pid) {
 	try {
 		process.kill(pid, 0);
@@ -495,15 +521,17 @@ function defaultIsProcessAlive(pid) {
 	}
 }
 
-// Only a same-host owner whose recorded PID is no longer alive is provably
-// gone. Age alone never proves it: a slow but live installer can hold an old
-// lock. Legacy owner records (no pid/hostname) or another host's lock are
-// always treated as active and stay fail-closed.
+// Only a same-host owner that also shares our PID namespace and whose recorded
+// PID is no longer alive is provably gone. Age alone never proves it: a slow
+// but live installer can hold an old lock. Legacy owner records (no
+// pid/hostname/pidNamespace) or another host's lock are always treated as
+// active and stay fail-closed.
 function installLockOwnerIsProvablyGone(owner, options) {
 	if (typeof owner !== "object" || owner === null) return false;
 	if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
 	if (typeof owner.hostname !== "string" || owner.hostname.length === 0) return false;
 	if (owner.hostname !== lockOwnerHostname(options)) return false;
+	if (owner.pidNamespace !== lockOwnerPidNamespace(options)) return false;
 	return !(options.isProcessAlive ?? defaultIsProcessAlive)(owner.pid);
 }
 
@@ -584,12 +612,12 @@ async function removeOwnReclaimClaim(claimPath, claimNonce) {
 
 // Reclaim a lock only when its recorded owner is provably gone. The exclusive
 // claim file inside the abandoned lock makes two racing retries pick a single
-// reclaimer; a stale claim left by a dead reclaimer is taken over under an
-// exclusive takeover marker so two racing retries cannot remove each other's
-// live claim. After claiming, the lock identity and owner nonce are re-checked
-// so a replacement lock that took ownership in the meantime is left untouched.
-// Returns false when the lock vanished before it could be claimed (caller
-// retries acquisition); throws installLockBlockedError when the lock must stay.
+// reclaimer; a claim left by an interrupted reclaim keeps the lock
+// fail-closed for manual recovery. After claiming, the lock identity and owner
+// nonce are re-checked so a replacement lock that took ownership in the
+// meantime is left untouched. Returns false when the lock vanished before it
+// could be claimed (caller retries acquisition); throws
+// installLockBlockedError when the lock must stay.
 async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 	let observed;
 	try {
@@ -607,45 +635,14 @@ async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 		nonce: claimNonce,
 		pid: process.pid,
 		hostname: lockOwnerHostname(options),
+		pidNamespace: lockOwnerPidNamespace(options),
 	});
-	let takeoverPath;
-	const releaseTakeover = async () => {
-		if (takeoverPath === undefined) return;
-		const path = takeoverPath;
-		takeoverPath = undefined;
-		await removeOwnReclaimClaim(path, claimNonce);
-	};
 	try {
-		for (let attempt = 0; ; attempt += 1) {
-			try {
-				await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
-				break;
-			} catch (error) {
-				if (!(error && typeof error === "object" && (error.code === "EEXIST" || error.code === "ENOENT"))) throw error;
-				if (error.code === "ENOENT") return false;
-				const priorClaim = await readValidInstallLockOwnerFile(claimPath);
-				if (attempt === 0 && priorClaim !== undefined && installLockOwnerIsProvablyGone(priorClaim, options)) {
-					// Two retries can both observe the same abandoned claim: serialize
-					// its removal with an exclusive takeover marker so one retry can
-					// never unlink the claim the other retry just created.
-					takeoverPath = `${claimPath}.takeover-${priorClaim.nonce}`;
-					try {
-						await writeFile(takeoverPath, claimContents, { mode: 0o600, flag: "wx" });
-					} catch (takeoverError) {
-						takeoverPath = undefined;
-						if (takeoverError && typeof takeoverError === "object" && takeoverError.code === "ENOENT") return false;
-						if (takeoverError && typeof takeoverError === "object" && takeoverError.code === "EEXIST") throw installLockBlockedError(lockPath);
-						throw takeoverError;
-					}
-					await options.beforeInstallLockReclaimStaleClaimRemoval?.(lockPath);
-					await removeOwnReclaimClaim(claimPath, priorClaim.nonce);
-					continue;
-				}
-				throw installLockBlockedError(lockPath);
-			}
-		}
-	} finally {
-		await releaseTakeover();
+		await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
+	} catch (error) {
+		if (error && typeof error === "object" && error.code === "ENOENT") return false;
+		if (error && typeof error === "object" && error.code === "EEXIST") throw installLockBlockedError(lockPath);
+		throw error;
 	}
 	let current;
 	try {
@@ -661,7 +658,6 @@ async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
 		await removeOwnReclaimClaim(claimPath, claimNonce);
 		throw installLockBlockedError(lockPath);
 	}
-	await options.beforeInstallLockReclaimRename?.(lockPath);
 	const tombstonePath = installTombstonePath(runtimeRoot, randomBytes(32).toString("hex"));
 	await (options.rename ?? rename)(lockPath, tombstonePath);
 	const tombstone = await inspectInstallLock(tombstonePath);
@@ -690,7 +686,7 @@ async function acquireInstallLock(runtimeRoot, options) {
 			await reclaimAbandonedInstallLock(runtimeRoot, lockPath, options);
 		}
 	}
-	await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce, pid: process.pid, hostname: lockOwnerHostname(options) }), { mode: 0o600, flag: "wx" });
+	await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce, pid: process.pid, hostname: lockOwnerHostname(options), pidNamespace: lockOwnerPidNamespace(options) }), { mode: 0o600, flag: "wx" });
 	const owner = await inspectInstallLock(lockPath);
 	if (owner.owner?.nonce !== nonce) throw installLockBlockedError(lockPath);
 	try {

@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { binaryDigest, gentleAiIsolationEnv, PackageLocalGentleAiBinaryMissingError, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
 import { GENTLE_PI_REVIEW_RELAY_CONTRACT, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV } from "./review-relay-contract.ts";
@@ -24,7 +25,6 @@ import {
 	type ReviewAcknowledgedV1,
 	type ReviewConsentEnvelope,
 	type ReviewFailureV2,
-	type ReviewNextTransitionExecuteV3,
 	type ReviewNextTransitionV3,
 	type ReviewStartState,
 	type ReviewStartV3,
@@ -90,11 +90,19 @@ export interface ExecFileRequest { file: string; arguments: readonly string[]; c
 export interface ExecFileResult { stdout: string; stderr: string; exitCode: number; signal: NodeJS.Signals | null; timedOut: boolean; outputLimitExceeded: boolean; }
 export type ExecFileAdapter = (request: ExecFileRequest) => Promise<ExecFileResult>;
 
+export interface NativeMaintenanceRequest extends NativeReviewStatusRequest {
+	lineage: string;
+	binding?: string;
+}
+
 export interface NativeReviewCli {
+	maintenance?(request: NativeMaintenanceRequest): Promise<ExecFileResult>;
 	start(request: NativeStartRequest): Promise<NativeStartResult>;
 	reviewStatus(request: NativeReviewStatusRequest): Promise<NativeReviewStatusResult>;
 	targetStatus?(request: NativeTargetStatusRequest): Promise<ReviewStatusV3>;
 	answerConsent?(request: NativeReviewConsentAnswerRequest): Promise<NativeReviewConsentAnswerResult>;
+	supportsTechnicalMaintenance?(request: NativeReviewStatusRequest): Promise<boolean>;
+	technicalAbandon?(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult>;
 	reclaim?(request: NativeReviewReclaimRequest): Promise<NativeReviewRecoveryResult>;
 	recover?(request: NativeReviewRecoverRequest): Promise<NativeReviewRecoveryResult>;
 	abandon?(request: NativeReviewAbandonRequest): Promise<NativeReviewRecoveryResult>;
@@ -249,7 +257,9 @@ export interface NativeReviewReclaimRequest {
 	signal?: AbortSignal;
 }
 
-export interface NativeReviewRecoverRequest {
+type TechnicalAbandonRequest = Pick<NativeReviewAbandonRequest, "cwd" | "lineage" | "expectedRevision" | "signal">;
+
+interface RecoveryTarget {
 	cwd: string;
 	baseRef?: string;
 	committedOnly?: boolean;
@@ -257,11 +267,25 @@ export interface NativeReviewRecoverRequest {
 	expectedPredecessorRevision: string;
 	successorLineage: string;
 	disposition: NativeReviewRecoverDisposition;
+	signal?: AbortSignal;
+}
+
+interface ExplicitRecovery extends RecoveryTarget {
+	technical?: false;
 	actor: string;
 	reason: string;
 	maintainerAuthorization?: string;
-	signal?: AbortSignal;
 }
+
+interface TechnicalRecovery extends RecoveryTarget {
+	technical: true;
+	expectedTargetIdentity: string;
+	actor?: never;
+	reason?: never;
+	maintainerAuthorization?: never;
+}
+
+export type NativeReviewRecoverRequest = ExplicitRecovery | TechnicalRecovery;
 
 export const NATIVE_REVIEW_ABANDON_REASONS = ["operator_disposition", "retired_schema"] as const;
 export type NativeReviewAbandonReason = (typeof NATIVE_REVIEW_ABANDON_REASONS)[number];
@@ -495,15 +519,23 @@ function tokenFlagValues(tokens: readonly string[], flag: string): string[] {
 
 // Consume the exact ordered reviewStartArguments vector. Never synthesize
 // executable tokens: the native call below replays only the issued argv.
-function validateSuccessorStart(request: NativeStartRequest, status: ReviewStatusV3, transition: ReviewNextTransitionExecuteV3): void {
+export function validateBoundStart(request: NativeStartRequest, status: ReviewStatusV3): void {
+	const transition = status.nextTransition?.kind === "execute" ? status.nextTransition.execute : undefined;
+	const replacement = request.replacement;
 	const mismatch = () => nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, false, "native successor START binding mismatch", undefined, false);
 	const projection = status.projection;
-	if (!isCanonicalProcessString(request.predecessorLineageId) || !isCanonicalProcessString(request.lineageId)
+	if (transition?.operation !== "review.start" || transition.binding.targetIdentity !== status.targetIdentity
+		|| (!replacement && !isCanonicalProcessString(request.predecessorLineageId)) || !isCanonicalProcessString(request.lineageId)
 		|| request.lineageId === request.predecessorLineageId || transition.binding.lineageId !== request.lineageId
 		|| status.action !== "start" || status.applicability !== "unrelated" || status.authority !== undefined
 		|| request.targetIdentity !== status.targetIdentity || request.untrackedScope !== undefined
 		|| request.intendedUntrackedSelection !== undefined || projection.intendedUntracked.length !== 0) throw mismatch();
 
+	if (replacement && (projection.kind !== "current-changes" || projection.projection !== "workspace"
+		|| projection.currentSnapshotIdentity !== replacement.target_identity || status.targetIdentity !== replacement.target_identity
+		|| request.lineageId !== replacement.lineage_id || status.authorityTargetIdentity !== undefined
+		|| status.frozen || status.reconciliation || status.escalation || transition.binding.revision !== undefined
+		|| transition.selectorArguments?.some(row => row.name !== "projection" || row.value !== "workspace"))) throw mismatch();
 	let index = 0;
 	const args = transition.arguments;
 	const take = (name: string, expected?: string): string => {
@@ -532,6 +564,18 @@ function validateSuccessorStart(request: NativeStartRequest, status: ReviewStatu
 	take("lineage", request.lineageId);
 	take("agent", "pi");
 	take("consent", "relay");
+	if (replacement) {
+		if (request.escalate) {
+			take("escalate-item", String(request.escalate.item));
+			take("escalate-reason", request.escalate.reason);
+		}
+		if (replacement.lenses_reason) {
+			take("lenses", replacement.lenses.join(","));
+			take("lenses-reason", replacement.lenses_reason);
+		}
+		if (index !== args.length) throw mismatch();
+		return;
+	}
 	// The provider can carry the predecessor's frozen risk and lens options.
 	if (args[index]?.name === "escalate-item") {
 		const item = take("escalate-item");
@@ -554,6 +598,8 @@ export interface NativeStartRequest extends NativeUntrackedSelectionRequest, Nat
 	lineageId?: string;
 	// Only STATUS selects the predecessor; START must bind the offered successor.
 	predecessorLineageId?: string;
+	replacement?: ReviewReplacement;
+	beforeReplacementStart?: () => Promise<boolean>;
 	policyPath?: string;
 	focus?: string;
 	targetIdentity?: string;
@@ -577,6 +623,7 @@ export interface NativeReviewConsentStartedResult { kind: "started"; start: Nati
 export type NativeReviewConsentAnswerResult = NativeReviewConsentStartedResult | NativeReviewConsentDeclinedResult;
 export interface NativeReviewStatusRequest { cwd: string; signal?: AbortSignal; }
 export interface NativeTargetStatusRequest extends NativeUntrackedSelectionRequest, NativeLensSelectionRequest, NativeRequestContextSelection, NativeEscalateSelection {
+	replacement?: ReviewReplacement;
 	cwd: string;
 	lineageId?: string;
 	baseRef?: string;
@@ -1436,6 +1483,107 @@ function parseJson(stdout: string, operation: NativeReviewOperation, mutating: b
 		try { return object(JSON.parse(stdout)); } catch { throw new NativeReviewCliError(NATIVE_REVIEW_ERROR_CODE.MALFORMED_JSON, operation, true, mutating, "native command returned malformed JSON", { ...diagnostics, error_code: NATIVE_REVIEW_ERROR_CODE.MALFORMED_JSON }); }
 	});
 }
+export function assertUniqueMaintenanceMembers(input: string): void {
+	// Syntax is valid, but JSON.parse silently kept only the last occurrence.
+	// Consume whole strings so punctuation in values cannot mimic a member.
+	const objects: Set<string>[] = [];
+	for (const [token, quoted, colon] of input.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(\s*:)?/g)) {
+		if (token === "{") objects.push(new Set());
+		else if (token === "}") objects.pop();
+		else if (colon) {
+			const key = JSON.parse(quoted!) as string;
+			const keys = objects.at(-1)!;
+			if (keys.has(key)) throw new Error("Review maintenance input contains a duplicate JSON member");
+			keys.add(key);
+		}
+	}
+}
+
+/** Decode at the host boundary, including for injected adapters. Only the exact
+ * older CLI refusal means no capability. All other failures stop the run. */
+export async function executeNativeMaintenance(cli: NativeReviewCli, request: NativeMaintenanceRequest, offer?: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+	const { lineage, binding } = request;
+	const blocked = { outcome: "native-maintenance-unverified", mutation_outcome: binding === undefined ? "none" : "unknown" };
+	if (lineage.length > 128 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lineage)
+		|| binding !== undefined && !/^[0-9a-f]{64}$/.test(binding)) return blocked;
+	try {
+		const result = await cli.maintenance!(request);
+		if (result.signal !== null || result.timedOut !== false || result.outputLimitExceeded !== false) return blocked;
+		if (binding === undefined && result.exitCode === 1 && result.stdout === ""
+			&& result.stderr.trimEnd() === 'Error: unknown review command "maintenance"') return undefined;
+		const body = decodeMaintenance(result.stdout, lineage, binding, offer?.replacement);
+		if (binding !== undefined && offer && (body.operation !== offer.operation || body.replacement !== undefined && !isDeepStrictEqual(body.replacement, offer.replacement))) return blocked;
+		if (result.exitCode !== 0 || result.stderr !== "" || body.operation === "review.abandon" && body.replacement === undefined
+			|| binding !== undefined && object(body.record).status !== "committed") {
+			return body.record === undefined ? blocked : { ...blocked, audit: body };
+		}
+		return body;
+	} catch {
+		return blocked;
+	}
+}
+
+export interface ReviewReplacement {
+	predecessor_revision: string;
+	predecessor_target_identity: string;
+	lineage_id: string;
+	target_identity: string;
+	lenses: string[];
+	lenses_reason: string;
+	escalate?: AgentRiskEscalation;
+}
+
+function decodeReplacement(value: unknown, predecessor: string): ReviewReplacement {
+	const row = exactObject(value, ["predecessor_revision", "predecessor_target_identity", "lineage_id", "target_identity", "lenses", "lenses_reason"], ["escalate"]);
+	const lineage = requiredString(row.lineage_id), lenses = stringArray(row.lenses), reason = row.lenses_reason;
+	if (lineage === predecessor || lineage.length > 128 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lineage)
+		|| sha256Identity(row.predecessor_target_identity) === sha256Identity(row.target_identity)
+		|| lenses.length === 0 || !isDeepStrictEqual(lenses, REVIEW_LENSES.filter(lens => lenses.includes(lens)))
+		|| typeof reason !== "string" || reason !== "" && (!isCanonicalProcessString(reason) || /[\r\n]/.test(reason) || Buffer.byteLength(reason) > 500)) throw new Error("Invalid replacement");
+	sha256Identity(row.predecessor_revision);
+	if (row.escalate !== undefined && !isCanonicalProcessString(decodeAgentRiskEscalation(row.escalate).reason)) throw new Error("Invalid escalation");
+	return row as unknown as ReviewReplacement;
+}
+
+function decodeMaintenance(stdout: string, lineage: string, binding?: string, offeredReplacement?: unknown): Record<string, unknown> {
+	const parsed = object(JSON.parse(stdout));
+	const abandon = parsed.operation === "review.abandon";
+	// On failure the provider may return only the record. Check its proof against
+	// the original offer for relay, never fill in the missing replacement.
+	const recordOnly = abandon && binding !== undefined && parsed.replacement === undefined;
+	const body = exactObject(parsed, ["schema", "operation", "lineage_id", "binding", ...(abandon && !recordOnly ? ["replacement"] : []), ...(binding === undefined ? [] : ["record"])]);
+	assertUniqueMaintenanceMembers(stdout);
+	if (body.schema !== "gentle-ai.review-maintenance/v1" || body.lineage_id !== lineage) throw new Error("Unbound maintenance response");
+	if (binding === undefined && body.operation === "none" && body.binding === "") return body;
+	if ((!abandon && body.operation !== "review.reclaim") || typeof body.binding !== "string" || !/^[0-9a-f]{64}$/.test(body.binding)) {
+		throw new Error("Invalid maintenance offer");
+	}
+	const replacement = abandon ? decodeReplacement(recordOnly ? offeredReplacement : body.replacement, lineage) : undefined;
+	if (binding === undefined) return body;
+	const audit = exactObject(body.record, ["schema", "status", "lineage_id", "reason", "actor", "reclaimed_at", "source_path", "quarantine_path", "residue", ...(abandon ? ["abandonment"] : [])]);
+	const source = requiredString(audit.source_path), quarantine = requiredString(audit.quarantine_path);
+	const root = dirname(dirname(source));
+	const quarantinePrefix = join(root, "quarantine", lineage + "-");
+	const timestamp = requiredString(audit.reclaimed_at);
+	const residue = stringArray(audit.residue);
+	if (body.binding !== binding || audit.schema !== "gentle-ai.review-reclaim-record/v1" || audit.lineage_id !== lineage
+		|| audit.actor !== "gentle-ai" || audit.reason !== (abandon ? "pristine_maintenance" : "incomplete compact store maintenance")
+		|| !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(timestamp) || !Number.isFinite(Date.parse(timestamp))
+		|| !isAbsolute(source) || source !== join(root, "v2", lineage)
+		|| dirname(quarantine) !== dirname(quarantinePrefix) || !quarantine.startsWith(quarantinePrefix) || quarantine === quarantinePrefix
+		|| new Set(residue).size !== residue.length || !["prepared", "committed"].includes(requiredString(audit.status))) {
+		throw new Error("Invalid maintenance audit");
+	}
+	if (replacement) {
+		const proof = exactObject(audit.abandonment, ["schema", "lineage_id", "revision", "snapshot_identity", "discarded_work"]);
+		const work = decodeNativeReviewDiscardedWorkSummary(proof.discarded_work);
+		if (proof.schema !== "gentle-ai.review-pristine-maintenance/v1" || proof.lineage_id !== lineage
+			|| proof.revision !== replacement.predecessor_revision || proof.snapshot_identity !== replacement.predecessor_target_identity
+			|| residue.length !== 1 || residue[0] !== "review-state.json" || work.findingsPresent || work.capturedLensResults.length) throw new Error("Invalid pristine audit");
+	}
+	return body;
+}
+
 function decodeNativeMaintenanceResult(value: unknown, expectedOperation: NativeReviewOperation): NativeReviewRecoveryResult {
 	const body = exactObject(value, ["operation", "record"]);
 	if (body.operation !== expectedOperation) throw new Error("wrong native maintenance discriminator");
@@ -1809,8 +1957,7 @@ class NativeReviewPlainCli {
 			["predecessorLineage", request.predecessorLineage],
 			["expectedPredecessorRevision", request.expectedPredecessorRevision],
 			["successorLineage", request.successorLineage],
-			["actor", request.actor],
-			["reason", request.reason],
+			...(request.technical ? [["expectedTargetIdentity", request.expectedTargetIdentity]] : [["actor", request.actor], ["reason", request.reason]]),
 		] as const) {
 			if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
 		}
@@ -1830,9 +1977,8 @@ class NativeReviewPlainCli {
 			"--expected-predecessor-revision", request.expectedPredecessorRevision,
 			"--successor-lineage", request.successorLineage,
 			"--disposition", request.disposition,
-			"--actor", request.actor,
-			"--reason", request.reason,
-			...(request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
+			...(request.technical ? ["--expected-target-identity", request.expectedTargetIdentity] : ["--actor", request.actor, "--reason", request.reason]),
+			...(request.technical || request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
 		], true, request.signal);
 		return { record: body };
 	}
@@ -1853,6 +1999,18 @@ class NativeReviewPlainCli {
 			"--reason", request.reason,
 			"--maintainer-authorization", request.maintainerAuthorization,
 		], true, request.signal);
+		return this.abandonResult(execution);
+	}
+
+	async technicalAbandon(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult> {
+		if (!isCanonicalProcessString(request.lineage) || !isCanonicalProcessString(request.expectedRevision)) throw new TypeError("Native technical ABANDON requires a lineage and revision");
+		return this.abandonResult(await this.execute(NATIVE_REVIEW_OPERATION.ABANDON, request.cwd, [
+			"review", "abandon", "--technical", "--cwd", request.cwd,
+			"--lineage", request.lineage, "--expected-revision", request.expectedRevision,
+		], true, request.signal));
+	}
+
+	private abandonResult(execution: NativeJsonExecution): NativeReviewRecoveryResult {
 		const result = decode(NATIVE_REVIEW_OPERATION.ABANDON, true, () => decodeNativeMaintenanceResult(execution.body, NATIVE_REVIEW_OPERATION.ABANDON));
 		if (execution.exitCode !== 0) throw nativeError(NATIVE_REVIEW_ERROR_CODE.NON_ZERO, NATIVE_REVIEW_OPERATION.ABANDON, true, "native authority abandonment partially failed", execution.process, true, result.record);
 		return result;
@@ -1895,7 +2053,7 @@ export function nativeReviewAbandonAuthorization(request: Pick<NativeReviewAband
  * the `review.recover` eligibility binding (`status.target_identity`), which is
  * the identity the successor's initial snapshot takes.
  */
-export function nativeReviewRecoverAuthorization(request: Pick<NativeReviewRecoverRequest, "predecessorLineage" | "expectedPredecessorRevision" | "actor" | "reason"> & { targetIdentity: string }): string {
+export function nativeReviewRecoverAuthorization(request: Pick<ExplicitRecovery, "predecessorLineage" | "expectedPredecessorRevision" | "actor" | "reason"> & { targetIdentity: string }): string {
 	return [
 		"gentle-ai.review-recovery-authorization/v1",
 		`predecessor_lineage=${request.predecessorLineage}`,
@@ -2284,6 +2442,7 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 		const selection = nativeUntrackedSelection(request);
 		const statusLineage = request.predecessorLineageId ?? request.lineageId;
 		const statusRequest: NativeTargetStatusRequest = {
+			...(request.replacement && { replacement: request.replacement }),
 			cwd: request.cwd,
 			...(request.requestContextPath === undefined ? {} : { requestContextPath: request.requestContextPath }),
 			...(request.escalate === undefined ? {} : { escalate: request.escalate }),
@@ -2311,7 +2470,7 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 			if (argument.token === undefined) throw nativeError(NATIVE_REVIEW_ERROR_CODE.SCHEMA_INCOMPATIBLE, NATIVE_REVIEW_OPERATION.START, false, "native START transition omitted an ordered argument token", undefined, false);
 			return argument.token;
 		});
-		if (request.predecessorLineageId !== undefined) validateSuccessorStart(request, status, transition);
+		if (request.predecessorLineageId !== undefined || request.replacement) validateBoundStart(request, status);
 		const targetIdentity = status.targetIdentity;
 		if (request.requestContextPath !== undefined) {
 			const values = transitionTokens.flatMap((token, index) => token === "--request-context" ? [transitionTokens[index + 1]] : token.startsWith("--request-context=") ? [token.slice("--request-context=".length)] : []);
@@ -2322,6 +2481,9 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 			const items = tokenFlagValues(transitionTokens, "--escalate-item");
 			const reasons = tokenFlagValues(transitionTokens, "--escalate-reason");
 			if (items.length !== 1 || items[0] !== String(escalation.item) || reasons.length !== 1 || reasons[0] !== escalation.reason) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, false, "native START transition did not retain the agent escalation", undefined, false);
+		}
+		if (request.replacement && !await request.beforeReplacementStart?.()) {
+			throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, false, "Replacement START no longer authorized", undefined, false);
 		}
 		const execution = await this.negotiated(NATIVE_REVIEW_OPERATION.START, request.cwd, ["review", "start", ...transitionTokens], true, request.signal);
 		// A negotiated v2 START may answer a consent question (action:
@@ -2340,9 +2502,21 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 				return decoded;
 			});
 			if (consent.targetIdentity !== targetIdentity || consent.projection !== projection) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, true, "native consent target binding mismatch");
-			if (request.predecessorLineageId !== undefined) {
+			if (request.predecessorLineageId !== undefined || request.replacement) {
 				for (const choice of consent.choices) {
 					const invocation = consentInvocationArguments({ cwd: request.cwd, consent, answer: choice.answer });
+					if (request.replacement) {
+						const expected = new Map(transition.arguments.map(row => ["--" + row.name, row.value]));
+						expected.set("--consent", choice.answer);
+						for (let i = 2; i < invocation.arguments_.length; i++) {
+							const token = invocation.arguments_[i]!;
+							const name = token.split("=")[0]!;
+							const value = token === name ? invocation.arguments_[++i] : token.slice(name.length + 1);
+							if (!expected.has(name) || expected.get(name) !== value) throw new TypeError("Replacement consent drift");
+							expected.delete(name);
+						}
+						if (expected.size) throw new TypeError("Incomplete replacement consent");
+					}
 					if (invocation.lineageId !== request.lineageId) throw new NativeReviewConsentBindingError("consent-invocation-lineage-changed", "Native successor consent invocation lineage binding changed");
 				}
 			}
@@ -2357,7 +2531,7 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 		const result = decode(NATIVE_REVIEW_OPERATION.START, true, () => decodeReviewStartResponse(execution.body));
 		if (request.lineageId !== undefined && result.lineageId !== request.lineageId) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, true, "native start lineage mismatch");
 		const resultTarget = result.targetIdentity ?? result.repositoryContext?.targetIdentity;
-		if (resultTarget !== undefined && resultTarget !== targetIdentity) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, true, "native start target mismatch");
+		if ((request.replacement || resultTarget !== undefined) && resultTarget !== targetIdentity) throw nativeError(NATIVE_REVIEW_ERROR_CODE.IDENTITY_MISMATCH, NATIVE_REVIEW_OPERATION.START, true, "native start target mismatch");
 		return {
 			lineageId: result.lineageId,
 			state: result.state as NativeStartResult["state"],
@@ -2527,6 +2701,7 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 			return status;
 		};
 		const status = await observe(statusArgumentsWith([]));
+		if (request.replacement && escalateArguments.length) validateBoundStart({ ...request, targetIdentity: request.replacement.target_identity, escalate: undefined }, status);
 		// The provider accepts --escalate-item/--escalate-reason on STATUS only to
 		// preflight a fresh START and refuses them in any other state. So the
 		// escalation never rides the first STATUS: only when that STATUS offers a
@@ -2748,8 +2923,35 @@ export class NativeReviewCliV216 implements NativeReviewCli {
 		return decode(NATIVE_REVIEW_OPERATION.ASSESS, false, () => decodeReviewAssessmentV1(execution.body));
 	}
 
-	// Recovery commands are version-gated plain CLI operations outside the
-	// negotiated integration-v1 contract, exactly like reviewStatus.
+	async maintenance({ cwd, lineage, binding, signal }: NativeMaintenanceRequest): Promise<ExecFileResult> {
+		const file = this.executablePath(NATIVE_REVIEW_OPERATION.RECLAIM, binding !== undefined);
+		signal?.throwIfAborted();
+		return this.adapter({
+			file, cwd, signal, timeoutMs: this.timeoutMs, maxBufferBytes: this.maxBufferBytes,
+			arguments: ["review", "maintenance", "--cwd", cwd, "--lineage", lineage, ...(binding === undefined ? [] : ["--binding", binding])],
+		});
+	}
+
+	// Maintenance is outside the integration contract. Probe the installed CLI,
+	// never a guessed release number or a trial mutation.
+	async supportsTechnicalMaintenance({ cwd, signal }: NativeReviewStatusRequest): Promise<boolean> {
+		try {
+			const result = await this.adapter({
+				file: this.executablePath(NATIVE_REVIEW_OPERATION.ABANDON, false),
+				arguments: ["review", "abandon", "--help"], cwd, signal,
+				timeoutMs: this.timeoutMs, maxBufferBytes: this.maxBufferBytes,
+			});
+			return result.exitCode === 0 && !result.signal && !result.timedOut && !result.outputLimitExceeded
+				&& !result.stderr.trim() && /^\s*--technical(?:\s|$)/m.test(result.stdout);
+		} catch {
+			return false;
+		}
+	}
+
+	technicalAbandon(request: TechnicalAbandonRequest): Promise<NativeReviewRecoveryResult> {
+		return this.plain.technicalAbandon(request);
+	}
+
 	reclaim(request: NativeReviewReclaimRequest): Promise<NativeReviewRecoveryResult> {
 		return this.plain.reclaim(request);
 	}

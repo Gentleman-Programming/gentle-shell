@@ -77,7 +77,12 @@ test("only a bound distinct START offer on resume switches the coordinator to a 
 	const start = { result: { lineage_id: successor, state: "reviewing", next_transition: { kind: "execute", execute: { operation: "review.status" } } } };
 	const stop = { result: { target_identity: target, authority: { lineage_id: successor }, next_transition: { kind: "stop" } } };
 	const host = backend([offer, start, stop]);
-	const result = await runReviewCoordinator({ lineageId: lineage }, host);
+	const result = await runReviewCoordinator({ lineageId: lineage }, {
+		invoke(tool, parameters, offered) {
+			assert.deepEqual(offered, parameters.operation === "start" ? { lineageId: successor, targetIdentity: target } : undefined);
+			return host.invoke(tool, parameters);
+		},
+	});
 	assert.equal(result.outcome, "stopped");
 	assert.equal(result.lineage_id, successor);
 	assert.deepEqual(host.calls.map(call => call.parameters), [

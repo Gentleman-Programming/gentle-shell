@@ -38,6 +38,7 @@ function host(kind: Provider) {
 		const args = request.arguments;
 		const reply = (body: unknown, exitCode = 0) => ({ stdout: JSON.stringify(body), stderr: exitCode === 0 ? "" : "Error: The negotiated review request is invalid. [invalid_request]\n", exitCode, signal: null, timedOut: false, outputLimitExceeded: false });
 		if (args[0] === "review" && args[1] === "mode") return { ...reply(undefined), stdout: mode };
+		if (args[0] === "review" && args[1] === "maintenance" && !args.includes("--binding")) return reply({ schema: "gentle-ai.review-maintenance/v1", operation: "none", lineage_id: lineage, binding: "" });
 		if (args[0] !== "review" || args[1] !== "status") throw new Error(`unexpected native invocation: ${args.join(" ")}`);
 		const flagged = args.includes("--non-blocking-findings");
 		statusCalls.push(flagged);

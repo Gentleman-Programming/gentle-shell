@@ -103,12 +103,12 @@ test("trimmed review surface keeps the security and authority invariants", () =>
 		controller,
 		/ambiguous START output.*target-scoped native status.*declared action.*ambiguous gentle_review_capture.*never replays/is,
 	);
-	// RESET/RECOVER stay destructive and authorization-gated.
-	assert.match(controller, /RESET or RECOVER only after explicit user authorization/is);
-	assert.match(controller, /destructive/is);
+	assert.match(controller, /technical RESET or ABANDON supply only lineage/);
+	assert.match(controller, /technical RECOVER supply predecessorLineage, expectedPredecessorRevision and successorLineage/);
+	assert.match(controller, /Manual destructive operations.*require fresh interactive approval/);
 	// Only START's consent envelope is granted by the host; every other decision stays with the human.
 	assert.match(controller, /START runs the review without asking the user/);
-	assert.match(controller, /It answers nothing else: RESET, RECOVER, ABANDON, maintenance authorizations and exact-token decisions still need the human/);
+	assert.match(controller, /It answers nothing else: manual authorizations and exact-token decisions still need the human/);
 	// Correction-budget units stay named (diff lines vs logical budget).
 	assert.match(controller, /diff lines/);
 	assert.match(controller, /logical correction/);

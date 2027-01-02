@@ -7,6 +7,7 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
+import { runReviewCoordinator } from "../lib/review-coordinator.ts";
 import {
 	gentleAiProcessEnvironment,
 	NativeReviewCliError,
@@ -16,7 +17,7 @@ import {
 	type NativeTargetStatusRequest,
 } from "../lib/native-review-cli.ts";
 
-interface QueuedResult { stdout: string; exitCode?: number; }
+interface QueuedResult { stdout: string; stderr?: string; exitCode?: number; }
 
 function queuedAdapter(results: readonly QueuedResult[]): {
 	adapter: ExecFileAdapter;
@@ -30,7 +31,7 @@ function queuedAdapter(results: readonly QueuedResult[]): {
 			calls.push({ arguments: request.arguments, cwd: request.cwd });
 			const result = queue.shift();
 			if (result === undefined) throw new Error("unexpected native invocation");
-			return { stdout: result.stdout, stderr: "", exitCode: result.exitCode ?? 0, signal: null, timedOut: false, outputLimitExceeded: false };
+			return { stdout: result.stdout, stderr: result.stderr ?? "", exitCode: result.exitCode ?? 0, signal: null, timedOut: false, outputLimitExceeded: false };
 		},
 	};
 }
@@ -339,14 +340,14 @@ function recoveryStatus(options: {
 	} as unknown as import("../lib/review-integration-v2.ts").ReviewStatusV3;
 }
 
-function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli) {
+function registeredController(nativeReviewCli: import("../lib/native-review-cli.ts").NativeReviewCli, name = "gentle_review", views: CandidateViewRegistry | null = null) {
 	const tools = new Map<string, { execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }>();
-	createGentleAiExtension({ nativeReviewCli })({
+	createGentleAiExtension({ nativeReviewCli, ...(name === "gentle_review_run" ? { processEnv: { GENTLE_AI_TELEMETRY: "0" }, candidateViews: views } : {}) })({
 		on() {},
 		registerTool(definition: { name: string; execute: (toolCallId: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }) { tools.set(definition.name, definition); },
 		registerCommand() {},
 	} as unknown as ExtensionAPI);
-	const controller = tools.get("gentle_review");
+	const controller = tools.get(name);
 	assert.ok(controller);
 	return controller;
 }
@@ -688,6 +689,477 @@ function statusStdout(entries: object[], repository: string = process.cwd(), aut
 }
 
 const ABANDON_INPUT = { operation: "abandon", input: JSON.stringify({ lineage: "stranded", actor: "maintainer", reason: "operator_disposition" }) } as const;
+
+const technicalHelp = { stdout: "Flags:\n  --technical   audited technical maintenance\n" };
+const headless = { ...interactiveContext(false), hasUI: false } as ExtensionContext;
+const technicalRecovery = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor" };
+
+for (const [operation, input] of [
+	["reset", '{"lineage":"other","lineage":"stuck"}'],
+	["abandon", '{"lineage":"other","line\\u0061ge":"stranded"}'],
+	["recover", `{"predecessorLineage":"other",${JSON.stringify(technicalRecovery).slice(1)}`],
+]) {
+	test(`${operation} rejects duplicate serialized selectors before any provider call`, async () => {
+		const queue = queuedAdapter([technicalHelp]);
+		const controller = registeredController(client(queue.adapter));
+		await assert.rejects(controller.execute("t", { operation, input }, undefined, undefined, headless), /duplicate JSON member/);
+		assert.equal(queue.calls.length, 0);
+	});
+}
+
+function recoveryOffer(predecessor = "predecessor", revision = SHA, successor = "successor") {
+	const raw = JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v9-escalated-non-blocking.captured.json", import.meta.url), "utf8"));
+	const args = [["predecessor-lineage", predecessor], ["expected-predecessor-revision", revision], ["successor-lineage", successor], ["disposition", "invalidated"]]
+		.map(([name, value]) => ({ name, value, token: `--${name}=${value}` }));
+	return {
+		...raw, forecast: undefined, escalation: undefined, non_blocking_findings: undefined,
+		authority: { ...raw.authority, lineage_id: predecessor, revision, state: "invalidated" }, action: "recover", action_disposition: "invalidated",
+		next_transition: { kind: "execute", reason_code: "recovery_authorized", execute: {
+			operation: "review.recover", arguments: args, selector_arguments: [],
+			binding: { lineage_id: predecessor, revision, target_identity: raw.target_identity },
+			preconditions: [{ name: "state", value: "invalidated" }, { name: "recovery_authorization", value: "native" }],
+		} },
+	};
+}
+
+const response = (body: unknown) => ({ stdout: JSON.stringify(body) });
+const maintenanceNone = { schema: "gentle-ai.review-maintenance/v1", operation: "none", lineage_id: "predecessor", binding: "" };
+const reclaimOffer = { ...maintenanceNone, operation: "review.reclaim", binding: "a".repeat(64) };
+const audit = { schema: "gentle-ai.review-reclaim-record/v1", status: "committed", lineage_id: "predecessor", actor: "gentle-ai",
+	reason: "incomplete compact store maintenance", reclaimed_at: "2026-01-02T03:04:05Z", residue: [],
+	source_path: join(process.cwd(), "v2", "predecessor"), quarantine_path: join(process.cwd(), "quarantine", "predecessor-123") };
+const reclaimed = { ...reclaimOffer, record: audit };
+const legacy = { stdout: "", stderr: 'Error: unknown review command "maintenance"\n', exitCode: 1 };
+
+async function maintenanceRun(results: QueuedResult[], options: { offAt?: number; offAfterCalls?: number; cancelAt?: number; extra?: object; views?: CandidateViewRegistry } = {}) {
+	const queue = queuedAdapter(results);
+	const native = client(queue.adapter);
+	const controller = new AbortController();
+	let gates = 0;
+	native.reviewMode = async () => {
+		gates++;
+		if (gates === options.cancelAt) controller.abort();
+		return { operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: gates === options.offAt || queue.calls.length === options.offAfterCalls ? "off" : "on", source: "global" } };
+	};
+	const run = registeredController(native, "gentle_review_run", options.views);
+	const promise = run.execute("r", { lineageId: "predecessor", ...options.extra }, controller.signal, undefined, headless);
+	if (options.cancelAt === 2) {
+		await assert.rejects(promise, { name: "AbortError" });
+		return { calls: queue.calls, details: undefined };
+	}
+	return { calls: queue.calls, details: (await promise).details as { outcome: string; result: unknown } };
+}
+
+test("registered resume quarantines only the offered residue and stops after verifying progress", async () => {
+	const { calls, details } = await maintenanceRun([response(reclaimOffer), response(reclaimed), response(maintenanceNone)]);
+	const probe = ["review", "maintenance", "--cwd", process.cwd(), "--lineage", "predecessor"];
+	assert.deepEqual(calls.map(call => call.arguments), [probe, [...probe, "--binding", reclaimOffer.binding], probe]);
+	assert.ok(calls.every(call => call.cwd === process.cwd()));
+	assert.equal(details?.outcome, "quarantined");
+	assert.deepEqual(details?.result, reclaimed);
+});
+
+test("registered resume refuses ambiguous offers, stale or partial writes and missing progress without fallback", async () => {
+	const probe = response(reclaimOffer), write = response(reclaimed);
+	for (const results of [
+		...[{ ...reclaimOffer, operation: "review.abandon" }, { ...reclaimOffer, binding: "A".repeat(64) },
+			{ ...reclaimOffer, lineage_id: "other" }, { ...maintenanceNone, binding: reclaimOffer.binding },
+			{ ...reclaimOffer, arguments: [] }, reclaimed].map(body => [response(body)]),
+		[{ stdout: probe.stdout.replace("{", '{"\\u0062inding":"",') }],
+		[{ ...legacy, stderr: "stop: " + legacy.stderr }], [{ ...legacy, stdout: probe.stdout }],
+		[probe, response(maintenanceNone)], [probe, { ...write, exitCode: 1 }], [probe, response({ ...reclaimed, binding: "b".repeat(64) })],
+		[probe, { stdout: write.stdout.replace('"status"', '"status":"prepared","status"') }],
+		...[{ lineage_id: "other" }, { status: "prepared" }, { actor: "other" }, { schema: "other" }, { abandonment: {} }].map(change =>
+			[probe, response({ ...reclaimed, record: { ...audit, ...change } })]),
+		[probe, write, probe], [probe, write, legacy], [probe, write, response({ ...maintenanceNone, lineage_id: "other" })],
+	]) {
+		const { calls, details } = await maintenanceRun(results);
+		assert.equal(details?.outcome, "blocked");
+		assert.deepEqual(calls.map(call => call.arguments[1]), results.map(() => "maintenance"));
+		assert.equal(calls.filter(call => call.arguments.includes("--binding")).length, Number(results.length > 1));
+	}
+});
+
+test("registered maintenance respects disabled mode and cancellation during the final dispatch gate", async () => {
+	for (const offAt of [1, 2]) {
+		const { calls, details } = await maintenanceRun([response(reclaimOffer)], { offAt });
+		assert.equal(details?.outcome, "blocked");
+		assert.equal(calls.length, offAt - 1);
+	}
+	const { calls } = await maintenanceRun([response(reclaimOffer)], { cancelAt: 2 });
+	assert.deepEqual(calls.map(call => call.arguments[1]), ["maintenance"]);
+});
+
+test("registered resume keeps legacy and scoped STATUS stops without further probes", async () => {
+	const stop = response({ ...successorStatus, authority: { ...successorStatus.authority, lineage_id: "predecessor" } });
+	for (const extra of [undefined, { lenses: ["risk"], lensesReason: "risk" }, { untrackedScope: "exclude" }]) {
+		const { calls, details } = await maintenanceRun(extra ? [stop] : [legacy, stop], { extra });
+		assert.equal(details?.outcome, "stopped");
+		assert.deepEqual(calls.map(call => call.arguments[1]), extra ? ["status"] : ["maintenance", "status"]);
+	}
+});
+
+async function runRecovery(results: QueuedResult[], baseRef?: string) {
+	const queue = queuedAdapter(baseRef ? results : [response(maintenanceNone), ...results]);
+	const native = client(queue.adapter);
+	native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+	const run = registeredController(native, "gentle_review_run");
+	const { details } = await run.execute("r", { lineageId: "predecessor", ...(baseRef ? { baseRef, committedOnly: true } : {}) }, undefined, undefined, headless);
+	if (!baseRef) assert.equal(queue.calls.shift()?.arguments[1], "maintenance");
+	return { calls: queue.calls.map(call => call.arguments), details: details as { outcome: string; lineage_id: string; metrics: { facade_calls: number }; recovery_predecessor?: Record<string, unknown>; non_blocking_finding_claims?: unknown; result: { result: { escalation?: unknown } } } };
+}
+
+const offer = recoveryOffer();
+const receipt = { operation: "review/recover", lineage_id: "successor", target_identity: offer.target_identity, state: "reviewing", projection: "workspace", store_revision: SHA2,
+	recovery: { predecessor_lineage_id: "predecessor", predecessor_revision: SHA, disposition: "invalidated" } };
+const successorStatus = { ...offer, action: "stop", action_disposition: undefined, authority: { ...offer.authority, state: "reviewing", lineage_id: "successor", revision: SHA2 },
+	next_transition: { kind: "stop", reason_code: "native_stop_required" } };
+const replacement = { predecessor_revision: SHA, predecessor_target_identity: SHA2, lineage_id: "successor",
+	target_identity: offer.target_identity, lenses: ["review-risk"], lenses_reason: "scope" };
+const abandon = { ...reclaimOffer, operation: "review.abandon", replacement };
+const abandonment = { schema: "gentle-ai.review-pristine-maintenance/v1", lineage_id: "predecessor", revision: SHA,
+	snapshot_identity: SHA2, discarded_work: { captured_lens_results: [], findings_present: false } };
+const abandoned = { ...abandon, record: { ...audit, reason: "pristine_maintenance", residue: ["review-state.json"], abandonment } };
+const progress = [response(abandon), response(abandoned), response(maintenanceNone)];
+const due = response({ schema: "gentle-ai.review-assessment/v1", risk: "high", reasons: [], changed_paths: 1, changed_lines: 1,
+	candidate: { kind: "current-changes" }, review_due: true, review_due_reason: "high_risk" });
+const rows = (items: string[][]) => items.map(([name, value]) => ({ name, value, token: `--${name}=${value}` }));
+const contract = ["contract", "gentle-ai.review-integration/v2"], workspace = ["projection", "workspace"];
+const startArgs = rows([["cwd", process.cwd()], contract, ["target", replacement.target_identity], workspace, ["lineage", "successor"],
+	["agent", "pi"], ["consent", "relay"], ["lenses", "review-risk"], ["lenses-reason", "scope"]]);
+const ready = { ...offer, authority: undefined, frozen: undefined, applicability: "unrelated", action: "start", action_disposition: undefined,
+	replayability: "not_replayable", next_transition: { kind: "execute", reason_code: "review_start_required", execute: {
+		operation: "review.start", arguments: startArgs, preconditions: [], binding: { lineage_id: "successor", target_identity: offer.target_identity } } } };
+const fresh = response(ready);
+
+function createdStart() {
+	const start = JSON.parse(readFileSync(new URL("./fixtures/devbinary/start-v3-consent-granted.captured.json", import.meta.url), "utf8"));
+	start.schema = "gentle-ai.review-integration.start/v4";
+	start.lineage_id = "successor";
+	start.repository_context.target_identity = offer.target_identity;
+	start.selected_lenses = replacement.lenses;
+	start.artifact_subjects = start.artifact_subjects.slice(0, 1);
+	Object.assign(start.artifact_subjects[0], { target_identity: offer.target_identity, lineage_id: "successor" });
+	start.next_transition = { kind: "execute", reason_code: "review_status_required", execute: { operation: "review.status",
+		arguments: rows([contract, ["next-transition", "true"], ["lineage", "successor"], ["agent", "pi"], workspace]),
+		selector_arguments: rows([workspace]), preconditions: [], binding: { target_identity: offer.target_identity } } };
+	return response(start);
+}
+
+test("registered pristine abandonment replaces once with frozen settings and keeps the audit", async () => {
+	for (const [next, outcome] of [[successorStatus, "stopped"], [ready, "blocked"], [recoveryOffer("successor", SHA2, "third"), "blocked"]] as const) {
+		const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh, createdStart(), response(next)]);
+		assert.deepEqual(calls.map(call => call.arguments[1]), ["maintenance", "maintenance", "maintenance", "assess", "status", "status", "status", "status", "start", "status"], JSON.stringify(details));
+		assert.deepEqual(calls[8]?.arguments, ["review", "start", ...startArgs.map(row => row.token)]);
+		assert.partialDeepStrictEqual(details, { outcome, lineage_id: "successor", maintenance_audit: abandoned });
+	}
+});
+
+test("registered pristine abandonment relays only matching record-only failure evidence and never starts", async () => {
+	for (const [status, exitCode] of [["prepared", 1], ["committed", 1], ["committed", 0]] as const) {
+		const partial = { ...reclaimOffer, operation: "review.abandon", record: { ...abandoned.record, status } };
+		const { calls, details } = await maintenanceRun([response(abandon), { ...response(partial), exitCode }]);
+		assert.equal(calls.length, 2);
+		assert.partialDeepStrictEqual(details, { outcome: "blocked", result: { mutation_outcome: "unknown", audit: partial } });
+	}
+});
+
+test("registered pristine abandonment keeps default lens selection and escalates the fresh assessment and START", async () => {
+	const settings = { ...replacement, lenses_reason: "", escalate: { item: 2, reason: "authority" } };
+	const args = startArgs.slice(0, -2);
+	const status = (tokens: typeof args) => response({ ...ready, next_transition: { ...ready.next_transition, execute: { ...ready.next_transition.execute, arguments: tokens } } });
+	const escalated = [...args, ...rows([["escalate-item", "2"], ["escalate-reason", "authority"]])];
+	const pair = [status(args), status(escalated)];
+	const { calls, details } = await maintenanceRun([response({ ...abandon, replacement: settings }), response({ ...abandoned, replacement: settings }),
+		response(maintenanceNone), due, fresh, ...pair, ...pair, ...pair, createdStart(), response(successorStatus)]);
+	assert.equal(details?.outcome, "stopped");
+	assert.ok(calls[3]?.arguments.includes("authority"));
+	assert.deepEqual(calls[11]?.arguments, ["review", "start", ...escalated.map(row => row.token)]);
+	assert.ok(calls.every(call => !call.arguments.includes("--lenses")));
+});
+
+test("registered pristine abandonment refuses malformed, uncertain and repeated evidence", async () => {
+	for (const results of [
+		...[{ lineage_id: "predecessor" }, { lenses: ["review-other"] }, { escalate: { item: 0 } }, { escalate: { item: 2, reason: "x\0y" } }, { base_ref: "main" }].map(change =>
+			[response({ ...abandon, replacement: { ...replacement, ...change } })]),
+		[response(abandon), response({ ...abandoned, replacement: { ...replacement, lenses_reason: "other" } })],
+		...[{ revision: SHA2 }, { snapshot_identity: SHA }, { discarded_work: { ...abandonment.discarded_work, findings_present: true } }].map(change =>
+			[response(abandon), response({ ...abandoned, record: { ...abandoned.record, abandonment: { ...abandonment, ...change } } })]),
+		[response(abandon), response(abandoned), response(abandon)],
+	]) {
+		const { calls, details } = await maintenanceRun(results);
+		assert.equal(details?.outcome, "blocked");
+		assert.equal(calls.length, results.length);
+	}
+});
+
+test("registered pristine abandonment refuses a committed selector in the replacement START receipt", async () => {
+	const result = JSON.parse(createdStart().stdout);
+	const execute = result.next_transition.execute;
+	execute.selector_arguments = rows([["base-ref", result.base_tree], ["committed-only", "true"]]);
+	execute.arguments = [...execute.arguments.slice(0, -1), ...execute.selector_arguments];
+	const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh, response(result), response(successorStatus)]);
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+	assert.equal(calls.filter(call => call.arguments[1] === "start").length, 1);
+});
+
+test("registered pristine abandonment checks mode after the final START negotiation", async () => {
+	const { calls, details } = await maintenanceRun([...progress, due, fresh, fresh, fresh, fresh], { offAfterCalls: 8 });
+	assert.equal(calls.length, 8);
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+});
+
+test("a run that fails after the committed abandonment keeps its audit and its cause", async () => {
+	const answers = [abandon, abandoned, maintenanceNone];
+	const details = await runReviewCoordinator({ lineageId: "predecessor" }, {
+		maintenance: async () => structuredClone(answers.shift()),
+		invoke: async () => { throw new Error("assess transport failed"); },
+	});
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned,
+		result: { outcome: "maintenance-continuation-interrupted", error: "assess transport failed" } });
+});
+
+test("registered pristine abandonment rejects START drift at every negotiation", async () => {
+	for (const index of [0, 1, 2]) for (const change of [{ binding: { target_identity: offer.target_identity } },
+		{ arguments: startArgs.slice(0, -2) }, { arguments: startArgs.map(row => row.name === "lineage" ? { ...row, token: "--lineage=other" } : row) },
+		{ arguments: [...startArgs, ...rows([["base-ref", "main"]])] }]) {
+		const drift = response({ ...ready, next_transition: { ...ready.next_transition, execute: { ...ready.next_transition.execute, ...change } } });
+		const { calls, details } = await maintenanceRun([...progress, due, fresh, ...Array(index).fill(fresh), drift]);
+		assert.equal(calls.length, 6 + index);
+		assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
+	}
+});
+
+test("registered pristine abandonment preserves the audit on cancellation and cleans a retained workspace only", async (t) => {
+	const workspaceRoot = realpathSync(mkdtempSync(join(tmpdir(), "gentle-retained-")));
+	t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceRoot, encoding: "utf8" }).trim();
+	git("init", "-q");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base");
+	const views = new CandidateViewRegistry();
+	const tree = git("rev-parse", "HEAD^{tree}");
+	views.restoreProjection("predecessor", workspaceRoot, git("rev-parse", "HEAD"), tree, tree, []);
+	const extra = { workspaceRoot };
+	const retained = await maintenanceRun([response(reclaimOffer)], { views, extra });
+	assert.equal(retained.calls.length, 1);
+	assert.equal(retained.details?.outcome, "blocked");
+	assert.equal(views.hasProjection("predecessor", workspaceRoot), true);
+	const { calls, details } = await maintenanceRun(progress, { cancelAt: 3, views, extra });
+	assert.equal(calls.length, 2);
+	assert.partialDeepStrictEqual(details, { outcome: "cancelled", maintenance_audit: abandoned });
+	assert.equal(views.hasProjection("predecessor", workspaceRoot), false);
+});
+
+const throughRechecks = [response(offer), technicalHelp, response(offer), response(offer)];
+
+test("registered run follows only the committed technical RECOVER successor without prompting", async () => {
+	const { calls, details } = await runRecovery([...throughRechecks, response(receipt), response(successorStatus)]);
+	assert.equal(details.outcome, "stopped");
+	assert.equal(details.lineage_id, "successor");
+	assert.equal(details.metrics.facade_calls, 3);
+	assert.deepEqual(calls.map(args => args[1]), ["status", "abandon", "status", "status", "recover", "status"]);
+	assert.deepEqual(calls[4], ["review", "recover", "--cwd", process.cwd(), "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", SHA,
+		"--successor-lineage", "successor", "--disposition", "invalidated", "--expected-target-identity", offer.target_identity]);
+	assert.equal(calls[5]![calls[5]!.indexOf("--lineage") + 1], "successor");
+});
+
+test("registered RECOVER relays the committed receipt when the run is cancelled or the next STATUS fails", async () => {
+	for (const cancel of [true, false]) {
+		const queue = queuedAdapter([response(maintenanceNone), ...throughRechecks, response(receipt)]);
+		const native = client(queue.adapter);
+		native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+		const controller = new AbortController();
+		const recover = native.recover.bind(native), targetStatus = native.targetStatus.bind(native);
+		let committed = false;
+		native.recover = async (request) => {
+			const result = await recover(request);
+			committed = true;
+			if (cancel) controller.abort();
+			return result;
+		};
+		native.targetStatus = async (request) => {
+			if (committed) throw new Error("status transport failed");
+			return await targetStatus(request);
+		};
+		const run = registeredController(native, "gentle_review_run");
+		const { details } = await run.execute("r", { lineageId: "predecessor" }, controller.signal, undefined, headless);
+		assert.partialDeepStrictEqual(details, { outcome: cancel ? "cancelled" : "blocked", lineage_id: "successor" });
+		assert.partialDeepStrictEqual(details, { recovery_receipt: { mutation_outcome: "committed", result: receipt } });
+		assert.equal(queue.calls.filter(call => call.arguments[1] === "recover").length, 1);
+	}
+});
+
+test("registered RECOVER keeps a remembered foreign root for the successor STATUS", async (t) => {
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-recover-root-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+	git("init", "-q");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base");
+	const views = new CandidateViewRegistry();
+	const tree = git("rev-parse", "HEAD^{tree}");
+	views.restoreProjection("predecessor", root, git("rev-parse", "HEAD"), tree, tree, []);
+	// A live view remembers the root of the predecessor only.
+	views.resolveWorkspaceRoot = (lineage) => lineage === "predecessor" ? root : undefined;
+	views.assertWorkspaceRoot = () => {};
+	const queue = queuedAdapter([response(maintenanceNone), ...throughRechecks, response(receipt), response(successorStatus)]);
+	const native = client(queue.adapter);
+	native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+	const run = registeredController(native, "gentle_review_run", views);
+	const { details } = await run.execute("r", { lineageId: "predecessor" }, undefined, undefined, headless);
+	assert.deepEqual(queue.calls.map(call => call.cwd), queue.calls.map(() => root));
+	assert.partialDeepStrictEqual(details, { outcome: "stopped", lineage_id: "successor" });
+});
+
+for (const cause of ["targeted_validator_rejected", "correction_budget_exceeded"]) {
+	test(`registered RECOVER retains ID-only ${cause} separately from overlapping successor evidence`, async () => {
+		const predecessor = recoveryOffer();
+		const execute = predecessor.next_transition.execute;
+		predecessor.authority.state = predecessor.action_disposition = execute.preconditions[0]!.value = "escalated";
+		execute.arguments[3] = { name: "disposition", value: "escalated", token: "--disposition=escalated" };
+		const escalation = { cause, finding_ids: ["R3-001"] };
+		const finding = { id: "R3-002", severity: "WARNING", disposition: "informational" };
+		const warnings = (claim: string) => ({ statement: "Non-blocking", findings: [{ ...finding, claim }] });
+		const first = response({ ...predecessor, escalation, non_blocking_findings: warnings("predecessor claim") });
+		const committed = { ...receipt, state: "escalated", recovery: { ...receipt.recovery, disposition: "escalated" } };
+		const next = { ...successorStatus, authority: { ...successorStatus.authority, state: "escalated" },
+			escalation: { cause: "unknown_causality", finding_ids: ["R3-001"] }, non_blocking_findings: warnings("successor claim") };
+		const { details, calls } = await runRecovery([first, technicalHelp, first, first, response(committed), response(next)]);
+		assert.equal(details.outcome, "stopped");
+		assert.equal(calls.filter(args => args[1] === "recover").length, 1);
+		assert.deepEqual(details.recovery_predecessor, { lineage_id: "predecessor", escalation,
+			non_blocking_findings: { statement: "Non-blocking", findings: [finding] }, non_blocking_finding_claims: { "R3-002": "predecessor claim" } });
+		assert.deepEqual(details.result.result.escalation, next.escalation);
+		assert.deepEqual(details.non_blocking_finding_claims, { "R3-002": "successor claim" });
+	});
+}
+
+test("registered run keeps the exact committed pair through both rechecks, RECOVER and successor STATUS", async () => {
+	const range = recoveryOffer();
+	const base = "origin/main";
+	range.projection.kind = "base-diff";
+	const selectors = [{ name: "base-ref", value: base }, { name: "committed-only", value: "true" }];
+	Object.assign(range.next_transition.execute, { selector_arguments: selectors });
+	range.next_transition.execute.arguments.push(...selectors.map(arg => ({ ...arg, token: `--${arg.name}=${arg.value}` })));
+	const first = response(range);
+	const { calls, details } = await runRecovery([first, technicalHelp, first, first, response(receipt), response({ ...successorStatus, projection: range.projection })], base);
+	assert.equal(details.outcome, "stopped");
+	for (const args of calls.filter(args => args[1] !== "abandon")) {
+		const offset = args.indexOf("--base-ref");
+		assert.deepEqual(args.slice(offset, offset + 3), ["--base-ref", base, "--committed-only"]);
+	}
+	const conflict = await runRecovery([first], "different");
+	assert.equal(conflict.details.outcome, "blocked");
+	assert.equal(conflict.calls.length, 1);
+});
+
+test("registered run never mutates twice, including after a lineage change or ambiguous result", async () => {
+	for (const [result, next] of [
+		[response({ ...receipt, state: "invalidated" }), recoveryOffer("successor", SHA2, "third")],
+		[response(receipt), offer],
+		[response(receipt), { ...successorStatus, authority: { ...successorStatus.authority, revision: SHA } }],
+		[response({ ...receipt, lineage_id: "third" }), undefined],
+		[response({ ...receipt, target_identity: SHA }), undefined],
+		[response({ ...receipt, recovery: { ...receipt.recovery, predecessor_revision: SHA2 } }), undefined],
+		[response(receipt), { ...successorStatus, authority_target_identity: SHA }],
+		[{ stdout: "unknown flag", exitCode: 1 }, undefined],
+	] as const) {
+		const { calls, details } = await runRecovery([...throughRechecks, result, response(next)]);
+		assert.equal(details.outcome, "blocked");
+		assert.equal(calls.length, next === undefined ? 5 : 6);
+		assert.equal(calls.filter(args => args[1] === "recover").length, 1);
+	}
+});
+
+test("registered run refuses manual, unknown, malformed, unsupported and drifting recovery offers before mutation", async () => {
+	const manual = recoveryOffer(), duplicate = recoveryOffer(), badToken = recoveryOffer();
+	manual.next_transition.execute.preconditions[1]!.value = "provided";
+	duplicate.next_transition.execute.arguments.push(duplicate.next_transition.execute.arguments[2]!);
+	badToken.next_transition.execute.arguments[2]!.token = "--successor-lineage=other";
+	const drift = recoveryOffer("predecessor", SHA, "other");
+	const active = recoveryOffer();
+	active.authority.state = active.next_transition.execute.preconditions[0]!.value = "reviewing";
+	// Without a usable technical offer nothing was attempted: the parent keeps the
+	// ordinary manual handoff. Drift of a technical offer stays blocked.
+	for (const [outcome, results] of [
+		...[manual, active, duplicate, badToken, recoveryOffer("predecessor", SHA, "predecessor"), { ...offer, escalation: { cause: "unknown_causality", finding_ids: ["B1"] } }].map(body => ["handoff", [response(body)]] as const),
+		["handoff", [response(offer), { stdout: "old provider" }]],
+		["blocked", [response(offer), technicalHelp, response(drift)]],
+		["blocked", [response(offer), technicalHelp, response(offer), response(drift)]],
+	] as const) {
+		const { calls, details } = await runRecovery([...results]);
+		assert.equal(details.outcome, outcome);
+		assert.equal(calls.length, results.length);
+		assert.doesNotMatch(JSON.stringify(details), /native-input-required/);
+		assert.ok(calls.every(args => args[1] === "status" || args[2] === "--help"));
+	}
+});
+
+test("technical RESET reclaims just one incomplete lineage with machine provenance", async () => {
+	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ lineage: "stuck" }) }]);
+	const result = await registeredController(client(queue.adapter)).execute("t", { operation: "reset", input: { lineage: "stuck" } }, undefined, undefined, headless);
+	assert.equal((result.details as { mutation_outcome: string }).mutation_outcome, "committed");
+	assert.deepEqual(queue.calls.map(call => call.arguments), [
+		["review", "abandon", "--help"],
+		["review", "reclaim", "--cwd", process.cwd(), "--lineage", "stuck", "--actor", "gentle-shell", "--reason", "technical reset of incomplete review lineage"],
+	]);
+});
+
+test("technical support requires a successful help listing of the exact flag", async () => {
+	for (const help of [{ stdout: "  --technical-preview" }, { ...technicalHelp, exitCode: 1 }]) {
+		const queue = queuedAdapter([help]);
+		const result = await registeredController(client(queue.adapter)).execute("t", { operation: "abandon", input: { lineage: "stranded" } }, undefined, undefined, headless);
+		assert.deepEqual((result.details as { missing_input: string[] }).missing_input, ["actor", "reason"]);
+		assert.deepEqual(queue.calls.map(call => call.arguments), [["review", "abandon", "--help"]]);
+	}
+});
+
+test("technical RECOVER pins the provider disposition and frozen target without attestation", async () => {
+	const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }, technicalHelp, { stdout: "unknown flag: --expected-target-identity", exitCode: 1 }]);
+	const native = client(queue.adapter);
+	const requests: NativeTargetStatusRequest[] = [];
+	native.targetStatus = async request => { requests.push(request); return recoveryStatus(); };
+	const base = "2".repeat(40);
+	const views = { hasProjection: () => true, resolveProjection: () => ({ committedOnly: true, baseCommit: "1".repeat(40), providerBaseTree: base }) } as unknown as CandidateViewRegistry;
+	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(technicalRecovery) }, process.cwd(), native, undefined, views, headless);
+	assert.equal(result.mutation_outcome, "committed");
+	assert.deepEqual(requests, Array(2).fill({ cwd: process.cwd(), lineageId: "predecessor", baseRef: base, committedOnly: true }));
+	assert.deepEqual(queue.calls[1]?.arguments, ["review", "recover", "--cwd", process.cwd(), "--base-ref", base, "--committed-only", "--predecessor-lineage", "predecessor", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "successor", "--disposition", "invalidated", "--expected-target-identity", SHA]);
+	const refused = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(technicalRecovery) }, process.cwd(), native, undefined, views, headless);
+	assert.notEqual(refused.mutation_outcome, "committed");
+	assert.equal(queue.calls.length, 4, "never retry without the target binding");
+	assert.deepEqual(queue.calls[3]?.arguments, queue.calls[1]?.arguments);
+});
+
+test("technical RECOVER rejects conflicting selectors, substituted disposition or changed target before dispatch", async () => {
+	for (const [lineageId, disposition, expected, statusReads] of [
+		["other", "invalidated", "native-input-invalid", 0], ["review-stale", "escalated", "native-recovery-disposition-mismatch", 1],
+		["review-stale", "invalidated", "native-recovery-authority-changed", 2],
+	] as const) {
+		const queue = queuedAdapter([technicalHelp, { stdout: JSON.stringify({ successor_lineage: "successor" }) }]);
+		const native = client(queue.adapter);
+		let reads = 0;
+		native.targetStatus = async () => recoveryStatus({ lineageId: "review-stale", targetIdentity: ++reads === 2 && statusReads === 2 ? SHA2 : SHA });
+		const input = { ...technicalRecovery, predecessorLineage: "review-stale", disposition };
+		const { details } = await registeredController(native).execute("t", { operation: "recover", lineageId, input }, undefined, undefined, headless);
+		assert.partialDeepStrictEqual(details, { outcome: expected, mutation_outcome: "none" });
+		assert.deepEqual([reads, queue.calls.length], [statusReads, lineageId === "other" ? 0 : 1]);
+	}
+});
+
+test("technical ABANDON rechecks inventory, returns audit and never retries a refusal", async () => {
+	const entry = { ...ELIGIBLE_ENTRY, state: "reviewing", discarded_work: { captured_lens_results: [], findings_present: false } };
+	for (const scenario of ["success", "drift", "refusal"]) {
+		const queue = queuedAdapter([technicalHelp, { stdout: statusStdout([entry]) }, { stdout: statusStdout([{ ...entry, revision: scenario === "drift" ? SHA2 : SHA }]) },
+			scenario === "refusal" ? { stdout: "", exitCode: 1 } : { stdout: JSON.stringify(ABANDON_RECORD) }]);
+		const result = await registeredController(client(queue.adapter)).execute("t", { operation: "abandon", input: { lineage: "stranded" } }, undefined, undefined, headless);
+		const details = result.details as Record<string, unknown>;
+		assert.equal(queue.calls.length, scenario === "drift" ? 3 : 4);
+		if (scenario === "drift") assert.equal(details.outcome, "native-abandon-authority-changed");
+		else assert.deepEqual(queue.calls[3]?.arguments, ["review", "abandon", "--technical", "--cwd", process.cwd(), "--lineage", "stranded", "--expected-revision", SHA]);
+		if (scenario === "success") assert.deepEqual(details.result, ABANDON_RECORD.record);
+		else assert.notEqual(details.mutation_outcome, "committed");
+	}
+});
 
 test("registered ABANDON decodes authoritative inventory and dispatches the exact binding once", async () => {
 	const queue = queuedAdapter([{ stdout: statusStdout([ELIGIBLE_ENTRY]) }, { stdout: statusStdout([ELIGIBLE_ENTRY]) }, { stdout: JSON.stringify(ABANDON_RECORD) }]);

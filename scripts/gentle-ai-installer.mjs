@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createWriteStream, existsSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync, readlinkSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -10,10 +10,11 @@ import {
 	readdir,
 	rename,
 	rm,
+	unlink,
 	writeFile,
 } from "node:fs/promises";
 import https from "node:https";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -479,25 +480,109 @@ function validInstallLockOwner(owner) {
 		&& /^[0-9a-f]{64}$/.test(owner.nonce);
 }
 
+function lockOwnerHostname(options) {
+	return options.hostname ?? hostname();
+}
+
+let cachedPidNamespace;
+let cachedPidNamespaceKnown = false;
+
+// Containers in one Kubernetes pod can share a hostname without sharing a PID
+// namespace, so a dead recorded PID on the same hostname only proves the owner
+// is gone when both processes see the same PID namespace. On Linux the
+// namespace inode behind /proc/self/ns/pid names it. Non-Linux hosts have no
+// PID namespaces and record no namespace (undefined in both places).
+function currentPidNamespace() {
+	if (cachedPidNamespaceKnown) return cachedPidNamespace;
+	cachedPidNamespaceKnown = true;
+	if (process.platform !== "linux") return cachedPidNamespace;
+	try {
+		cachedPidNamespace = readlinkSync("/proc/self/ns/pid");
+	} catch {
+		// Without a readable namespace no owner can be proved to share this
+		// process list: a per-process sentinel never matches another process.
+		cachedPidNamespace = `unavailable:${randomBytes(8).toString("hex")}`;
+	}
+	return cachedPidNamespace;
+}
+
+function lockOwnerPidNamespace(options) {
+	return options.pidNamespace ?? currentPidNamespace();
+}
+
+let cachedBootId;
+let cachedBootIdKnown = false;
+
+// Two hosts can share a hostname and the initial PID namespace
+// (pid:[4026531836]) when they share the package directory over a network
+// volume, so matching hostname and namespace only proves the same process list
+// on the same running kernel. The kernel boot id is shared by containers on one
+// host and differs across hosts and reboots. A lock left from before a reboot
+// then needs the manual step. Non-Linux hosts have no boot id and record
+// undefined in both places.
+function currentBootId() {
+	if (cachedBootIdKnown) return cachedBootId;
+	cachedBootIdKnown = true;
+	if (process.platform !== "linux") return cachedBootId;
+	try {
+		cachedBootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || `unavailable:${randomBytes(8).toString("hex")}`;
+	} catch {
+		cachedBootId = `unavailable:${randomBytes(8).toString("hex")}`;
+	}
+	return cachedBootId;
+}
+
+function lockOwnerBootId(options) {
+	return options.bootId ?? currentBootId();
+}
+
+function defaultIsProcessAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// ESRCH is the only proof the process is gone. EPERM (or any unexpected
+		// error) leaves liveness unproven, so the lock stays fail-closed.
+		return !(error && typeof error === "object" && error.code === "ESRCH");
+	}
+}
+
+// Only a same-host owner that also shares our PID namespace and kernel boot and
+// whose recorded PID is no longer alive is provably gone. Age alone never
+// proves it: a slow but live installer can hold an old lock. Legacy owner
+// records (no pid/hostname/pidNamespace/bootId) or another host's lock are
+// always treated as active and stay fail-closed.
+function installLockOwnerIsProvablyGone(owner, options) {
+	if (typeof owner !== "object" || owner === null) return false;
+	if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
+	if (typeof owner.hostname !== "string" || owner.hostname.length === 0) return false;
+	if (owner.hostname !== lockOwnerHostname(options)) return false;
+	if (owner.pidNamespace !== lockOwnerPidNamespace(options)) return false;
+	if (owner.bootId !== lockOwnerBootId(options)) return false;
+	return !(options.isProcessAlive ?? defaultIsProcessAlive)(owner.pid);
+}
+
+async function readValidInstallLockOwnerFile(path) {
+	try {
+		const details = await lstat(path);
+		if (!details.isFile() || details.isSymbolicLink()) return undefined;
+		const parsed = JSON.parse(await readFile(path, "utf8"));
+		return validInstallLockOwner(parsed) ? parsed : undefined;
+	} catch (error) {
+		if (error && typeof error === "object" && (error.code === "ENOENT" || error instanceof SyntaxError)) return undefined;
+		throw error;
+	}
+}
+
 async function inspectInstallLock(lockPath) {
 	const details = await lstat(lockPath);
 	if (!details.isDirectory() || details.isSymbolicLink()) throw new Error("Gentle AI install lock is not a real directory");
-	let owner;
-	try {
-		const ownerPath = join(lockPath, "owner.json");
-		const ownerDetails = await lstat(ownerPath);
-		if (ownerDetails.isFile() && !ownerDetails.isSymbolicLink()) {
-			const parsed = JSON.parse(await readFile(ownerPath, "utf8"));
-			if (validInstallLockOwner(parsed)) owner = parsed;
-		}
-	} catch (error) {
-		if (!(error && typeof error === "object" && error.code === "ENOENT") && !(error instanceof SyntaxError)) throw error;
-	}
+	const owner = await readValidInstallLockOwnerFile(join(lockPath, "owner.json"));
 	return { details, identity: lockIdentity(details), owner };
 }
 
 function installLockBlockedError(path) {
-	return new Error(`Gentle AI package-private installation lock or tombstone exists at ${path}. Confirm no installer is active, then remove this package-private path manually before retrying.`);
+	return new Error(`Gentle AI package-private installation lock or tombstone exists at ${path}. Confirm no installer is active, then remove this package-private path manually before retrying. Remove any abandoned ${bundleStagingPrefix()}* staging directories under ${dirname(path)} together with it.`);
 }
 
 function installTombstonePrefix() { return `.v${INSTALLER_VERSION}.install.tombstone-`; }
@@ -539,6 +624,85 @@ async function releaseInstallLock(runtimeRoot, lockPath, owner, options) {
 	}
 }
 
+function installReclaimClaimPath(lockPath) { return join(lockPath, "reclaim.json"); }
+
+async function removeOwnReclaimClaim(claimPath, claimNonce) {
+	try {
+		const parsed = JSON.parse(await readFile(claimPath, "utf8"));
+		if (parsed?.nonce !== claimNonce) return;
+		await unlink(claimPath);
+	} catch (error) {
+		if (error && typeof error === "object" && (error.code === "ENOENT" || error instanceof SyntaxError)) return;
+		throw error;
+	}
+}
+
+// Reclaim a lock only when its recorded owner is provably gone. The exclusive
+// claim file inside the abandoned lock makes two racing retries pick a single
+// reclaimer; a claim left by an interrupted reclaim keeps the lock
+// fail-closed for manual recovery. After claiming, the lock identity and owner
+// nonce are re-checked so a replacement lock that took ownership in the
+// meantime is left untouched. Returns false when the lock vanished before it
+// could be claimed (caller retries acquisition); throws
+// installLockBlockedError when the lock must stay.
+async function reclaimAbandonedInstallLock(runtimeRoot, lockPath, options) {
+	let observed;
+	try {
+		observed = await inspectInstallLock(lockPath);
+	} catch (error) {
+		if (error && typeof error === "object" && error.code === "ENOENT") return false;
+		throw installLockBlockedError(lockPath);
+	}
+	if (observed.owner === undefined || !installLockOwnerIsProvablyGone(observed.owner, options)) throw installLockBlockedError(lockPath);
+	await options.beforeInstallLockReclaimClaim?.(lockPath);
+	const claimPath = installReclaimClaimPath(lockPath);
+	const claimNonce = randomBytes(32).toString("hex");
+	const claimContents = canonicalManifest({
+		createdAt: (options.now ?? Date.now)(),
+		nonce: claimNonce,
+		pid: process.pid,
+		hostname: lockOwnerHostname(options),
+		pidNamespace: lockOwnerPidNamespace(options),
+		bootId: lockOwnerBootId(options),
+	});
+	try {
+		await writeFile(claimPath, claimContents, { mode: 0o600, flag: "wx" });
+	} catch (error) {
+		if (error && typeof error === "object" && error.code === "ENOENT") return false;
+		if (error && typeof error === "object" && error.code === "EEXIST") throw installLockBlockedError(lockPath);
+		throw error;
+	}
+	let current;
+	try {
+		current = await inspectInstallLock(lockPath);
+	} catch (error) {
+		await removeOwnReclaimClaim(claimPath, claimNonce);
+		if (error && typeof error === "object" && error.code === "ENOENT") return false;
+		throw installLockBlockedError(lockPath);
+	}
+	if (current.identity !== observed.identity || current.owner?.nonce !== observed.owner?.nonce) {
+		// A replacement lock took ownership while we observed the abandoned one:
+		// drop only our own claim file and leave the replacement untouched.
+		await removeOwnReclaimClaim(claimPath, claimNonce);
+		throw installLockBlockedError(lockPath);
+	}
+	const tombstonePath = installTombstonePath(runtimeRoot, randomBytes(32).toString("hex"));
+	try {
+		await (options.rename ?? rename)(lockPath, tombstonePath);
+	} catch (error) {
+		// The lock stayed in place when the rename failed, so remove only our own
+		// claim; otherwise every later retry would stay locked out after a
+		// transient filesystem error clears. A claim left by an interrupted
+		// process is not ours and still keeps the lock fail-closed.
+		await removeOwnReclaimClaim(claimPath, claimNonce);
+		throw error;
+	}
+	const tombstone = await inspectInstallLock(tombstonePath);
+	if (tombstone.identity !== observed.identity || tombstone.owner?.nonce !== observed.owner?.nonce) throw installLockBlockedError(tombstonePath);
+	await safeRemoveDirectory(tombstonePath);
+	return true;
+}
+
 // This coordinates cooperative installers only. A malicious same-user package
 // writer can already replace package code, binaries, or manifests; Node has no
 // pathname-delete CAS. Tombstones make rename auditable: only a matching owned
@@ -549,13 +713,17 @@ async function acquireInstallLock(runtimeRoot, options) {
 	await assertNoInstallTombstones(runtimeRoot);
 	await options.afterInstallLockFirstTombstoneScan?.(runtimeRoot);
 	const nonce = randomBytes(32).toString("hex");
-	try {
-		await mkdir(lockPath, { mode: 0o700 });
-		await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce }), { mode: 0o600, flag: "wx" });
-	} catch (error) {
-		if (error && typeof error === "object" && error.code === "EEXIST") throw installLockBlockedError(lockPath);
-		throw error;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			await mkdir(lockPath, { mode: 0o700 });
+			break;
+		} catch (error) {
+			if (!(error && typeof error === "object" && error.code === "EEXIST")) throw error;
+			if (attempt > 0) throw installLockBlockedError(lockPath);
+			await reclaimAbandonedInstallLock(runtimeRoot, lockPath, options);
+		}
 	}
+	await writeFile(join(lockPath, "owner.json"), canonicalManifest({ createdAt: (options.now ?? Date.now)(), nonce, pid: process.pid, hostname: lockOwnerHostname(options), pidNamespace: lockOwnerPidNamespace(options), bootId: lockOwnerBootId(options) }), { mode: 0o600, flag: "wx" });
 	const owner = await inspectInstallLock(lockPath);
 	if (owner.owner?.nonce !== nonce) throw installLockBlockedError(lockPath);
 	try {

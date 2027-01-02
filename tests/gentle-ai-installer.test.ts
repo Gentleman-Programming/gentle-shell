@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import pathModule from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { chmod, copyFile, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -567,6 +568,174 @@ test("Windows source installation fails closed for a stale owner lock", async ()
 	await writeFile(join(lockPath, "owner.json"), `${JSON.stringify({ createdAt: 0, nonce: "0".repeat(64) })}\n`);
 	const fixture = await hardenedWindowsGoFixture(packageRoot);
 	await assertManualLockRecoveryRequired(packageRoot, fixture);
+});
+
+function exitedProcessPid(): number {
+	const child = spawnSync(process.execPath, ["-e", ""]);
+	assert.ok(Number.isSafeInteger(child.pid) && (child.pid as number) > 0, "spawned a short-lived process");
+	assert.throws(() => process.kill(child.pid as number, 0), { code: "ESRCH" });
+	return child.pid as number;
+}
+
+async function writeInstallLockOwner(packageRoot: string, owner: Record<string, unknown>): Promise<string> {
+	const lockPath = join(packageRoot, ".gentle-ai", ".v5.6.0.install.lock");
+	await mkdir(lockPath, { recursive: true });
+	await writeFile(join(lockPath, "owner.json"), `${JSON.stringify(owner)}\n`);
+	return lockPath;
+}
+
+function currentPidNamespace(): string | undefined {
+	if (process.platform !== "linux") return undefined;
+	try { return readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
+}
+
+function currentBootId(): string | undefined {
+	if (process.platform !== "linux") return undefined;
+	try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; } catch { return undefined; }
+}
+
+const deadLockOwner = () => ({ createdAt: Date.now(), nonce: "a".repeat(64), pid: exitedProcessPid(), hostname: hostname(), pidNamespace: currentPidNamespace(), bootId: currentBootId() });
+
+test("Windows source installation reclaims a provably gone owner's lock and removes its abandoned staging bundle", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-abandoned`);
+		await mkdir(stagingPath, { recursive: true });
+		await writeFile(join(stagingPath, "partial.tar.gz"), "partial");
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		const result = await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable });
+		assert.equal(result.installed, true);
+		assert.equal(existsSync(lockPath), false);
+		assert.equal(existsSync(stagingPath), false, "the reclaimed lock holder cleans the abandoned staging bundle");
+		assert.equal(existsSync(join(packageRoot, ".gentle-ai", `v${INSTALLER_VERSION}`, "gentle-ai.exe")), true);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation does not reclaim a lock whose owner is alive even when old", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-live-old-lock-"));
+	try {
+		await writeInstallLockOwner(packageRoot, { createdAt: 0, nonce: "b".repeat(64), pid: process.pid, hostname: hostname(), pidNamespace: currentPidNamespace(), bootId: currentBootId() });
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-live`);
+		await mkdir(stagingPath, { recursive: true });
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(stagingPath), true, "a live owner's staging directory stays untouched");
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation does not reclaim a dead owner's lock from another host", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-remote-lock-"));
+	try {
+		await writeInstallLockOwner(packageRoot, { createdAt: Date.now(), nonce: "c".repeat(64), pid: exitedProcessPid(), hostname: `${hostname()}-other-host` });
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation does not reclaim a lock from a different PID namespace", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-namespace-lock-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, { ...deadLockOwner(), pidNamespace: "pid:[4026532000]" });
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-other-container`);
+		await mkdir(stagingPath, { recursive: true });
+		await writeFile(join(stagingPath, "partial.tar.gz"), "partial");
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(stagingPath), true, "a lock from another PID namespace leaves the lock and staging alone");
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation does not reclaim a lock from a different kernel boot", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-boot-lock-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, { ...deadLockOwner(), bootId: "00000000-0000-0000-0000-000000000000" });
+		const stagingPath = join(packageRoot, ".gentle-ai", `.v${INSTALLER_VERSION}.staging-other-host`);
+		await mkdir(stagingPath, { recursive: true });
+		await writeFile(join(stagingPath, "partial.tar.gz"), "partial");
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(stagingPath), true, "a lock from another kernel boot leaves the lock and staging alone");
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation keeps a lock with an abandoned reclaim claim", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-stale-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		await writeFile(join(lockPath, "reclaim.json"), `${JSON.stringify(deadLockOwner())}\n`);
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), true);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation keeps a lock when its reclaim claim belongs to a live process", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-claim-live-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		await writeFile(join(lockPath, "reclaim.json"), `${JSON.stringify({ createdAt: 0, nonce: "d".repeat(64), pid: process.pid, hostname: hostname() })}\n`);
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		await assertManualLockRecoveryRequired(packageRoot, fixture);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("Windows source installation removes its reclaim claim when the reclaim rename fails so a retry can proceed", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-rename-fails-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		const fixture = await hardenedWindowsGoFixture(packageRoot);
+		let failed = false;
+		const busyRename = async (from: string, to: string) => {
+			if (!failed && from === lockPath && to.includes(`.v${INSTALLER_VERSION}.install.tombstone-`)) {
+				failed = true;
+				throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+			}
+			return rename(from, to);
+		};
+		await assert.rejects(
+			() => installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable, rename: busyRename }),
+			(error: unknown) => error instanceof Error && "code" in error && error.code === "EBUSY",
+		);
+		assert.equal(failed, true);
+		assert.equal(existsSync(lockPath), true, "the abandoned lock stays when its reclaim rename fails");
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), false, "the failed reclaim removes its own claim");
+		const retry = await installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixture.run, resolveGoExecutable: fixture.resolveGoExecutable });
+		assert.equal(retry.installed, true);
+		assert.equal(existsSync(lockPath), false);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
+});
+
+test("a racing retry that observed the abandoned lock leaves a replacement owner's lock and staging untouched", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-reclaim-race-"));
+	try {
+		const lockPath = await writeInstallLockOwner(packageRoot, deadLockOwner());
+		const fixtureA = await hardenedWindowsGoFixture(packageRoot);
+		const fixtureB = await hardenedWindowsGoFixture(packageRoot, { blockInstall: true });
+		let replacement: Promise<{ installed: boolean }> | undefined;
+		await assert.rejects(
+			() => installGentleAi({
+				packageRoot, platform: "win32", arch: "x64",
+				execFile: fixtureA.run, resolveGoExecutable: fixtureA.resolveGoExecutable,
+				beforeInstallLockReclaimClaim: async () => {
+					replacement = installGentleAi({ packageRoot, platform: "win32", arch: "x64", execFile: fixtureB.run, resolveGoExecutable: fixtureB.resolveGoExecutable });
+					await fixtureB.waitForInstall();
+				},
+			}),
+			(error: unknown) => error instanceof Error && error.message.includes(lockPath) && /confirm no installer is active/i.test(error.message),
+		);
+		assert.ok(replacement);
+		assert.equal(existsSync(lockPath), true, "the replacement owner's lock must survive");
+		const runtimeRoot = join(packageRoot, ".gentle-ai");
+		const owner = JSON.parse(await readFile(join(lockPath, "owner.json"), "utf8"));
+		assert.notEqual(owner.nonce, "a".repeat(64), "the lock belongs to the replacement owner");
+		assert.equal((await readdir(runtimeRoot)).filter((entry) => entry.startsWith(`.v${INSTALLER_VERSION}.staging-`)).length, 1, "the replacement owner's staging directory must survive");
+		assert.equal(existsSync(join(lockPath, "reclaim.json")), false, "the racing retry removes only its own claim file");
+		fixtureB.releaseInstall();
+		const result = await replacement;
+		assert.equal(result.installed, true);
+		assert.equal(existsSync(lockPath), false);
+	} finally { await rm(packageRoot, { recursive: true, force: true }); }
 });
 
 test("Windows source release moves a replacement lock to a preserved tombstone", async () => {

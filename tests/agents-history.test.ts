@@ -351,3 +351,24 @@ test("history mirror: transient access failures must not turn a live launch into
 	assert.ok(fs.existsSync(join(folder, key + ".jobs.open")));
 	assert.equal((await loadStoredTask(folder, record.id))?.task.prompt, record.prompt);
 });
+
+test("history mirror: checksum damage cannot downgrade a job launch to legacy authority", async () => {
+	const folder = join(root, "downgrade");
+	const record = { ...task("modern", 1), status: TASK_STATUS.RUNNING, sessionPath: "/private" };
+	saveJobLaunch(folder, record, emptyThread());
+	prepareJobCheckpoint(folder, record);
+	rmSync(join(folder, "modern.history"));
+	const primary = join(folder, "modern.json");
+	const raw = readFileSync(primary, "utf8");
+	const stripped = JSON.parse(raw);
+	delete stripped.checksum;
+	for (const damaged of [raw.replace('"checksum"', '"checksuX"'), JSON.stringify(stripped)]) {
+		writeFileSync(primary, damaged);
+		const recovered = await loadStoredTask(folder, record.id);
+		assert.equal(recovered?.task.diagnosticOnly, true);
+		assert.equal(recovered.task.sessionPath, null);
+		assert.equal(recovered.task.prompt, "");
+	}
+	writeFileSync(join(folder, "modern.recovery"), "{");
+	assert.equal(await loadStoredTask(folder, record.id), undefined);
+});

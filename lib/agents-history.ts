@@ -38,7 +38,9 @@ function parseStored(text: string, id: string, legacy = false): StoredTask | und
 	try {
 		const { checksum, ...parsed } = JSON.parse(text) as Partial<StoredTask> & { checksum?: unknown; confirmedSessionPath?: unknown };
 		if (!isRecord(parsed.task) || parsed.task.id !== id) return undefined;
-		if (!(legacy && checksum === undefined) && digest(parsed) !== checksum) return undefined;
+		if (legacy && checksum === undefined) {
+			if (Object.keys(parsed).some(key => !["task", "thread", "confirmedSessionPath"].includes(key))) return undefined;
+		} else if (digest(parsed) !== checksum) return undefined;
 		if (parsed.confirmedSessionPath !== undefined) {
 			const binding = parsed.task.confirmedWorkspace;
 			parsed.task.sessionPath = typeof binding === "string" && /^[a-f0-9]{64}$/.test(binding)
@@ -148,9 +150,15 @@ export async function loadStoredTask(dir: string, id: string): Promise<StoredTas
 		if (mirror !== undefined) {
 			const backup = parseStored(mirror, id);
 			if (backup) return backup;
-		} else if (primary) {
-			const legacy = parseStored(primary, id, true);
-			if (legacy) return legacy;
+		}
+		// Even a damaged ownership binding proves this is not legacy history.
+		// Only its absence permits an unchecked pre-mirror record.
+		try { await lstat(join(dir, id + ".recovery")); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT" && mirror === undefined && primary) {
+				return parseStored(primary, id, true);
+			}
+			return undefined;
 		}
 		return await orphan(dir, id);
 	} catch {

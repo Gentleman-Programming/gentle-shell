@@ -1,13 +1,13 @@
-import { createReadStream, realpathSync } from "node:fs";
+import { createReadStream, readdirSync, realpathSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { listSessionFiles } from "../extensions/history/session-scan.ts";
 import { SessionChanges } from "./session-changes.ts";
 
-// /gentle:stats data: a read-only, failure-tolerant scan of Pi's top-level
-// session files (nested subagent runs are excluded by listSessionFiles) across
-// one or more homes, and pure aggregation over the parsed records. Nothing
-// here persists anything.
+// /gentle:stats data: a read-only scan of top-level Pi session files across
+// homes, with optional direct Gentle Agents sessions for Desktop. Nested
+// artifacts are not scanned and nothing here persists anything.
 // Day keys are local calendar dates ("YYYY-MM-DD"); key arithmetic runs in
 // UTC so it never drifts across DST changes.
 
@@ -50,6 +50,8 @@ export interface SessionRecord {
 	cwd: string;
 	startedAt: number;
 	messages: UsageRecord[];
+	/** This ID was found only in the direct Gentle Agents history. */
+	subagent?: boolean;
 }
 
 export interface TokenTotals {
@@ -227,7 +229,7 @@ async function readSessionFile(path: string): Promise<SessionRecord | undefined>
 }
 
 export interface StatsLoader {
-	load(sessionsRoots: string | readonly string[]): Promise<SessionRecord[]>;
+	load(sessionsRoots: string | readonly string[], subagentRoot?: string): Promise<SessionRecord[]>;
 }
 
 // Roots resolve through realpath so an alias (trailing slash, "..", a
@@ -263,13 +265,25 @@ function preferredCopy(kept: SessionRecord, other: SessionRecord): SessionRecord
 export function createStatsLoader(): StatsLoader {
 	const cache = new Map<string, { size: number; mtimeMs: number; record: SessionRecord | undefined }>();
 	let inFlight: { key: string; scan: Promise<SessionRecord[]> } | undefined;
-	const scan = async (roots: readonly string[]): Promise<SessionRecord[]> => {
-		const files = sessionFiles(roots).sort();
-		const live = new Set(files);
-		for (const path of cache.keys()) if (!live.has(path)) cache.delete(path);
+	const scan = async (roots: readonly string[], subagentRoot?: string): Promise<SessionRecord[]> => {
+		const files = new Map(sessionFiles(roots).map((path) => [path, false]));
+		if (subagentRoot) {
+			try {
+				const root = realpathSync(subagentRoot);
+				for (const entry of readdirSync(root, { withFileTypes: true })) {
+					if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+					const path = join(root, entry.name);
+					if (!files.has(path)) files.set(path, true);
+				}
+			} catch {
+				// A missing or unreadable subagent root contributes nothing.
+			}
+		}
+		const orderedPaths = [...files.keys()].sort();
+		for (const path of cache.keys()) if (!files.has(path)) cache.delete(path);
 		const byId = new Map<string, SessionRecord>();
 		const sessions: SessionRecord[] = [];
-		for (const path of files) {
+		for (const path of orderedPaths) {
 			let info;
 			try {
 				info = await stat(path);
@@ -281,20 +295,29 @@ export function createStatsLoader(): StatsLoader {
 				cached = { size: info.size, mtimeMs: info.mtimeMs, record: await readSessionFile(path) };
 				cache.set(path, cached);
 			}
-			const record = cached.record;
-			if (!record) continue;
+			if (!cached.record) continue;
+			const record = files.get(path) ? { ...cached.record, subagent: true } : cached.record;
 			// A header without an ID cannot be matched to another copy.
-			if (record.id === UNKNOWN) sessions.push(record);
-			else byId.set(record.id, byId.has(record.id) ? preferredCopy(byId.get(record.id)!, record) : record);
+			if (record.id === UNKNOWN) {
+				sessions.push(record);
+				continue;
+			}
+			const kept = byId.get(record.id);
+			const preferred = kept ? preferredCopy(kept, record) : record;
+			// Keep the richer usage even if it came from the subagent root,
+			// but an ID also found in Pi history still counts as a parent.
+			byId.set(record.id, kept && preferred.subagent && (!kept.subagent || !record.subagent)
+				? { ...preferred, subagent: false }
+				: preferred);
 		}
 		return [...byId.values(), ...sessions];
 	};
 	return {
-		load(sessionsRoots) {
+		load(sessionsRoots, subagentRoot) {
 			const roots = typeof sessionsRoots === "string" ? [sessionsRoots] : [...sessionsRoots];
-			const key = JSON.stringify(roots);
+			const key = JSON.stringify([roots, subagentRoot]);
 			if (inFlight?.key === key) return inFlight.scan;
-			const current = { key, scan: scan(roots) };
+			const current = { key, scan: scan(roots, subagentRoot) };
 			inFlight = current;
 			const settle = () => { if (inFlight === current) inFlight = undefined; };
 			current.scan.then(settle, settle);
@@ -351,7 +374,7 @@ export function aggregateStats(sessions: readonly SessionRecord[], filter: Stats
 			model.messages++;
 			models.set(message.model, model);
 		}
-		if (!counted) continue;
+		if (!counted || session.subagent) continue;
 		sessionCount++;
 		const durationMs = Number.isFinite(session.startedAt) ? Math.max(0, lastAt - session.startedAt) : 0;
 		if (!longestSession || durationMs > longestSession.durationMs) longestSession = { id: session.id, durationMs };

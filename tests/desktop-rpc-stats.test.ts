@@ -43,12 +43,12 @@ const BETA = "/home/devel/secret/beta";
 
 interface Usage { at: string; provider?: string; model: string; input: number; output: number; cacheRead?: number; cacheWrite?: number; total?: number; cost: number }
 
-function writeSession(root: string, cwd: string, id: string, usages: Usage[], prompt = "secret prompt text"): void {
-	const dir = join(root, `--${cwd.replace(/[\\/]+/g, "-")}--`);
+function writeSession(root: string, cwd: string, id: string, usages: Usage[], layout: "parent" | "subagent" = "parent", filename = id): void {
+	const dir = layout === "subagent" ? root : join(root, `--${cwd.replace(/[\\/]+/g, "-")}--`);
 	mkdirSync(dir, { recursive: true });
 	const lines = [
 		{ type: "session", version: 3, id, timestamp: usages[0]?.at ?? new Date(NOW).toISOString(), cwd },
-		{ type: "message", timestamp: usages[0]?.at ?? new Date(NOW).toISOString(), message: { role: "user", content: prompt } },
+		{ type: "message", timestamp: usages[0]?.at ?? new Date(NOW).toISOString(), message: { role: "user", content: "secret prompt text" } },
 		...usages.map((usage) => ({
 			type: "message",
 			timestamp: usage.at,
@@ -68,7 +68,7 @@ function writeSession(root: string, cwd: string, id: string, usages: Usage[], pr
 			},
 		})),
 	];
-	writeFileSync(join(dir, `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+	writeFileSync(join(dir, `${filename}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
 }
 
 function historyRoot(t: { after(fn: () => void): void }): string {
@@ -109,7 +109,7 @@ function spyLoader() {
 }
 
 /** The real Desktop transport and, unless `owner: false`, the real gentle-stats owner on one fake pi. */
-function harness(t: test.TestContext, options: { roots?: readonly string[]; owner?: boolean; loader?: StatsLoader } = {}) {
+function harness(t: test.TestContext, options: { roots?: readonly string[]; owner?: boolean; loader?: StatsLoader; agentHome?: string } = {}) {
 	interactiveHost(t);
 	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
 	const handlers = new Map<string, Array<(event: unknown, ctx: any) => unknown>>();
@@ -132,7 +132,20 @@ function harness(t: test.TestContext, options: { roots?: readonly string[]; owne
 	t.after(() => rmSync(telemetryRoot, { recursive: true, force: true }));
 	desktopRpc(pi, { telemetryStateDirectory: () => telemetryRoot, watch: () => () => {} });
 	if (options.owner !== false) {
-		gentleStats(pi, { env: isolatedConfigEnv({}), now: () => NOW, sessionsRoots: () => options.roots ?? [], loader: options.loader });
+		if (options.agentHome) {
+			const previous = process.env.PI_CODING_AGENT_DIR;
+			process.env.PI_CODING_AGENT_DIR = options.agentHome;
+			t.after(() => {
+				if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+				else process.env.PI_CODING_AGENT_DIR = previous;
+			});
+		}
+		gentleStats(pi, {
+			env: isolatedConfigEnv(options.agentHome ? { GENTLE_PI_AGENT_HOME: options.agentHome, GENTLE_SHELL_USER_PI_HOME: join(options.agentHome, "regular-pi") } : {}),
+			now: () => NOW,
+			sessionsRoots: options.agentHome ? undefined : () => options.roots ?? [],
+			loader: options.loader,
+		});
 	}
 	const widgets: string[] = [];
 	const ctx = {
@@ -167,6 +180,74 @@ test("the Desktop transport advertises get_usage_stats and no new event", (t) =>
 });
 
 // ---- The read ----
+
+test("get_usage_stats includes direct subagent sessions without counting them as parent sessions", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "desktop-rpc-stats-subagents-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const parentRoot = join(home, "sessions");
+	const children = join(home, "gentle-agents", "sessions");
+	const parentAt = "2026-10-08T12:00:00.000Z";
+	const childAt = "2026-10-09T12:00:00.000Z";
+	const parent = { at: parentAt, model: "parent-model", input: 8, output: 2, cost: 0.1 };
+	const child = { at: childAt, model: "child-model", input: 20, output: 5, cacheRead: 2, cacheWrite: 3, cost: 0.25 };
+	writeSession(parentRoot, ALPHA, "parent-id", [parent]);
+	writeSession(join(home, "regular-pi", "sessions"), ALPHA, "parent-id", [parent]);
+	writeSession(children, ALPHA, "parent-id", [parent, { ...parent, input: 0, output: 0, cost: 0 }], "subagent");
+	writeSession(children, ALPHA, "child-id", [child, child], "subagent");
+	writeSession(children, ALPHA, "child-id", [child], "subagent", "child-short-copy");
+	writeSession(children, ALPHA, "old-child-id", [{ ...child, at: "2026-09-01T12:00:00.000Z" }], "subagent");
+	writeSession(children, BETA, "other-child-id", [child], "subagent");
+	writeSession(join(children, "artifacts"), ALPHA, "nested-id", [child], "subagent");
+
+	const app = harness(t, { agentHome: home });
+	await app.invoke("project", {});
+	await app.invoke("all", { range: "7d", scope: "all" });
+	const [project, all] = app.responses();
+	assert.equal(app.responses().length, 2, "reads publish one response each and no event");
+	assert.equal(project.ok, true);
+	assert.deepEqual(project.data, {
+		range: "7d",
+		scope: "project",
+		totals: { sessions: 1, messages: 4, inputTokens: 48, outputTokens: 12, cacheReadTokens: 4, cacheWriteTokens: 6, totalTokens: 70, cost: 0.6 },
+		byModel: [
+			{ model: "child-model", messages: 2, tokens: 60, cost: 0.5, share: 60 / 70 },
+			{ model: "parent-model", messages: 2, tokens: 10, cost: 0.1, share: 10 / 70 },
+		],
+		byDay: [{ day: localDay(parentAt), tokens: 10, cost: 0.1 }, { day: localDay(childAt), tokens: 60, cost: 0.5 }],
+		byProvider: [{ provider: "test-provider", messages: 4, tokens: 70, cost: 0.6, share: 1 }],
+		truncated: { byModel: false, byDay: false, byProvider: false },
+	});
+	assert.equal(all.ok, true);
+	assert.deepEqual(all.data.totals, { sessions: 1, messages: 5, inputTokens: 68, outputTokens: 17, cacheReadTokens: 6, cacheWriteTokens: 9, totalTokens: 100, cost: 0.85 });
+	assert.deepEqual(all.data.byProject, [
+		{ name: "alpha", sessions: 1, messages: 4, tokens: 70, cost: 0.6 },
+		{ name: "beta", sessions: 0, messages: 1, tokens: 30, cost: 0.25 },
+	]);
+	for (const privateText of [ALPHA, BETA, "parent-id", "child-id", "secret prompt text", "secret answer text"]) {
+		assert.ok(!app.widgets.join("\n").includes(privateText), privateText);
+	}
+});
+
+test("get_usage_stats reads an agent home with only subagent history", async (t) => {
+	const home = mkdtempSync(join(tmpdir(), "desktop-rpc-stats-child-only-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const at = "2026-10-09T12:00:00.000Z";
+	writeSession(join(home, "gentle-agents", "sessions"), ALPHA, "child", [{ at, model: "child-model", input: 2, output: 1, cost: 0.1 }], "subagent");
+	const app = harness(t, { agentHome: home });
+	await app.invoke("child-only", {});
+	const [response] = app.responses();
+	assert.equal(app.responses().length, 1);
+	assert.equal(response.ok, true);
+	assert.deepEqual(response.data, {
+		range: "7d",
+		scope: "project",
+		totals: { sessions: 0, messages: 1, inputTokens: 2, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 3, cost: 0.1 },
+		byModel: [{ model: "child-model", messages: 1, tokens: 3, cost: 0.1, share: 1 }],
+		byDay: [{ day: localDay(at), tokens: 3, cost: 0.1 }],
+		byProvider: [{ provider: "test-provider", messages: 1, tokens: 3, cost: 0.1, share: 1 }],
+		truncated: { byModel: false, byDay: false, byProvider: false },
+	});
+});
 
 test("get_usage_stats defaults to the last 7 days of the current project", async (t) => {
 	const app = harness(t, { roots: [historyRoot(t)] });

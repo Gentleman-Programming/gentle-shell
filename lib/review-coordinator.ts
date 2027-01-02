@@ -249,6 +249,9 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
  let lastClosure: Body = {};
  let nonBlockingKeys: Body = {};
  let recoveryPredecessor: Body | undefined;
+ // The RECOVER answer unless it proves nothing changed. Every later result
+ // carries it, as evidence of a successor that may exist.
+ let recoveryReceipt: Body | undefined;
  // That closure's capture envelope, kept unread for cancelled only while the
  // retained closure carries advisory_findings.
  let pendingCapture: Body | undefined;
@@ -262,6 +265,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   checkCancelled();
   const start = now();
   const result = await deps.invoke(tool, { ...workspace, ...parameters }, successor, replacement);
+  if (successor?.recovery !== undefined && result.mutation_outcome !== "none") recoveryReceipt = structuredClone(result);
   if (result.outcome === "reviewer-model-run-forecast") forecasts.push(structuredClone(result));
   if (tool !== "gentle_review" && result.outcome !== "reviewer-model-run-forecast") {
    // Informational snapshots only: never route or total SDK cost from these.
@@ -293,6 +297,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   ...(closureFindings !== undefined && closureClaims !== undefined ? { advisory_finding_claims: closureClaims.value, ...closureClaimMarks } : {}),
   ...structuredClone(correctionKeys),
   ...(maintenanceAudit && { maintenance_audit: maintenanceAudit }),
+  ...(recoveryReceipt && { recovery_receipt: recoveryReceipt }),
   ...(recoveryPredecessor === undefined ? {} : { recovery_predecessor: recoveryPredecessor }),
   ...structuredClone(nonBlockingKeys),
   ...(outcome === "selection-required" ? { resume_input: resumeInput } : {}),
@@ -545,6 +550,8 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   const abort = deps.signal?.aborted === true
    && ((error instanceof Error || error instanceof DOMException) && error.name === "AbortError" || error === deps.signal.reason);
   if (maintenanceAudit && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "maintenance-continuation-interrupted" });
+  if (recoveryReceipt && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "recovery-continuation-interrupted",
+   ...(abort ? {} : { error: error instanceof Error ? error.message : String(error) }) });
   if (pendingCapture === undefined || !abort) throw error;
   // The capture's status ("closed") and state ("approved") describe the
   // capture, not the run, which is neither closed nor acknowledged: drop them.

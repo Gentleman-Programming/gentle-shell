@@ -13770,6 +13770,7 @@ function createGentleAiExtensionForTesting(
 				const projection = (lineage: string) => candidateViews?.hasProjection(lineage, workspaceRoot)
 					? candidateViews.resolveProjection(lineage, workspaceRoot) : undefined;
 				let retained: ReturnType<typeof projection>;
+				let rootPinned = false;
 				const details = await runReviewCoordinator(parameters, {
 					signal,
 					maintenance: nativeReviewCli?.maintenance === undefined ? undefined : async (lineage, binding) => {
@@ -13817,7 +13818,9 @@ function createGentleAiExtensionForTesting(
 						// but emits no nested tool_call/tool_result/execution events. SDK
 						// accounting sees only the outer call; internal facade calls have
 						// no additional budget/timing events. Returned metrics describe them.
-						if (replacement) args.workspaceRoot = workspaceRoot;
+						// A successor has no local view to remember the root, so pin it from here on.
+						if (replacement || successor?.recovery) rootPinned = true;
+						if (rootPinned) args.workspaceRoot = workspaceRoot;
 						guard();
 						const result = await reviewRunScope.run({ successor, replacement, guard: replacement && guard }, () => tools[name].execute(toolCallId, args as never, signal, onUpdate, ctx));
 						return result.details as Record<string, unknown>;

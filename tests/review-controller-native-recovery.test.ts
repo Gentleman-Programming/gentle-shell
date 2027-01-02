@@ -952,6 +952,53 @@ test("registered run follows only the committed technical RECOVER successor with
 	assert.equal(calls[5]![calls[5]!.indexOf("--lineage") + 1], "successor");
 });
 
+test("registered RECOVER relays the committed receipt when the run is cancelled or the next STATUS fails", async () => {
+	for (const cancel of [true, false]) {
+		const queue = queuedAdapter([response(maintenanceNone), ...throughRechecks, response(receipt)]);
+		const native = client(queue.adapter);
+		native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+		const controller = new AbortController();
+		const recover = native.recover.bind(native), targetStatus = native.targetStatus.bind(native);
+		let committed = false;
+		native.recover = async (request) => {
+			const result = await recover(request);
+			committed = true;
+			if (cancel) controller.abort();
+			return result;
+		};
+		native.targetStatus = async (request) => {
+			if (committed) throw new Error("status transport failed");
+			return await targetStatus(request);
+		};
+		const run = registeredController(native, "gentle_review_run");
+		const { details } = await run.execute("r", { lineageId: "predecessor" }, controller.signal, undefined, headless);
+		assert.partialDeepStrictEqual(details, { outcome: cancel ? "cancelled" : "blocked" });
+		assert.partialDeepStrictEqual(details, { recovery_receipt: { mutation_outcome: "committed", result: receipt } });
+		assert.equal(queue.calls.filter(call => call.arguments[1] === "recover").length, 1);
+	}
+});
+
+test("registered RECOVER keeps a remembered foreign root for the successor STATUS", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-recover-root-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+	git("init", "-q");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base");
+	const views = new CandidateViewRegistry();
+	const tree = git("rev-parse", "HEAD^{tree}");
+	views.restoreProjection("predecessor", root, git("rev-parse", "HEAD"), tree, tree, []);
+	// A live view remembers the root of the predecessor only.
+	views.resolveWorkspaceRoot = (lineage) => lineage === "predecessor" ? root : undefined;
+	views.assertWorkspaceRoot = () => {};
+	const queue = queuedAdapter([response(maintenanceNone), ...throughRechecks, response(receipt), response(successorStatus)]);
+	const native = client(queue.adapter);
+	native.reviewMode = async () => ({ operation: "status", scope: "clone", status: { global: "on", cloneLocal: "on", effective: "on", source: "global" } });
+	const run = registeredController(native, "gentle_review_run", views);
+	const { details } = await run.execute("r", { lineageId: "predecessor" }, undefined, undefined, headless);
+	assert.deepEqual(queue.calls.map(call => call.cwd), queue.calls.map(() => root));
+	assert.partialDeepStrictEqual(details, { outcome: "stopped", lineage_id: "successor" });
+});
+
 for (const cause of ["targeted_validator_rejected", "correction_budget_exceeded"]) {
 	test(`registered RECOVER retains ID-only ${cause} separately from overlapping successor evidence`, async () => {
 		const predecessor = recoveryOffer();

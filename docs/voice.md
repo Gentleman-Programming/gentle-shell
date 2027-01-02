@@ -1,12 +1,12 @@
-# Optional local voice dictation
+# Optional voice dictation
 
-Voice dictation is optional. It transcribes speech locally with NVIDIA Parakeet
+By default, dictation transcribes speech locally with NVIDIA Parakeet
 through sherpa-onnx, with no API key and no cloud inference. In the terminal,
 everything happens from `/gentle:voice`; the desktop app drives the same
 pipeline through Desktop RPC (see [Desktop app](#desktop-app-desktop-rpc)).
 Nothing described here runs at startup.
 
-## Quick path
+## Quick path with the built-in model
 
 1. Run `/gentle:voice` and choose **Download voice dictation**. The
    confirmation lists each component, its size, the destination directory,
@@ -20,12 +20,52 @@ Nothing described here runs at startup.
 4. Or hold Space in the editor: push-to-talk is turned on by a successful
    download. See [Push-to-talk](#push-to-talk-hold-space).
 
+## Use a transcription endpoint
+
+If you already have an OpenAI-compatible speech server, add `provider` to
+`voice-settings.json` in your config home (default `~/.pi/gentle-ai`). Keep
+your other settings. For example, start a local [FunASR](https://github.com/modelscope/FunASR)
+server with `funasr-server --model sensevoice --device cpu --host 127.0.0.1 --port 8000`
+and use this configuration.
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "provider": {
+    "type": "openai-compatible",
+    "endpoint": "http://127.0.0.1:8000/v1/audio/transcriptions",
+    "model": "sensevoice"
+  }
+}
+```
+
+Run `/gentle:voice`, check the destination and install the microphone runtime if
+needed. Choose **Start dictation** and press Enter when finished. The existing
+runtime includes node-cpal and sherpa-onnx. This mode skips the Parakeet model
+download and uses the same supported platforms. Installing the runtime leaves
+your push-to-talk setting unchanged. Remove `provider` to return to Parakeet.
+
+**Audio goes to the configured server.** Each completed take sends one mono
+16 kHz PCM16 WAV, including when silence or the recording limit stops the take.
+Cancel before recording ends to send nothing. Cancelling later cannot recall
+audio already sent. There are no live transcripts, vocabulary hints, retries
+or fallback to another service. The server must return JSON with a string
+`text` field. Requests time out after 110 seconds.
+
+Use the full HTTPS URL without credentials, query or fragment. Plain HTTP is
+allowed only for `localhost`, `127.0.0.1` and `[::1]`. Redirects are refused.
+Optionally add `"language": "zh"` or `"apiKeyEnv": "VOICE_KEY"` inside
+`provider`. Set the named variable in the environment that launches the app.
+Keep the key out of the file. Use an absolute config home, with a real directory
+and regular settings file. On Unix both must belong to you and only you may
+write them.
+
 ## The command
 
 | Topic | Behavior |
 |-------|----------|
-| Menu | Built-in select and confirm dialogs. **Show status and notices** reports the target, both components, limitations and licenses. **Disable push-to-talk (hold Space)** appears while it is on; **Enable push-to-talk (hold Space)** appears only when voice is installed. |
-| Download | Only after the confirmation; runtime first, then the model. A cancelled download keeps components that already finished. |
+| Menu | Built-in select and confirm dialogs. **Show status and notices** reports the target, components or endpoint, limitations and licenses. **Disable push-to-talk (hold Space)** appears while it is on; **Enable push-to-talk (hold Space)** appears only when voice is installed. |
+| Download | Only after the confirmation; runtime first, then the model for Parakeet. A cancelled download keeps components that already finished. |
 | Dictation | A compact overlay shows preparing, recording, transcribing. Enter stops recording; the overlay stays until the transcript is ready. |
 | Recording limit | Recording stops by itself after 2 minutes by default, and the transcript is pasted without a key press. See [Recording limit](#recording-limit) to set a different limit. |
 | Insertion | The recognized text goes through Pi's editor paste pipeline, which may collapse long text into a paste marker. A blank result pastes nothing. |
@@ -43,10 +83,16 @@ The Gentle Shell desktop app dictates through the `voice` Desktop RPC domain
 (`lib/desktop-rpc-voice.ts`), which drives the same installer and dictation
 session directly — the TUI command and its push-to-talk are not involved.
 
+For an endpoint, `voice_status` and `voice_update` also include
+`provider: { type, origin, local, partials: false }`. Show the origin before
+recording. Here `local` means a loopback address and `installed` checks the
+runtime, settings and any required credential without contacting the server.
+Invalid provider settings or a missing key yield `voice_unavailable`.
+
 | Method | Behavior |
 |--------|----------|
 | `voice_status` | `{ installed, installing, download, recording, transcribing, error }`. `download` is `{ done_bytes, total_bytes }` or null; `error` is the last failure's code, never a raw message. |
-| `voice_install` | Starts the pinned install (runtime first, then the model) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
+| `voice_install` | Starts the pinned install (runtime only for endpoints, runtime and model for Parakeet) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
 | `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background. Wait for `voice_update` with `recording: true` before speaking. A failure carries an error code instead. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
 | `voice_cancel` | Discards the recording and releases the local worker, including an idle one. |
@@ -73,7 +119,7 @@ level, which it follows as the room changes. Sudden loud noise can restart the
 countdown, and speech barely above the background can count as silence.
 
 No voice method blocks the serial Desktop RPC channel on capture or decode.
-While recording, the worker settles the text of finished segments (see
+With Parakeet, the worker settles the text of finished segments (see
 [Dictation session](#dictation-session)) and re-decodes only the audio after
 them, resting 300 ms or as long as the last decode took, whichever is longer.
 The text still open is shown without its closing punctuation, because the
@@ -152,10 +198,10 @@ transcribing; no overlay opens, so the editor keeps the focus.
 
 | Topic | Behavior |
 |-------|----------|
-| Toggle | Stored as `voice-settings.json` (`gentle-pi.voice-settings/v1`) in the Gentle AI config home. A successful download turns it on; the `/gentle:voice` menu turns it off and on, effective immediately. A missing or malformed file means off. |
+| Toggle | Stored as `voice-settings.json` (`gentle-pi.voice-settings/v1`) in the Gentle AI config home. A successful Parakeet download turns it on. The `/gentle:voice` menu turns it off and on, effective immediately. A missing or malformed file means off. |
 | When it is armed | Only with the toggle on, in an interactive TUI parent session. Delegated child sessions, RPC, print and JSON modes never arm it. Reload or shutdown disarms it and cancels a running dictation. |
 | Startup | Reads the toggle file only. No voice files are checked, nothing is downloaded or loaded, and no worker starts. |
-| First hold | Checks that the runtime and model are installed; the spaces keep typing meanwhile. If voice is not installed, a notice points to `/gentle:voice` and push-to-talk stays off for the session; the saved choice is kept. |
+| First hold | Checks that the configured provider is ready. The spaces keep typing meanwhile. If voice is not installed, a notice points to `/gentle:voice` and push-to-talk stays off for the session; the saved choice is kept. |
 | One at a time | A hold while a download or dictation runs types spaces normally. |
 
 ### How a hold is recognized
@@ -270,7 +316,7 @@ submits the text or touches the editor; the caller decides what to do with it.
   capture, the model load and the decode all happen in that process, so a
   native crash or a long decode cannot freeze Gentle AI. Importing the module or
   creating a session does nothing until a recording is requested.
-- **Checked before loading.** Each recording requires both components to be
+- **Checked before loading.** Parakeet requires both components to be
   reported installed. The worker then checks the files again before it loads
   the native code that uses them: every entry in the runtime and model
   directories must be a plain directory or regular file, owned by the current
@@ -281,7 +327,7 @@ submits the text or touches the editor; the caller decides what to do with it.
   voice home are not checked. These checks catch broken or swapped installs;
   they cannot stop someone with the same user account from replacing the files,
   which is the same as running code as that user.
-- **Order.** So that the first words are recorded, the worker validates the
+- **Parakeet startup.** So that the first words are recorded, the worker validates the
   runtime files, loads node-cpal and opens the microphone, then reports
   `recording` and verifies the model digests while recording, reading each
   file in chunks so capture keeps running. The model load and every decode run
@@ -312,13 +358,13 @@ submits the text or touches the editor; the caller decides what to do with it.
   16 kHz in JavaScript (averaging when downsampling, linear interpolation when
   upsampling). No SoX or FFmpeg is used. Less than 0.1 seconds of audio is
   reported as empty, and a blank transcript as no speech.
-- **Segments.** No decode gets more than 10 seconds of audio. Longer audio is cut
+- **Parakeet segments.** No decode gets more than 10 seconds of audio. Longer audio is cut
   at its quietest 200 ms between 5 and 10 seconds into the segment, and the
   transcript joins the segment texts. Desktop decodes finished segments while
   recording, so stopping decodes only the rest; the terminal decodes them all
   after stopping. A segment that fails while recording is decoded again at the
   end. Quiet audio is never dropped from the transcript.
-- **Dropped audio.** If the computer is too busy and capture loses audio,
+- **Dropped audio with Parakeet.** If the computer is too busy and capture loses audio,
   dictation continues and the text shows `…` where 100 ms or more are missing,
   as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
   decoded together. A loss at the very end of a recording cannot be placed, so
@@ -330,16 +376,17 @@ submits the text or touches the editor; the caller decides what to do with it.
   variables (`HOME`, `USERPROFILE`, `SystemRoot`, `windir`, `TEMP`, `TMP`,
   `TMPDIR`, `XDG_RUNTIME_DIR`, `PULSE_SERVER`, `PULSE_COOKIE`, `LANG`, `LC_ALL`,
   `LC_CTYPE`). Credentials, `PATH`, `NODE_OPTIONS` and loader variables are
-  dropped.
+  dropped from the environment. Endpoint mode passes the selected bearer key
+  over the worker’s private input pipe with the start request.
 - **Protocol.** JSON lines with schema `gentle.voice/v1`. The parent sends
   `start` (terminal) or `start-desktop` (each desktop take) with paths computed
   from the pinned manifests, then `stop` or `cancel`. The worker reports
   `recording`, optional `partial` and `level` updates, `transcribing`, and one final
   `result` or `error`. Line bounds apply separately to each take.
 
-The session has been tested only with scripted fake workers and with the real
-worker driving fake capture and recognizer modules. It has not loaded the real
-native modules, opened a real microphone or transcribed real speech.
+The automated session tests use scripted workers or the real worker with
+simulated capture and recognizers, including an HTTP server on loopback.
+They do not open a physical microphone.
 
 ## Platform support
 

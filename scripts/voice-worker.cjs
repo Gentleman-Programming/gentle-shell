@@ -8,6 +8,9 @@
 // only a successful take leaves a recognizer waiting for the next request, and
 // only when its microphone closed: otherwise the worker exits after the result.
 //
+// An explicit OpenAI-compatible provider still uses verified microphone
+// capture. It skips the local model entirely and accepts only a final take.
+//
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
 // while recording, by streamed hashing that never blocks capture for long.
@@ -124,20 +127,97 @@ function parseMicrophoneRequest(message) {
 	return message;
 }
 
+// The parent resolves the configured credential. Accept it only on an explicit
+// provider request, never mixed with a local model, vocabulary or live partials.
+function checkProvider(provider) {
+	const keys = ["type", "endpoint", "model"];
+	if (typeof provider?.language === "string" && /^[A-Za-z0-9-]{1,35}$/.test(provider.language)) keys.push("language");
+	if (typeof provider?.apiKey === "string" && /^[!-~]{1,4096}$/.test(provider.apiKey)) keys.push("apiKey");
+	if (!hasExactKeys(provider, keys) || provider.type !== "openai-compatible") fail("invalid-request");
+	const { endpoint, model } = provider;
+	if (typeof model !== "string" || !/^[!-~]{1,128}$/.test(model)) fail("invalid-request");
+	if (typeof endpoint !== "string" || endpoint.length > 2048 || /[\s\\?#\p{Cc}]/u.test(endpoint)) fail("invalid-request");
+	const authority = /^https?:\/\/([^/]+)/i.exec(endpoint)?.[1];
+	if (!authority || authority.includes("@") || !URL.canParse(endpoint)) fail("invalid-request");
+	const url = new URL(endpoint);
+	if (url.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(authority)) fail("invalid-request");
+}
+
+// PCM16 mono. Keep the complete recording in memory and send it only once,
+// after capture closes. No prompts, microphone name or other settings leave.
+function encodeWav(samples) {
+	const size = samples.length * 2;
+	const wav = Buffer.alloc(44 + size);
+	wav.write("RIFF");
+	wav.writeUInt32LE(36 + size, 4);
+	wav.write("WAVEfmt ", 8);
+	wav.writeUInt32LE(16, 16);
+	wav.writeUInt16LE(1, 20);
+	wav.writeUInt16LE(1, 22);
+	wav.writeUInt32LE(TARGET_RATE, 24);
+	wav.writeUInt32LE(TARGET_RATE * 2, 28);
+	wav.writeUInt16LE(2, 32);
+	wav.writeUInt16LE(16, 34);
+	wav.write("data", 36);
+	wav.writeUInt32LE(size, 40);
+	for (let i = 0; i < samples.length; i++) {
+		wav.writeInt16LE(Math.round(samples[i] * (samples[i] < 0 ? 32768 : 32767)), 44 + i * 2);
+	}
+	return wav;
+}
+
+async function transcribeWithProvider(provider, samples, signal) {
+	try {
+		const body = new FormData();
+		body.set("file", new Blob([encodeWav(samples)], { type: "audio/wav" }), "voice.wav");
+		body.set("model", provider.model);
+		body.set("response_format", "json");
+		if (provider.language) body.set("language", provider.language);
+		const response = await fetch(provider.endpoint, {
+			method: "POST",
+			body,
+			headers: provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {},
+			redirect: "error",
+			signal: AbortSignal.any([signal, AbortSignal.timeout(110_000)]),
+		});
+		if (!response.ok || !response.body) {
+			await response.body?.cancel();
+			fail("decode");
+		}
+		const chunks = [];
+		let bytes = 0;
+		for await (const chunk of response.body) {
+			bytes += chunk.length;
+			if (bytes > 64 * 1024) fail("decode");
+			chunks.push(chunk);
+		}
+		const text = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.text;
+		if (typeof text !== "string" || text.length > MAX_TEXT) fail("decode");
+		return text.trim();
+	} catch {
+		// A server error, redirect or transport exception may contain secrets.
+		fail("decode");
+	}
+}
+
 function parseStart(message) {
 	if (MICROPHONE_REQUESTS.includes(message?.type)) return parseMicrophoneRequest(message);
-	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
-	for (const key of ["partials", "stopOnSilence"]) {
-		if (typeof message?.[key] === "boolean") baseKeys.push(key);
-	}
-	if (isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
+	const provider = message?.provider !== undefined;
+	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", provider ? "provider" : "model"];
+	if (typeof message?.stopOnSilence === "boolean") baseKeys.push("stopOnSilence");
+	if (!provider && typeof message?.partials === "boolean") baseKeys.push("partials");
+	if (!provider && isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
 	if (isMicrophoneId(message?.microphone)) baseKeys.push("microphone");
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
-	const { runtime, model } = message;
+	checkRuntimeRequest(message.runtime);
+	if (provider) {
+		checkProvider(message.provider);
+		return message;
+	}
+	const { model } = message;
 	if (!hasExactKeys(model, ["root", "files"]) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
-	checkRuntimeRequest(runtime);
 	if (!hasExactKeys(model.files, MODEL_ROLES)) fail("invalid-request");
 	for (const role of MODEL_ROLES) {
 		const file = model.files[role];
@@ -450,7 +530,7 @@ class WorkerSession {
 		this.recorder = undefined;
 		if (final) this.send(final);
 		// Never park a worker whose device may still be open: exiting releases it.
-		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text && !this.closeFailed) {
+		if (this.request?.type === "start-desktop" && !this.request.provider && final?.type === "result" && final.text && !this.closeFailed) {
 			this.exit(0, { request: this.request, recognizer: this.recognizer });
 		} else {
 			this.exit(final?.type === "error" ? 1 : 0);
@@ -630,7 +710,7 @@ class WorkerSession {
 		if (this.state !== "loading") return this.closeStream();
 		this.state = "recording";
 		this.send({ type: "recording" });
-		if (this.testing) return;
+		if (this.testing || this.request.provider) return;
 		this.verifyModel();
 		if (this.partials) {
 			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
@@ -736,7 +816,7 @@ class WorkerSession {
 			return;
 		}
 		const { level } = this.recorder.voice;
-		if ((this.partials || this.testing) && level !== this.lastLevel) {
+		if ((this.partials || this.testing || (this.request.provider && this.request.type === "start-desktop")) && level !== this.lastLevel) {
 			this.lastLevel = level;
 			this.send({ type: "level", level });
 		}
@@ -748,6 +828,13 @@ class WorkerSession {
 		this.send({ type: "transcribing" });
 		await this.closeStream();
 		if (this.state !== "transcribing") return;
+		if (this.request.provider) {
+			const { recorder } = this;
+			if (recorder.length < recorder.config.sampleRate * MIN_SECONDS) fail("empty-audio");
+			const samples = resample(recorder.read(recorder.pending), recorder.config.sampleRate);
+			const text = await transcribeWithProvider(this.request.provider, samples, this.verification.signal);
+			return this.end({ type: "result", text, truncated: this.truncated });
+		}
 		// Nothing from sherpa-onnx or the model is loaded before every digest matched.
 		if (!this.modelVerified) fail("model-invalid");
 		await this.modelVerified;

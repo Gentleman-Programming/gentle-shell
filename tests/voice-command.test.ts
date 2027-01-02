@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import gentleVoice from "../extensions/gentle-voice.ts";
 import { VoiceInstallError, type VoiceInstallProgress, type VoiceInstallResult } from "../lib/voice-install.ts";
-import { VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-settings.ts";
+import { type TranscriptionProvider, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-settings.ts";
 import { VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
 import { VOICE_COMMAND_NAME, type VoiceCommandDeps, type VoiceDictation } from "../lib/voice-command.ts";
 import type { PushToTalkTimers } from "../lib/voice-push-to-talk.ts";
@@ -122,6 +122,7 @@ function fakeContext(script: UiScript = {}, mode = "tui", hasUI = true) {
 class FakeSession implements VoiceDictation {
 	state: VoiceSessionState = "idle";
 	readonly calls: string[] = [];
+	provider?: TranscriptionProvider;
 	readonly maxRecordingMs: number | undefined;
 	readonly started = deferred<void>();
 	readonly result = deferred<VoiceTranscript>();
@@ -216,6 +217,7 @@ function harness(overrides: { platform?: string; arch?: string; installed?: bool
 		createSession: (options) => {
 			calls.push(`session:${options.target}`);
 			const session = new FakeSession(options.onStateChange, options.maxRecordingMs);
+			session.provider = options.provider;
 			sessions.push(session);
 			return session;
 		},
@@ -401,6 +403,7 @@ test("Enter stops recording, closes the overlay and pastes the exact transcript 
 	const pi = register(h);
 	const ui = fakeContext({ select: pick(/start dictation/i) });
 	const { done, session } = await startDictation(h, pi, ui);
+	assert.equal(session.provider, undefined);
 	assert.match(ui.component()!.render(80).join("\n"), /recording/i);
 	ui.component()!.handleInput!(ENTER);
 	await until(() => session.calls.includes("stop"));
@@ -851,4 +854,182 @@ test("a hold right after a word keeps one space before the pasted transcript", a
 	await until(() => session.calls.includes("stop"));
 	session.result.resolve({ text: "there", truncated: false });
 	await until(() => ui.editor() === "draft: hi there");
+});
+
+test("the dictation menu discloses the endpoint and only offers the runtime download", async () => {
+	const home = mkdtempSync(join(tmpdir(), "voice-provider-"));
+	try {
+		const h = harness({ env: { GENTLE_PI_CONFIG_HOME: home } });
+		const provider = { type: "openai-compatible", endpoint: "http://127.0.0.1:8000/v1/audio/transcriptions", model: "sensevoice" };
+		writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider }));
+		const ui = fakeContext({ select: pick(/download/i), confirm: () => false });
+		await run(register(h), ui);
+		assert.match(ui.selects[0]!.title, /127\.0\.0\.1:8000/);
+		assert.match(ui.confirms[0]!.message, /127\.0\.0\.1:8000/);
+		assert.doesNotMatch(ui.confirms[0]!.message, /- Parakeet TDT .* model from/);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("push-to-talk keeps the active phase ahead of a long endpoint origin", async () => {
+	const home = mkdtempSync(join(tmpdir(), "voice-hold-"));
+	try {
+		const h = harness({ installed: true, pushToTalk: true, env: { GENTLE_PI_CONFIG_HOME: home } });
+		const origin = "https://speech-transcription.internal.example.com";
+		const provider = { type: "openai-compatible", endpoint: origin + "/v1/audio/transcriptions", model: "sensevoice" };
+		writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider, pushToTalk: true }));
+		const ui = fakeContext();
+		await startSession(register(h), ui);
+		const session = await holdUntilRecording(h, ui);
+		assert.match(ui.statuses.at(-1)!.slice(0, 20), /recording/i);
+		assert.deepEqual(session.provider, provider);
+		assert.ok(ui.statuses.at(-1)!.includes(origin));
+		h.clock.advance(RELEASE);
+		await until(() => session.calls.includes("stop"));
+		assert.match(ui.statuses.at(-1)!.slice(0, 20), /transcrib/i);
+		session.result.resolve({ text: "你好", truncated: false });
+		await until(() => ui.statuses.at(-1) === undefined);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+function endpointHarness(pushToTalk: boolean, options: { missingKey?: boolean; installed?: boolean } = {}) {
+	const home = mkdtempSync(join(tmpdir(), "voice-endpoint-"));
+	const provider = {
+		type: "openai-compatible", endpoint: "http://127.0.0.1:8000/v1/audio/transcriptions", model: "sensevoice",
+		...(options.missingKey ? { apiKeyEnv: "MISSING_KEY" } : {}),
+	};
+	writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, provider, pushToTalk }));
+	const h = harness({ env: { GENTLE_PI_CONFIG_HOME: home }, pushToTalk, installed: options.installed });
+	const ui = fakeContext({ select: pick(/download/i), confirm: () => true });
+	return { h, ui, home, provider, cleanup: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+for (const enabled of [true, false]) {
+	test("installing the endpoint runtime respects push-to-talk " + (enabled ? "on" : "off"), async () => {
+		const { h, ui, cleanup } = endpointHarness(enabled);
+		try {
+			const pi = register(h);
+			await startSession(pi, ui);
+			if (enabled) {
+				holdSpace(h, ui, 4);
+				await until(() => ui.terminal.unsubscribes === 1);
+			}
+			await run(pi, ui);
+			assert.deepEqual(h.installs.map((item) => item.kind), ["runtime"]);
+			assert.deepEqual(h.settings.writes, []);
+			assert.equal(ui.terminal.subscribes - ui.terminal.unsubscribes, Number(enabled));
+			holdSpace(h, ui, 4);
+			assert.equal(h.sessions.length, Number(enabled));
+		} finally {
+			cleanup();
+		}
+	});
+}
+
+test("a missing endpoint key pauses push-to-talk without suggesting a download", async () => {
+	const { h, ui, cleanup } = endpointHarness(true, { installed: true, missingKey: true });
+	try {
+		await startSession(register(h), ui);
+		holdSpace(h, ui, 4);
+		await until(() => ui.notices.length > 0);
+		assert.match(ui.notices[0]!.message, /voice-settings\.json/);
+		assert.doesNotMatch(ui.notices[0]!.message, /download/i);
+		assert.equal(ui.terminal.unsubscribes, 1);
+		assert.equal(h.sessions.length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a stale missing-runtime check cannot disarm a completed endpoint install", async () => {
+	const { h, ui, cleanup } = endpointHarness(true);
+	try {
+		const ready = deferred<void>();
+		const read = h.deps.readStatus!;
+		let first = true;
+		h.deps.readStatus = async (target) => {
+			if (first) {
+				first = false;
+				await ready.promise;
+			}
+			return read(target);
+		};
+		const pi = register(h);
+		await startSession(pi, ui);
+		holdSpace(h, ui, 4);
+		assert.equal(first, false);
+		await run(pi, ui);
+		ready.resolve();
+		await tick();
+		assert.equal(ui.terminal.unsubscribes, 0);
+		holdSpace(h, ui, 1, false);
+		assert.equal(h.sessions.length, 1);
+	} finally {
+		cleanup();
+	}
+});
+
+test("a new session can check the runtime before the previous check settles", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pending = deferred<void>();
+	const read = h.deps.readStatus!;
+	let checks = 0;
+	h.deps.readStatus = async (target) => {
+		if (++checks === 1) await pending.promise;
+		return read(target);
+	};
+	const pi = register(h);
+	const old = fakeContext();
+	await startSession(pi, old);
+	holdSpace(h, old, 4);
+	await pi.fire("session_shutdown");
+	const fresh = fakeContext();
+	await startSession(pi, fresh);
+	holdSpace(h, fresh, 4);
+	assert.equal(checks, 2);
+	pending.resolve();
+	await tick();
+	holdSpace(h, fresh, 1, false);
+	assert.equal(h.sessions.length, 1);
+	assert.equal(old.notices.length, 0);
+});
+
+test("a missing key still allows disabling push-to-talk without losing the provider", async () => {
+	const { h, home, provider, cleanup } = endpointHarness(true, { installed: true, missingKey: true });
+	try {
+		delete h.deps.settings;
+		const pi = register(h);
+		const ui = fakeContext({ select: pick(/disable push-to-talk/i) });
+		await startSession(pi, ui);
+		await run(pi, ui);
+		assert.deepEqual(ui.selects[0]!.options, ["Disable push-to-talk (hold Space)"]);
+		const saved = JSON.parse(readFileSync(join(home, VOICE_SETTINGS_FILE), "utf8"));
+		assert.equal(saved.pushToTalk, false);
+		assert.deepEqual(saved.provider, provider);
+		assert.equal(ui.terminal.unsubscribes, 1);
+		await run(pi, ui);
+		assert.equal(ui.selects.length, 1, "no actions when disabled and unavailable");
+		assert.equal(h.sessions.length, 0);
+		assert.equal(h.installs.length, 0);
+	} finally {
+		cleanup();
+	}
+});
+
+test("menu dictation passes the selected endpoint to the session", async () => {
+	const { h, provider, cleanup } = endpointHarness(false, { installed: true });
+	try {
+		const ui = fakeContext({ select: pick(/start dictation/i) });
+		const { done, session } = await startDictation(h, register(h), ui);
+		assert.deepEqual(session.provider, provider);
+		ui.component()!.handleInput!(ENTER);
+		session.result.resolve({ text: "hello", truncated: false });
+		await done;
+		assert.equal(ui.editor(), "draft: hello");
+	} finally {
+		cleanup();
+	}
 });

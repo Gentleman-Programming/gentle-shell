@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { GentlePromptEditor } from "../extensions/gentle-shell.ts";
-import { SelectionEngine, withReverseSpan } from "../lib/selection-engine.ts";
+import { SelectionEngine, missingEditorInternals, withReverseSpan } from "../lib/selection-engine.ts";
 import { decodePrintableKey } from "../lib/pi-tui-keys.ts";
 import { CURSOR_MARKER, stripTerminalSequences as stripAnsi, TuiMainScreen, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
@@ -275,6 +275,30 @@ test("render wraps the selected span in reverse video and shows the hint", () =>
 	assert.ok(content.includes("\x1b[7m"), "reverse-video span missing");
 	const last = rows[rows.length - 1] ?? "";
 	assert.ok(last.includes("chars selected"), "selection hint missing on the bottom rule");
+});
+
+// gentle-shell#4095: pi-tui 1.11 replaced buildVisualLineMap with getVisualLayout.
+test("either visual-row map satisfies the editor contract; losing both degrades", () => {
+	const editor = makeEditor() as unknown as Record<string, unknown>;
+	const hide = (...names: string[]) => {
+		const view = Object.create(editor);
+		for (const name of names) Object.defineProperty(view, name, { value: undefined });
+		return missingEditorInternals(view);
+	};
+	assert.deepEqual(hide(), []);
+	assert.deepEqual(hide("buildVisualLineMap"), typeof editor.getVisualLayout === "function" ? [] : ["getVisualLayout"]);
+	assert.deepEqual(hide("getVisualLayout"), typeof editor.buildVisualLineMap === "function" ? [] : ["getVisualLayout"]);
+	assert.deepEqual(hide("getVisualLayout", "buildVisualLineMap"), ["getVisualLayout"]);
+});
+
+test("the selection highlight follows wrapped rows", () => {
+	const editor = makeEditor();
+	const engine = new SelectionEngine(editor);
+	editor.setText("a".repeat(100));
+	editor.render(40);
+	engine.handleInput(ALT_A, (d) => editor.handleInput(d));
+	const rows = engine.decorateRows(editor.render(40), 40, 0);
+	assert.ok(rows.filter((row) => row.includes("\x1b[7m")).length >= 3, "every wrapped row is highlighted");
 });
 
 test("degraded host: pure passthrough, no selection behavior", () => {

@@ -284,7 +284,10 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   // A capture closure carrying advisory_findings is checked after the outcome
   // gate below, so a cancellation racing with it keeps the findings; any later
   // abort ends in cancelled through runReviewCoordinator's catch.
-  if (!acknowledged(result) && !(tool !== "gentle_review" && Object.hasOwn(record(result.closure), "advisory_findings"))) checkCancelled();
+  // A RECOVER answer that may have changed something is validated first, so a
+  // cancellation racing with it names the successor; the next call then stops.
+  const recovered = successor?.recovery !== undefined && result.mutation_outcome !== "none";
+  if (!acknowledged(result) && !recovered && !(tool !== "gentle_review" && Object.hasOwn(record(result.closure), "advisory_findings"))) checkCancelled();
   return result;
  };
  // The run's own inputs without a selection: after selection-required the
@@ -385,6 +388,7 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
     // uncertain write is terminal, never a request to try another operation.
     const findings = { ...nonBlockingFindingKeys(native), ...escalationFindingKeys(native, record(lastClosure.escalation)) };
     const recovery = technicalRecoveryOffer(native);
+    if (!maintenanceAttempted && !recovery) return { ...finish("handoff", details), ...findings };
     if (maintenanceAttempted || !recovery || recovery.input.predecessorLineage !== lineage || recovery.targetIdentity !== target
      || input.untrackedScope !== undefined || input.baseRef !== undefined && input.baseRef !== recovery.baseRef) {
      return { ...finish("blocked", details), ...findings };
@@ -399,6 +403,10 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
     const { successorLineage, expectedPredecessorRevision, disposition } = recovery.input;
     const committed = await invoke("gentle_review", { operation: "recover", lineageId: lineage, input: JSON.stringify(recovery.input) },
      { lineageId: successorLineage, targetIdentity: recovery.targetIdentity, recovery });
+    if (committed.outcome === "native-recovery-unavailable" && committed.mutation_outcome === "none") {
+     recoveryPredecessor = undefined;
+     return { ...finish("handoff", details), ...findings };
+    }
     const receipt = record(committed.result), provenance = record(receipt.recovery);
     if (committed.mutation_performed !== true || committed.mutation_outcome !== "committed" || receipt.operation !== "review/recover"
      || !nonempty(receipt.state) || committed.failure !== undefined || committed.native_failure !== undefined
@@ -549,9 +557,9 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   // that a facade wait rejects with); any other error is a real failure.
   const abort = deps.signal?.aborted === true
    && ((error instanceof Error || error instanceof DOMException) && error.name === "AbortError" || error === deps.signal.reason);
-  if (maintenanceAudit && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "maintenance-continuation-interrupted" });
-  if (recoveryReceipt && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "recovery-continuation-interrupted",
-   ...(abort ? {} : { error: error instanceof Error ? error.message : String(error) }) });
+  const cause = abort ? {} : { error: error instanceof Error ? error.message : String(error) };
+  if (maintenanceAudit && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "maintenance-continuation-interrupted", ...cause });
+  if (recoveryReceipt && (!pendingCapture || !abort)) return finish(abort ? "cancelled" : "blocked", { outcome: "recovery-continuation-interrupted", ...cause });
   if (pendingCapture === undefined || !abort) throw error;
   // The capture's status ("closed") and state ("approved") describe the
   // capture, not the run, which is neither closed nor acknowledged: drop them.

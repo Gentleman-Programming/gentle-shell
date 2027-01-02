@@ -7,6 +7,7 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
+import { runReviewCoordinator } from "../lib/review-coordinator.ts";
 import {
 	gentleAiProcessEnvironment,
 	NativeReviewCliError,
@@ -908,6 +909,16 @@ test("registered pristine abandonment checks mode after the final START negotiat
 	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned });
 });
 
+test("a run that fails after the committed abandonment keeps its audit and its cause", async () => {
+	const answers = [abandon, abandoned, maintenanceNone];
+	const details = await runReviewCoordinator({ lineageId: "predecessor" }, {
+		maintenance: async () => structuredClone(answers.shift()),
+		invoke: async () => { throw new Error("assess transport failed"); },
+	});
+	assert.partialDeepStrictEqual(details, { outcome: "blocked", maintenance_audit: abandoned,
+		result: { outcome: "maintenance-continuation-interrupted", error: "assess transport failed" } });
+});
+
 test("registered pristine abandonment rejects START drift at every negotiation", async () => {
 	for (const index of [0, 1, 2]) for (const change of [{ binding: { target_identity: offer.target_identity } },
 		{ arguments: startArgs.slice(0, -2) }, { arguments: startArgs.map(row => row.name === "lineage" ? { ...row, token: "--lineage=other" } : row) },
@@ -972,7 +983,7 @@ test("registered RECOVER relays the committed receipt when the run is cancelled 
 		};
 		const run = registeredController(native, "gentle_review_run");
 		const { details } = await run.execute("r", { lineageId: "predecessor" }, controller.signal, undefined, headless);
-		assert.partialDeepStrictEqual(details, { outcome: cancel ? "cancelled" : "blocked" });
+		assert.partialDeepStrictEqual(details, { outcome: cancel ? "cancelled" : "blocked", lineage_id: "successor" });
 		assert.partialDeepStrictEqual(details, { recovery_receipt: { mutation_outcome: "committed", result: receipt } });
 		assert.equal(queue.calls.filter(call => call.arguments[1] === "recover").length, 1);
 	}
@@ -1067,14 +1078,16 @@ test("registered run refuses manual, unknown, malformed, unsupported and driftin
 	const drift = recoveryOffer("predecessor", SHA, "other");
 	const active = recoveryOffer();
 	active.authority.state = active.next_transition.execute.preconditions[0]!.value = "reviewing";
-	for (const results of [
-		...[manual, active, duplicate, badToken, recoveryOffer("predecessor", SHA, "predecessor"), { ...offer, escalation: { cause: "unknown_causality", finding_ids: ["B1"] } }].map(body => [response(body)]),
-		[response(offer), { stdout: "old provider" }],
-		[response(offer), technicalHelp, response(drift)],
-		[response(offer), technicalHelp, response(offer), response(drift)],
-	]) {
-		const { calls, details } = await runRecovery(results);
-		assert.equal(details.outcome, "blocked");
+	// Without a usable technical offer nothing was attempted: the parent keeps the
+	// ordinary manual handoff. Drift of a technical offer stays blocked.
+	for (const [outcome, results] of [
+		...[manual, active, duplicate, badToken, recoveryOffer("predecessor", SHA, "predecessor"), { ...offer, escalation: { cause: "unknown_causality", finding_ids: ["B1"] } }].map(body => ["handoff", [response(body)]] as const),
+		["handoff", [response(offer), { stdout: "old provider" }]],
+		["blocked", [response(offer), technicalHelp, response(drift)]],
+		["blocked", [response(offer), technicalHelp, response(offer), response(drift)]],
+	] as const) {
+		const { calls, details } = await runRecovery([...results]);
+		assert.equal(details.outcome, outcome);
 		assert.equal(calls.length, results.length);
 		assert.doesNotMatch(JSON.stringify(details), /native-input-required/);
 		assert.ok(calls.every(args => args[1] === "status" || args[2] === "--help"));
